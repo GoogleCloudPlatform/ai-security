@@ -1,0 +1,131 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Governing: docs/openspec/specs/tech/components/runner-container-packaging/spec.md#req-0005
+name: Build & Publish CodeMender Runner Image
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'packages/codemender/**'
+      - 'packages/launcher/**'
+      - 'docker/runner.Dockerfile'
+      - '.dockerignore'
+      - '.github/workflows/codemender-cicd-build-image.yml'
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - 'packages/codemender/**'
+      - 'packages/launcher/**'
+      - 'docker/runner.Dockerfile'
+      - '.dockerignore'
+      - '.github/workflows/codemender-cicd-build-image.yml'
+  workflow_dispatch:
+    inputs:
+      cm_version:
+        description: 'Optional version/tag override from Artifact Registry (defaults to Dockerfile)'
+        required: false
+        default: ''
+        type: string
+      cm_custom_url:
+        description: 'Optional direct download URL for custom/rollback binary'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build Runner Image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/runner.Dockerfile
+          load: true
+          tags: codemender-runner:test
+          build-args: |
+            CM_VERSION=${{ inputs.cm_version || '' }}
+            CM_URL=${{ inputs.cm_custom_url || '' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify Image Contract
+        run: |
+          ENTRYPOINT=$(docker inspect --format='{{json .Config.Entrypoint}}' codemender-runner:test)
+          CMD=$(docker inspect --format='{{json .Config.Cmd}}' codemender-runner:test)
+          echo "Entrypoint: $ENTRYPOINT"
+          echo "Cmd: $CMD"
+          test "$ENTRYPOINT" = '["cm-worker"]'
+          test "$CMD" = 'null' || test "$CMD" = '[]'
+          docker run --rm --entrypoint /opt/codemender/venv/bin/python codemender-runner:test -c "import codemender, codemender.runner, codemender.sarif, codemender.vcs, launcher, launcher.worker, launcher.cache, launcher.cache.gcs, launcher.cloudrun.client, gcsfs, google.cloud.storage"
+          docker run --rm --entrypoint /opt/codemender/venv/bin/python codemender-runner:test -c "import importlib.util; assert importlib.util.find_spec('repohost') is None; assert importlib.util.find_spec('artifactstore') is None"
+
+      - name: Verify Version Command
+        run: |
+          docker run --rm codemender-runner:test --help
+          docker run --rm --entrypoint cm-runner codemender-runner:test version
+          docker run --rm --entrypoint /opt/codemender/venv/bin/cm-runner codemender-runner:test version
+
+      - name: Push Runner Image
+        if: github.event_name != 'pull_request'
+        env:
+          CUSTOM_IMAGE: ${{ vars.CODEMENDER_RUNNER_IMAGE }}
+          OWNER: ${{ github.repository_owner }}
+          SHA: ${{ github.sha }}
+        run: |
+          DEFAULT_REPO="ghcr.io/${OWNER,,}/codemender-runner"
+          TARGET_IMAGE="${CUSTOM_IMAGE:-${DEFAULT_REPO}:latest}"
+          if [[ "${TARGET_IMAGE}" == ghcr.io/* ]]; then
+            repo_part="${TARGET_IMAGE%:*}"
+            tag_part="${TARGET_IMAGE##*:}"
+            if [[ "${repo_part}" == "${TARGET_IMAGE}" ]]; then
+              TARGET_IMAGE="${TARGET_IMAGE,,}:latest"
+            else
+              TARGET_IMAGE="${repo_part,,}:${tag_part}"
+            fi
+            docker tag codemender-runner:test "${TARGET_IMAGE}"
+            docker push "${TARGET_IMAGE}"
+          fi
+          if [[ "${TARGET_IMAGE}" != "${DEFAULT_REPO}:latest" ]]; then
+            docker tag codemender-runner:test "${DEFAULT_REPO}:latest"
+            docker push "${DEFAULT_REPO}:latest"
+          fi
+          if [[ "${TARGET_IMAGE}" != "${DEFAULT_REPO}:${SHA}" ]]; then
+            docker tag codemender-runner:test "${DEFAULT_REPO}:${SHA}"
+            docker push "${DEFAULT_REPO}:${SHA}"
+          fi

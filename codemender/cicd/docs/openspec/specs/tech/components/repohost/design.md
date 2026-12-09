@@ -1,0 +1,256 @@
+<!--
+sdd_spec_id: docs/openspec/specs/tech/components/repohost/spec.md
+sdd_level: COMPONENT
+sdd_implements:
+  - docs/openspec/specs/tech/systems/codemender-runner/spec.md
+  - docs/openspec/specs/tech/systems/distributed-execution-and-transit/spec.md
+  - docs/openspec/specs/tech/systems/security-and-trust-zones/spec.md
+sdd_extends: NONE
+-->
+
+# Design: RepoHost Adapter Contract & Generic CI Workflow Engine
+
+## Context
+
+Governed by the [RepoHost Component Specification](spec.md), host-side CI orchestration historically lived in a monolithic script ([`gha_runner.py`](../../../../../../packages/repohost/src/repohost/github/gha_runner.py)). This script conflated multiple distinct responsibilities:
+1. Parsing GitHub Actions environment variables (`GITHUB_EVENT_PATH`, `GITHUB_OUTPUT`, `RUNNER_TEMP`) and deserializing webhook payloads.
+2. Rendering GitHub-flavored Markdown strings with collapsible `<details><summary>` blocks and GitHub Action run links.
+3. Orchestrating the core CodeMender lifecycle: change context resolution, differential scanning via `Launcher.find()`, fix deduplication, bounded parallel remediation via `Launcher.fix()`, in-flight comment updates, on-demand verification via `Launcher.verify()`, and security gate evaluation.
+
+The [CodeMender Runner System Design](../../systems/codemender-runner/design.md) establishes the foundational three-tier abstraction:
+- `ArtifactCache` for data transit between host and sandbox container.
+- `Launcher` as the host-side client managing container execution.
+- `RepoHost` as the host-side client managing PR/MR interactions and commit statuses.
+
+### Architectural Alignment with CodeMender Runner System Design (Decisions 3 & 4)
+In [CodeMender Runner System Design](../../systems/codemender-runner/design.md) Decision 3, the architecture rejects per-operation wrapper classes or an in-memory DAG / workgraph engine inside `packages/launcher`, keeping `Launcher` as the focused domain execution client (`find`, `fix`, `verify`, `stop`) per the [Launcher Component Specification](../launcher/spec.md). Meanwhile, PR review deduplication, in-flight table updates, and commit status checks require an outer-host orchestrator coordinating between `RepoHost` and `Launcher`.
+
+[CodeMender Runner System Design](../../systems/codemender-runner/design.md) Decision 4 reflects this separation, specifying that dedicated per-host CLI binaries (`cm-github`, `cm-gitlab`) wire `RepoHost` and `Launcher` to:
+> *"shared CLI orchestration helpers in `repohost.cli` [now `repohost.workflow`]"*.
+
+This design extracts that coordination state machine out of `gha_runner.py` and into `packages/repohost/src/repohost/workflow.py`. `Workflow` serves as the host-side orchestrator that wires `RepoHost` and `Launcher` together via composition, without wrapping `Launcher`'s execution methods or creating a DAG engine.
+
+---
+
+## Goals / Non-Goals
+
+### Goals
+- **100% Platform Independence:** The core `Workflow` engine has zero dependencies on GitHub or GitLab SDKs, environment variables, or proprietary CLI annotations.
+- **Dependency Injection Seams:** Wire `RepoHost` and `Launcher` at the composition root (`cm-github` or `cm-gitlab`), passing them cleanly into `Workflow`.
+- **Decoupled Pure Functional Formatting:** Extract table and comment generation into pure functional helpers (`repohost.formatting`) with thin composition-root callbacks (e.g., GitHub Actions run-log links in `repohost.github.gha_runner`), keeping the orchestrator focused on task coordination.
+- **Verify Semantic Alignment:** Align verification outcomes with [Verify](../verify/spec.md) and [Launcher REQ-0005](../launcher/spec.md#req-0005) (`DISMISSED` = remediated, `VERIFIED` = exploitable).
+- **Fail-Closed Security Gate Semantics:** Enforce deterministic post-publication merge gating (`SecurityGateState` with `exit 0`, or exit-code gating on hosts without commit-status writes) per [ADR-0004](../../../../../adr/ADR-0004.md) and [Security and Trust Zones](../../systems/security-and-trust-zones/design.md).
+- **Process-Level Signal Safety:** Trap signals at the CLI process boundary (`main()`) and provide safe cancellation in `Workflow.cancel()`.
+
+### Non-Goals
+- **In-Memory DAG / Workgraph Engine:** Explicitly rejected in [CodeMender Runner System Design](../../systems/codemender-runner/design.md) Decision 3; CI workflows execute in separate OS processes and CI stages rather than complex in-memory DAGs.
+- **Owning `packages/artifactstore` or `packages/launcher`:** `RepoHost` and `Launcher` ABCs keep strict package boundaries ([ADR-0005](../../../../../adr/ADR-0005.md)); `repohost` consumes `packages/artifactstore` via `repohost.store` without owning it.
+
+---
+
+## Decisions
+
+### Decision 1: Composition-First `Workflow` Engine in `repohost.workflow`
+
+**Implements:** [REQ-0001](spec.md#req-0001), [REQ-0002](spec.md#req-0002), [REQ-0005](spec.md#req-0005), [REQ-0006](spec.md#req-0006), [REQ-0008](spec.md#req-0008), [REQ-0010](spec.md#req-0010)
+
+- **Choice:** Implement `Workflow` as a concrete class (now implemented in [`packages/repohost/src/repohost/workflow.py`](../../../../../../packages/repohost/src/repohost/workflow.py)) composed with injected collaborators and typed configuration, trigger, and outcome dataclasses:
+  ```python
+  class Workflow:
+    def __init__(
+        self,
+        host: RepoHost,
+        launcher: Launcher,
+        config: WorkflowConfig,
+        artifact_store: ArtifactStore | None = None,
+        render_summary: SummaryRenderer | None = None,
+        render_verify_reply: VerifyReplyRenderer | None = None,
+    ): ...
+
+    def run_find(self) -> WorkflowFindOutcome: ...
+    def run_verify(self, comment_id: str, finding_id: str, ...) -> WorkflowVerifyOutcome: ...
+    def run_preflight(self, event: TriggerEvent) -> PreflightOutcome: ...
+    def cancel(self) -> None: ...
+  ```
+  *(Rough conceptual sketch; see [`workflow.py`](../../../../../../packages/repohost/src/repohost/workflow.py) for authoritative fields and signatures.)*
+- **Rationale:**
+  1. Passing collaborators (`host`, `launcher`, and optional `artifact_store`) into `Workflow` makes it trivial to test using hermetic `InMemoryRepoHost`, `InMemoryArtifactStore`, and mock `Launcher` instances.
+  2. Typed trigger and outcome objects (`TriggerEvent`, `PreflightOutcome`, `WorkflowFindOutcome`, `WorkflowVerifyOutcome`) preserve clean separation between webhook preflight checks, domain outcomes, and process exit codes, leaving exit-code mapping to `main()` and threading `verify_reply_id` from `run_preflight()` into `run_verify()`. Return types are named `WorkflowFindOutcome` and `WorkflowVerifyOutcome` to avoid name collisions with `launcher.base.FindOutcome` and `VerifyOutcome`.
+  3. Signal trapping is handled in `main()` via try/finally and signal handlers that invoke `workflow.cancel()`, preventing process-global signal mutations inside library code.
+  4. `emit_ci_outputs` enforces `^[a-zA-Z0-9_.-]+$` key names with collision-safe multiline delimiters, while `fail_on_findings=False` and exit-code gating modes skip commit-status writes cleanly.
+- **Alternatives Considered:**
+  - *Template Method Pattern (`BaseWorkflow` subclassed by `GitHubWorkflow`):* Rejected because subclassing binds event parsing and lifecycle execution into the same inheritance tree, making unit testing more cumbersome than pure composition.
+
+### Decision 2: Verify Exploitability Semantics Alignment
+
+**Implements:** [REQ-0004](spec.md#req-0004), [REQ-0008](spec.md#req-0008)
+
+- **Choice:** Align two-phase `run_preflight` / `run_verify` (`eyes` reaction, `⏳` `in-progress` acknowledgment carried via `verify_reply_id`, bounded per-change concurrency & TTL lock recovery, and thread verdict reply) directly with [Verify](../verify/spec.md):
+  - When `status == "DISMISSED"`, `cm verify` demonstrated that the finding is not exploitable (refuted). Post `DISMISSED` confirmation reply (updating sticky `🚫 Dismissed` cell when supported) and emit `dismissed=true`.
+  - When `status == "VERIFIED"`, `cm verify` confirmed that the finding is still exploitable. Post `VERIFIED` warning reply advising review and application of the proposed fix and emit `dismissed=false`.
+  - When `status == "OPEN"`, verification is inconclusive. Post `OPEN` notification reply advising manual review and emit `dismissed=false`.
+- **Rationale:** Corrects the inverted logic present in early drafts and aligns with CodeMender core domain definitions.
+- **Alternatives Considered:**
+  - *Custom boolean verify return:* Rejected because `cm verify` outputs rich triage states (`DISMISSED`, `VERIFIED`, `OPEN`) that must be communicated clearly to the developer.
+
+### Decision 3: Functional Formatting Modules over OOP Presenter Hierarchy
+
+**Implements:** [REQ-0007](spec.md#req-0007), [REQ-0009](spec.md#req-0009)
+
+- **Choice:** Decouple Markdown comment and summary generation into pure functional modules:
+  - `repohost.formatting`: Portable functional helpers (`default_render_summary`, `default_render_verify_reply`, `format_patch_comment`, `format_suggestion_block`, `sanitize_markdown_cell`, `finding_tag`, `verify_tag`, `same_lines_note`, and `code_fence`) covering sticky summary tables (`<!-- codemender-summary -->`), verification replies, fallback patch comments, cell state representations, dynamic backtick code fences, and content sanitization (escaping pipe characters `\|`, raw HTML angle brackets, Markdown image syntax, and leading `/` or `@` tokens).
+  - `repohost.github.gha_runner` renderer callbacks (`_build_summary_renderer`, `_build_verify_reply_renderer`): Thin GitHub Actions wrappers around `repohost.formatting.default_render_summary` and `default_render_verify_reply` that append validated `[Workflow run logs](...)` links without duplicating formatting logic.
+- **Rationale:** Over 450 lines of `gha_runner.py` are pure string manipulation. Converting these into pure functions allows 100% test coverage without mocking containers or API clients. A full OOP `Presenter` class hierarchy is unnecessary overhead (YAGNI) when simple pure functions passed as defaults or callbacks fulfill the requirement.
+- **Alternatives Considered:**
+  - *Inlining formatting inside `Workflow`:* Violates Single Responsibility Principle and pollutes the orchestrator with HTML/Markdown parsing.
+  - *OOP `WorkflowPresenter` abstract base class:* Introduces excessive boilerplate and class hierarchies for simple string generation functions.
+
+### Decision 4: `RepoHost` Adapter Contract, Config Protection & Two-Tier `ArtifactStore` Hydration
+
+**Implements:** [REQ-0003](spec.md#req-0003), [REQ-0009](spec.md#req-0009), [REQ-0010](spec.md#req-0010)
+
+- **Choice:** Standardize host operations via `RepoHost` (`repohost/base.py`), typed models/errors (`repohost/models.py`), `InMemoryRepoHost` (`repohost/testing.py`), lightweight protected CI/CodeMender config path checks (`codemender.vcs.git.is_protected_config_path` / `parse_patch_to_suggestions`), bot-only `<!-- codemender-finding:<id> -->` reconciliation (push-rescan comment pruning or active diff reuse), try-inline-then-fallback two-tier delivery in `RepoHost.post_suggestion()` with collapsible `<details>` patches and overlapping-line warnings ([ADR-0004](../../../../../adr/ADR-0004.md)), and two-tier `verify` SARIF hydration via `ArtifactStore.get_finding_sarif()` (`repohost.store`) falling back to 1-result SARIF 2.1.0 reconstruction from trusted bot comments on `None` or `ArtifactStoreError`.
+- **Rationale:** Enables hermetic unit testing without network calls, avoids exhaustive custom diff-safety plumbing since human reviewers remain the arbiter and repository hosts enforce diff-hunk placement directly via try-inline-then-fallback, and keeps delayed `verify` resilient when CI run artifacts expire.
+
+### Decision 5: Domain-Level Launcher Dispatch (Launcher Component Alignment)
+
+**Implements:** [REQ-0002](spec.md#req-0002), [REQ-0003](spec.md#req-0003), [REQ-0004](spec.md#req-0004)
+
+- **Choice:** `Workflow` delegates container dispatch, workspace snapshotting, SARIF splitting, and parallel worker management directly to `Launcher`'s domain methods:
+  - Differential scan: `Launcher.find(repo_dir=config.workspace_dir, base_ref=base_sha, diff_workers=config.diff_workers)` returning `FindOutcome`.
+  - Parallel remediation: `Launcher.fix(finding_ids=novel_ids, max_workers=config.max_parallel)` yielding `FixOutcome`.
+  - On-demand verification: `Launcher.verify(repo_dir=config.workspace_dir, finding_ids=[finding_id], max_workers=1)` yielding `VerifyOutcome`.
+- **Rationale:** Aligns with the [Launcher Component Specification](../launcher/spec.md). `Launcher` internally encapsulates archive transit (`ArtifactCache`), worker staging (`tasks/{task_id}/input/manifest.json`), container execution (`run_parallel`), and receipt processing. By relying on high-level `Launcher` methods, `Workflow` eliminates duplicated SARIF parsing, diff extraction, and directory copying logic.
+- **Alternatives Considered:**
+  - *Invoking low-level `Launcher.run()` or `run_parallel()`:* Rejected for `Workflow` as `Launcher.run()` and legacy `ParallelTask` are deprecated in the [Launcher Component Design](../launcher/design.md).
+
+---
+
+## Architecture
+
+### Component & Class Diagram
+
+```mermaid
+classDiagram
+    direction TB
+
+    namespace repohost_core {
+        class RepoHost {
+            <<abstract>>
+            +get_change_context()* ChangeContext
+            +list_existing_comments()* Sequence~Comment~
+            +post_suggestion(suggestion)* Comment
+            +reply_to_comment(comment_id, body)* Comment
+            +upsert_summary(body)* Comment
+            +set_security_gate(gate)* None
+            +emit_ci_outputs(outputs)* None
+            +add_reaction(comment_id, reaction)* None
+        }
+
+        class WorkflowConfig
+        class TriggerEvent
+        class PreflightOutcome
+
+        class Workflow {
+            +run_find() WorkflowFindOutcome
+            +run_verify(...) WorkflowVerifyOutcome
+            +run_preflight(event) PreflightOutcome
+            +cancel() None
+        }
+    }
+
+    namespace artifactstore_core {
+        class ArtifactStore {
+            <<abstract>>
+            +get_finding_sarif(finding_id, change_id)*
+        }
+    }
+
+    namespace launcher_core {
+        class Launcher {
+            +find(...) FindOutcome
+            +fix(...) Iterator~FixOutcome~
+            +verify(...) Iterator~VerifyOutcome~
+            +stop() None
+        }
+    }
+
+    namespace repohost_formatting {
+        class SharedFormatting["repohost.formatting"] {
+            +default_render_summary(...) str
+            +default_render_verify_reply(...) str
+        }
+    }
+
+    namespace github_specialization {
+        class GitHubRunner["repohost.github.gha_runner"] {
+            +main(env, argv, host, store, launcher) int
+            -_build_summary_renderer(env) Callable
+            -_build_verify_reply_renderer(env) Callable
+        }
+
+        class cm_github_cli["cm-github (__main__.py)"]
+    }
+
+    Workflow --> RepoHost : calls
+    Workflow --> Launcher : dispatches tasks to
+    Workflow --> ArtifactStore : hydrates SARIF via
+    Workflow --> WorkflowConfig : configured by
+    Workflow --> TriggerEvent : evaluates
+    Workflow --> PreflightOutcome : returns
+    Workflow --> SharedFormatting : uses
+    GitHubRunner --> Workflow : instantiates & invokes
+    GitHubRunner --> SharedFormatting : wraps renderers from
+    cm_github_cli --> GitHubRunner : dispatches to
+```
+
+### Find & Parallel Fix Sequence Flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CLI as cm-github (gha_runner)
+    participant WF as Workflow
+    participant RH as GitHubRepoHost (RepoHost)
+    participant L as Launcher (Local / CloudRun)
+
+    CLI->>WF: run_find()
+    WF->>RH: get_change_context()
+    RH-->>WF: ChangeContext(base_sha, head_sha, change_id)
+
+    opt config.fail_on_findings is True
+        WF->>RH: set_security_gate(PENDING)
+    end
+
+    WF->>L: find(workspace_dir, base_sha, diff_workers=diff_workers)
+    L-->>WF: FindOutcome(finding_ids, sarif_report, scan_meta)
+
+    WF->>RH: upsert_summary(initial_table)
+
+    alt Findings present and config.fix_enabled
+        WF->>RH: list_existing_comments()
+        RH-->>WF: Sequence of trusted bot comments
+        WF->>WF: filter novel finding_ids
+        WF->>L: fix(finding_ids=novel_ids, max_workers=max_parallel)
+        loop As each FixOutcome is yielded
+            L-->>WF: FixOutcome(finding_id, diff, receipt)
+            WF->>RH: post_suggestion(suggested_edit)
+            WF->>RH: upsert_summary(updated_table)
+        end
+    end
+
+    opt config.fail_on_findings is True
+        WF->>RH: set_security_gate(SUCCESS | FAILURE | ERROR)
+    end
+    WF-->>CLI: WorkflowFindOutcome(status, findings, gate_state)
+```
+
+---
+
+## Security Architecture & Defense in Depth
+
+1. **Strict Hex SHA Validation:** Both `base_sha` and `head_sha` are strictly validated against `^[0-9a-fA-F]{40,64}$`, completely mitigating Git argument injection attacks (e.g. `--upload-pack`).
+2. **Bot-Only Deduplication:** Finding deduplication checks author identity to ensure third-party comments containing fingerprint tokens cannot suppress vulnerability remediation.
+3. **Protected CI & CodeMender Config Downgrade:** Remediation patches affecting `.github/`, `.gitlab/`, `.gitlab-ci.y(a)ml`, `.codemender/`, `.codemender.y(a)ml`, `codemender.y(a)ml`, or containing Markdown code fences are downgraded to non-committable plain patch comments, while host adapters enforce inline diff-hunk placement via try-inline-then-fallback.
+4. **Content Sanitization:** Markdown output escapes unescaped table delimiter pipes (`\|`) without breaking existing `\|` escapes, idempotently neutralizes leading `/` quick actions and `@` mentions (`&#47;`, `&#64;`), escapes raw HTML angle brackets (`&lt;`, `&gt;`), strips/neutralizes inline, reference, shortcut, and consecutive-`!` Markdown image syntax (`![`, `!![`) in linear time against 0-click image proxy exfiltration, uses dynamic backtick fences longer than embedded diff backtick runs, and validates `^[a-zA-Z0-9_.-]+$` output keys.
+5. **Three-Zone Credential Isolation ([Security and Trust Zones](../../systems/security-and-trust-zones/design.md)):** Zone 1 host tokens (`$GITHUB_TOKEN`, `$CI_JOB_TOKEN`, GitLab API tokens) remain in Zone 1 (host runner process) and are never passed into `Launcher` methods or placed inside the staged repository workspace. Archive sanitization and Zone 2 WIF credentials are governed exclusively by [Launcher REQ-0002](../launcher/spec.md#req-0002) and [REQ-0008](../launcher/spec.md#req-0008).

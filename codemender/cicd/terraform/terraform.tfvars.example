@@ -1,0 +1,207 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0006
+
+# ==============================================================================
+# Instructions
+# ==============================================================================
+# 1. Copy this file to terraform.tfvars
+# 2. Configure all required variables. Required variables are marked
+#    with a "Required" comment and have "TODO" as their value.
+# 3. Review optional configurations to ensure you are happy with their
+#    default values.
+# 4. You are now ready to apply the terraform configuration.
+
+# ==============================================================================
+# SECTION 1: GCP Project & Identity Naming
+# ==============================================================================
+# Configures the Google Cloud Project and Workload Identity Federation (WIF)
+# resource identifiers. These identifiers establish the federated identity
+# used by GitHub Actions workflows to authenticate to GCP without long-lived keys.
+
+# Required: The Google Cloud Project ID where WIF resources and/or Cloud Run
+# infrastructure will be deployed.
+gcp_project_id = "TODO"
+
+# The Google Cloud region for regional resources (e.g. Cloud Run Jobs, Serverless
+# VPC Access Connectors, and repository configuration variables).
+gcp_region = "us-central1"
+
+# The Service Account ID (name) created for GitHub Actions authentication.
+# This Service Account is granted least-privilege IAM roles depending on the execution_mode.
+# Default: "codemender-wif-sa"
+gcp_service_account_id = "codemender-wif-sa"
+
+# The Workload Identity Pool ID to create in GCP for federating GitHub Actions OIDC tokens.
+# Default: "codemender-wif-pool"
+gcp_wif_pool_id = "codemender-wif-pool"
+
+# The Workload Identity Pool Provider ID to create within the pool.
+# Default: "codemender-wif-provider"
+gcp_wif_provider_id = "codemender-wif-provider"
+
+
+# ==============================================================================
+# SECTION 2: Execution Mode & Cloud Run Infrastructure
+# ==============================================================================
+# Controls the architectural execution mode for CodeMender scans:
+#
+# - "cloud_run": (Default) Automatically provisions terraform/modules/gcp (Cloud Run Jobs,
+#   GCS transit/reports bucket, and runtime service accounts) and seamlessly wires
+#   them into terraform/modules/wif and terraform/modules/github without manual wiring.
+#   GitHub Actions acts as an orchestrator staging repository snapshots to GCS and
+#   triggering remote Cloud Run Job execution. The WIF Service Account is granted
+#   roles/run.developer, roles/storage.objectUser on the transit bucket, and
+#   roles/iam.serviceAccountUser on Cloud Run runtime SAs (Vertex AI permissions
+#   reside solely on Cloud Run SAs).
+#
+# - "local": Runs cm-runner directly on the GitHub Actions runner host
+#   (LocalDockerLauncher). The WIF Service Account is granted roles/aiplatform.user
+#   to interact with Vertex AI Gemini models directly from CI runner. No Cloud Run
+#   or GCS transit infrastructure is provisioned.
+
+execution_mode = "cloud_run" # or "local"
+
+# Optional Cloud Run Infrastructure Settings (effective when execution_mode = "cloud_run"):
+# The root module automatically wires module.gcp outputs into module.wif and module.github.
+# Uncomment and customize any of the following settings to override defaults:
+
+# Prefix for provisioned GCP resources (buckets, jobs, service accounts, VPCs).
+# Default: "codemender"
+# resource_prefix = "codemender"
+
+# Custom name for the GCS reports and transit bucket. If left empty, a unique name
+# is automatically generated using resource_prefix and random suffix.
+# reports_bucket_name = ""
+
+# Number of days to retain objects in the GCS reports and transit bucket before deletion.
+# Default: 7
+# reports_bucket_ttl_days = 7
+
+# CPU limit allocated to Cloud Run worker tasks (e.g., "1", "2", "4", "8").
+# Default: "2"
+# runner_cpu = "2"
+
+# Memory limit allocated to Cloud Run worker tasks (e.g., "2Gi", "4Gi", "8Gi", "16Gi").
+# Default: "8Gi"
+# runner_memory = "8Gi"
+
+# Task timeout allocated to Cloud Run worker tasks (e.g., "600s", "1800s", "3600s").
+# Default: "3600s"
+# runner_timeout = "3600s"
+
+# Whether Terraform should perform a one-time Day-0 Cloud Build (cloudbuild.yaml)
+# to push :initial and :latest when :latest does not yet exist in Artifact Registry.
+# Default: true
+# auto_build_image = true
+
+# Optional Cloud Build v2 Push Trigger (Continuous Container Image Updates):
+# To automatically rebuild and update the Cloud Run Job whenever container files
+# change on main (without storing Git PATs in Terraform state):
+#   1. In GCP Console -> Cloud Build -> Repositories (2nd gen), create a host
+#      connection in gcp_region via browser OAuth.
+#   2. Set cloudbuild_connection below to the connection name (e.g., "github-conn")
+#      or its full resource ID ("projects/.../locations/.../connections/...").
+# Terraform will link your codemender-runner repository and create a push trigger.
+# Default: "" (disabled)
+# cloudbuild_connection = ""
+
+# Optional HTTPS Git clone URI for Cloud Build v2 repository linking. Defaults to
+# "https://github.com/<github_owner>/codemender-runner.git" when github_owner is set.
+# Required when cloudbuild_connection is set for GitLab or when github_owner is "".
+# cloudbuild_repo_uri = ""
+
+# Optional full resource ID of an already-linked 2nd-gen Cloud Build repository
+# ("projects/<project>/locations/<region>/connections/<conn>/repositories/<repo>").
+# Use instead of cloudbuild_connection if you already linked the repo in Console.
+# cloudbuild_repository_id = ""
+
+# Branch regex that triggers Cloud Build container rebuilds when enabled.
+# Default: "^main$"
+# cloudbuild_trigger_branch_regex = "^main$"
+
+# Whether to provision a dedicated VPC network, subnets, and Cloud NAT gateway.
+# Default: false
+# create_vpc_and_nat = false
+
+# ID of an existing Serverless VPC Access Connector if create_vpc_and_nat is false.
+# existing_vpc_connector_id = null
+
+# CIDR block (/28 or /26) for the Serverless VPC Access Connector when create_vpc_and_nat is true.
+# Default: "10.0.0.0/26"
+# vpc_connector_cidr = "10.0.0.0/26"
+
+
+# ==============================================================================
+# SECTION 3: GCP WIF OIDC Trust Perimeter & Target Repositories
+# ==============================================================================
+# Defines the GitHub identity perimeter allowed to authenticate through GCP WIF,
+# and specifies target repositories to configure.
+
+# Required: Scoping model for WIF authentication:
+# - "org": WIF trusts the entire organization (assertion.repository_owner == github_owner).
+#          github_repositories lists repos to bootstrap (or empty [] to skip GitHub API calls).
+# - "user": WIF trusts all repos owned by the user (assertion.repository_owner == github_owner).
+#           github_repositories lists repos to bootstrap (or empty [] to skip GitHub API calls).
+# - "repositories": WIF trust is strictly constrained to the repositories explicitly enumerated
+#                   in github_repositories. At least one repository is required.
+github_scope_type = "TODO"
+
+
+# Required: Name of the owner.
+# Value is based on what the value of "github_scope_type" is:
+# - org": Must be the name of the organization. E.g. if org is
+#   github.com/acme-corp, the github_owner = "acme-corp"
+# - "user": Must be the name of the user. E.g. for user
+#   github.com/myusername, github_owner = "myusername"
+# - "repositories": Set to empty string.
+github_owner = "TODO"
+
+# Required: Target repositories to configure.:
+# - Accepts either short names ("repo") or full repository names ("owner/repo").
+# - Both formats are automatically normalized by the module.
+# - When github_scope_type = "repositories", at least one repository is required and defines
+#   both the GCP WIF trust perimeter and target repos to bootstrap.
+# - When github_scope_type = "org" or "user", WIF trusts the entire org/user, and this list
+#   determines which repositories have GitHub secrets/variables/labels bootstrapped
+#   (if left empty, will need to manually configure secrets in the
+#   github UI).
+github_repositories = [
+  # "my-repo",
+  # "my-github-org/another-repo",
+  "TODO"
+]
+
+# ==============================================================================
+# SECTION 4: Optional GitHub Repository Bootstrap & Provider Auth
+# ==============================================================================
+# When github_repositories is non-empty, CodeMender bootstraps target repositories
+# with required GitHub Actions Secrets (CODEMENDER_WORKLOAD_IDENTITY_PROVIDER,
+# CODEMENDER_SERVICE_ACCOUNT), Labels (codemender-scan), and Variables
+# (CODEMENDER_GCP_PROJECT_ID, plus CODEMENDER_GCS_TRANSIT_BUCKET,
+# CODEMENDER_CLOUD_RUN_JOB_NAME, and CODEMENDER_GCP_REGION in cloud_run mode).
+#
+# To manage these GitHub resources, we support 2 authentication methods:
+#
+# 1. Ambient CLI / Environment (Default):
+#    Leave the variables below empty/null. The GitHub provider will automatically use:
+#    - `gh auth login` credentials from your local machine, or
+#    - GITHUB_TOKEN environment variable in CI pipelines.
+#
+# 2. Explicit Token:
+#    Provide a GitHub Personal Access Token (classic with 'repo' scope or fine-grained PAT).
+#    Overrides ambient CLI credentials when specified.
+# github_mgmt_token = null
+

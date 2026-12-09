@@ -1,0 +1,441 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0001
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0003
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
+
+"""Unit tests for dual-mode PKG_DIR and explicit runner_image validation in composite actions."""
+
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+
+_TESTS_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _TESTS_DIR.parents[4]
+_ACTIONS_DIR = _REPO_ROOT / ".github" / "actions"
+_CODEMENDER_ACTION_DIR = _ACTIONS_DIR / "codemender"
+_CODEMENDER_LOCAL_ACTION_DIR = _ACTIONS_DIR / "codemender-local"
+_CODEMENDER_YML = _CODEMENDER_ACTION_DIR / "action.yml"
+_CODEMENDER_LOCAL_YML = _CODEMENDER_LOCAL_ACTION_DIR / "action.yml"
+
+
+def _extract_step_run_block(yaml_text: str, step_name: str) -> str:
+  """Extracts the shell `run: |` script for a named composite action step."""
+  pattern = re.compile(
+      rf"- name: {re.escape(step_name)}\n(.*?)(?=\n    - |\Z)",
+      re.DOTALL,
+  )
+  match = pattern.search(yaml_text)
+  if not match:
+    raise AssertionError(f"Step {step_name!r} not found in action.yml")
+  step_body = match.group(1)
+  run_match = re.search(r"      run: \|\n((?:        .*\n?)+)", step_body)
+  if not run_match:
+    raise AssertionError(f"run: | block not found in step {step_name!r}")
+  return textwrap.dedent(run_match.group(1))
+
+
+class TestCompositeActionsDualModeAndRunnerImage(unittest.TestCase):
+  """Tests REQ-0001 (dual-mode PKG_DIR) and REQ-0003 (explicit runner_image)."""
+
+  def test_both_actions_define_dual_mode_pkg_dir_resolution_in_yaml(self):
+    for action_yml in (_CODEMENDER_YML, _CODEMENDER_LOCAL_YML):
+      with self.subTest(action=str(action_yml)):
+        content = action_yml.read_text(encoding="utf-8")
+        self.assertIn("GITHUB_WORKSPACE: ${{ github.workspace }}", content)
+        run_script = _extract_step_run_block(
+            content, "Install action dependencies"
+        )
+        self.assertIn(
+            'if [[ -d "${GITHUB_WORKSPACE:-}/codemender/cicd/packages/repohost" ]]; then',
+            run_script,
+        )
+        self.assertIn(
+            'PKG_DIR="${GITHUB_WORKSPACE}/codemender/cicd/packages"',
+            run_script,
+        )
+        self.assertIn(
+            'PKG_DIR="$(cd "${ACTION_PATH}/../../../packages" && pwd)"',
+            run_script,
+        )
+
+  def test_install_dependencies_pkg_dir_behavioral_execution(self):
+    for action_yml in (_CODEMENDER_YML, _CODEMENDER_LOCAL_YML):
+      content = action_yml.read_text(encoding="utf-8")
+      run_script = _extract_step_run_block(
+          content, "Install action dependencies"
+      )
+
+      with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        action_repo = tmp_path / "action_repo" / "codemender" / "cicd"
+        action_path = action_repo / ".github" / "actions" / "codemender"
+        action_pkgs = action_repo / "packages"
+        for pkg in ("artifactstore", "codemender", "launcher", "repohost"):
+          (action_pkgs / pkg).mkdir(parents=True, exist_ok=True)
+        action_path.mkdir(parents=True, exist_ok=True)
+        (action_path / "requirements.txt").write_text("", encoding="utf-8")
+
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        pip_log = tmp_path / "pip_args.txt"
+        fake_python = fake_bin / "python"
+        fake_python.write_text(
+            f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{pip_log}"\n',
+            encoding="utf-8",
+        )
+        fake_python.chmod(0o755)
+
+        # Case 1: Self-testing workspace WITH packages/repohost
+        selftest_ws = tmp_path / "selftest_workspace"
+        (selftest_ws / "packages" / "repohost").mkdir(parents=True)
+        env_selftest = {
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "ACTION_PATH": str(action_path),
+            "GITHUB_WORKSPACE": str(selftest_ws),
+        }
+        res_selftest = subprocess.run(
+            ["bash", "-c", run_script],
+            env=env_selftest,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_selftest.returncode, 0, msg=res_selftest.stderr)
+        pip_args_selftest = pip_log.read_text(encoding="utf-8")
+        self.assertIn(
+            f"{selftest_ws}/packages/artifactstore", pip_args_selftest
+        )
+        self.assertIn(f"{selftest_ws}/packages/codemender", pip_args_selftest)
+        self.assertIn(
+            f"{selftest_ws}/packages/repohost[github]", pip_args_selftest
+        )
+
+        # Case 2: External target repo WITHOUT packages/repohost
+        external_ws = tmp_path / "external_app_repo"
+        external_ws.mkdir(parents=True)
+        env_external = {
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "ACTION_PATH": str(action_path),
+            "GITHUB_WORKSPACE": str(external_ws),
+        }
+        res_external = subprocess.run(
+            ["bash", "-c", run_script],
+            env=env_external,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_external.returncode, 0, msg=res_external.stderr)
+        pip_args_external = pip_log.read_text(encoding="utf-8")
+        self.assertIn(
+            f"{action_pkgs.resolve()}/artifactstore", pip_args_external
+        )
+        self.assertIn(
+            f"{action_pkgs.resolve()}/codemender", pip_args_external
+        )
+        self.assertIn(
+            f"{action_pkgs.resolve()}/repohost[github]", pip_args_external
+        )
+
+  def test_codemender_cloud_run_inputs_optional_and_blank_default_in_yaml(self):
+    content = _CODEMENDER_YML.read_text(encoding="utf-8")
+    for input_name in ("cloud_run_job_name", "cloud_run_region", "gcs_transit_bucket"):
+      with self.subTest(input_name=input_name):
+        match = re.search(rf"  {input_name}:\n((?:    .*\n)+)", content)
+        self.assertIsNotNone(match, f"{input_name} input not found in action.yml")
+        block = match.group(1)
+        self.assertIn("required: false", block)
+        self.assertIn("default: ''", block)
+
+  def test_codemender_local_runner_image_has_no_ghcr_default_and_validates_early(
+      self,
+  ):
+    content = _CODEMENDER_LOCAL_YML.read_text(encoding="utf-8")
+    runner_image_match = re.search(
+        r"  runner_image:\n((?:    .*\n)+)", content
+    )
+    self.assertIsNotNone(runner_image_match, "runner_image input not found")
+    runner_image_block = runner_image_match.group(1)
+    self.assertIn("required: false", runner_image_block)
+    self.assertIn("default: ''", runner_image_block)
+    self.assertNotIn("DEFAULT_IMAGE:", content)
+
+    validate_pos = content.find("- name: Validate runner_image")
+    wif_pos = content.find("- name: Authenticate to Google Cloud (WIF)")
+    gvisor_pos = content.find("- name: Install gVisor")
+    self.assertGreater(validate_pos, -1, "Validate runner_image step missing")
+    self.assertLess(validate_pos, wif_pos)
+    self.assertLess(validate_pos, gvisor_pos)
+
+  def test_codemender_local_missing_runner_image_fails_fast_with_build_steps(
+      self,
+  ):
+    content = _CODEMENDER_LOCAL_YML.read_text(encoding="utf-8")
+    for step_name in ("Validate runner_image", "Pull cm-runner image"):
+      script = _extract_step_run_block(content, step_name)
+      for blank_val in ("", "   \t "):
+        with self.subTest(step=step_name, image=blank_val):
+          res = subprocess.run(
+              ["bash", "-c", script],
+              env={"PATH": "/usr/bin:/bin", "IMAGE": blank_val},
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          self.assertNotEqual(res.returncode, 0)
+          combined = res.stdout + res.stderr
+          self.assertIn("::error", combined)
+          self.assertIn("docker/runner.Dockerfile", combined)
+          self.assertIn("make build-runner", combined)
+          self.assertIn("docker push", combined)
+          self.assertIn("CODEMENDER_RUNNER_IMAGE", combined)
+          self.assertIn("codemender/cicd/docker/README.md", combined)
+
+  def test_codemender_local_pull_image_step_behavioral_execution(self):
+    content = _CODEMENDER_LOCAL_YML.read_text(encoding="utf-8")
+    pull_script = _extract_step_run_block(content, "Pull cm-runner image")
+
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+      fake_bin = tmp_path / "bin"
+      fake_bin.mkdir()
+      docker_log = tmp_path / "docker.log"
+      fake_docker = fake_bin / "docker"
+      fake_docker.write_text(
+          "#!/usr/bin/env bash\n"
+          f'printf "%s\\n" "$*" >> "{docker_log}"\n'
+          'if [[ "${1:-}" == "pull" && "${FAIL_PULL:-}" == "1" ]]; then\n'
+          '  echo "manifest unknown" >&2\n'
+          "  exit 1\n"
+          "fi\n",
+          encoding="utf-8",
+      )
+      fake_docker.chmod(0o755)
+
+      # Case 1: Explicit mixed-case GHCR image logs in and lowercases repo
+      gh_out_1 = tmp_path / "gh_output_1.txt"
+      gh_out_1.write_text("", encoding="utf-8")
+      env_ghcr = {
+          "PATH": f"{fake_bin}:/usr/bin:/bin",
+          "IMAGE": "ghcr.io/Custom-Org/My-Runner:SHA123",
+          "TOKEN": "fake-token",
+          "ACTOR": "octocat",
+          "GITHUB_OUTPUT": str(gh_out_1),
+      }
+      res_ghcr = subprocess.run(
+          ["bash", "-c", pull_script],
+          env=env_ghcr,
+          capture_output=True,
+          text=True,
+          check=False,
+      )
+      self.assertEqual(res_ghcr.returncode, 0, msg=res_ghcr.stderr)
+      ghcr_log = docker_log.read_text(encoding="utf-8")
+      self.assertIn("login ghcr.io", ghcr_log)
+      self.assertIn("pull ghcr.io/custom-org/my-runner:SHA123", ghcr_log)
+      self.assertIn("logout ghcr.io", ghcr_log)
+      self.assertIn(
+          "image=ghcr.io/custom-org/my-runner:SHA123",
+          gh_out_1.read_text(encoding="utf-8"),
+      )
+
+      # Case 2: Non-GHCR image pulls directly without docker login ghcr.io
+      docker_log.write_text("", encoding="utf-8")
+      gh_out_2 = tmp_path / "gh_output_2.txt"
+      gh_out_2.write_text("", encoding="utf-8")
+      env_ar = {
+          "PATH": f"{fake_bin}:/usr/bin:/bin",
+          "IMAGE": "us-central1-docker.pkg.dev/my-proj/my-repo/codemender-runner:v1",
+          "TOKEN": "fake-token",
+          "ACTOR": "octocat",
+          "GITHUB_OUTPUT": str(gh_out_2),
+      }
+      res_ar = subprocess.run(
+          ["bash", "-c", pull_script],
+          env=env_ar,
+          capture_output=True,
+          text=True,
+          check=False,
+      )
+      self.assertEqual(res_ar.returncode, 0, msg=res_ar.stderr)
+      ar_log = docker_log.read_text(encoding="utf-8")
+      self.assertNotIn("login ghcr.io", ar_log)
+      self.assertIn(
+          "pull us-central1-docker.pkg.dev/my-proj/my-repo/codemender-runner:v1",
+          ar_log,
+      )
+      self.assertIn(
+          "image=us-central1-docker.pkg.dev/my-proj/my-repo/codemender-runner:v1",
+          gh_out_2.read_text(encoding="utf-8"),
+      )
+
+      # Case 3: Failed docker pull emits actionable build/push/auth guidance
+      docker_log.write_text("", encoding="utf-8")
+      gh_out_3 = tmp_path / "gh_output_3.txt"
+      gh_out_3.write_text("", encoding="utf-8")
+      env_fail = {
+          "PATH": f"{fake_bin}:/usr/bin:/bin",
+          "IMAGE": "ghcr.io/my-org/codemender-runner:v1",
+          "TOKEN": "fake-token",
+          "ACTOR": "octocat",
+          "FAIL_PULL": "1",
+          "GITHUB_OUTPUT": str(gh_out_3),
+      }
+      res_fail = subprocess.run(
+          ["bash", "-c", pull_script],
+          env=env_fail,
+          capture_output=True,
+          text=True,
+          check=False,
+      )
+      self.assertNotEqual(res_fail.returncode, 0)
+      fail_output = res_fail.stdout + res_fail.stderr
+      self.assertIn("::error", fail_output)
+      self.assertIn("make build-runner", fail_output)
+      self.assertIn("docker push", fail_output)
+      self.assertIn("codemender/cicd/docker/README.md", fail_output)
+      self.assertIn("logout ghcr.io", docker_log.read_text(encoding="utf-8"))
+
+  # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
+  def test_codemender_cloudrun_action_max_parallel_fixes_input_and_env(self):
+    content = _CODEMENDER_YML.read_text(encoding="utf-8")
+    input_match = re.search(
+        r"  max_parallel_fixes:\n((?:    .*\n)+)", content
+    )
+    self.assertIsNotNone(
+        input_match, "max_parallel_fixes input not found in .github/actions/codemender/action.yml"
+    )
+    input_block = input_match.group(1)
+    self.assertIn("required: false", input_block)
+    self.assertIn("default: '4'", input_block)
+    self.assertIn(
+        "CODEMENDER_MAX_PARALLEL_FIXES: ${{ inputs.max_parallel_fixes }}",
+        content,
+    )
+
+  # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0001
+  # Governing: docs/openspec/specs/tech/components/runner-container-packaging/spec.md#req-0005
+  def test_umbrella_and_standalone_workflows_stay_in_sync(self):
+    """Ensures root .github/workflows/codemender-cicd-*.yml and codemender/cicd/.github/workflows/ stay in sync.
+
+    Exception: root .github/workflows/codemender-cicd-build-image.yml is
+    verify-only (this repository distributes source files only and must not
+    publish to GHCR), while codemender/cicd/.github/workflows/codemender-cicd-build-image.yml
+    is the customer template workflow that retains GHCR publishing. Their shared
+    build and contract-verification steps must still stay in sync.
+    """
+    umbrella_root = next(
+        (
+            p
+            for p in _REPO_ROOT.parents
+            if (p / ".github" / "workflows").is_dir()
+        ),
+        None,
+    )
+    if umbrella_root is None:
+      self.skipTest("Standalone checkout without an umbrella parent .github/workflows/")
+
+    root_wf_dir = umbrella_root / ".github" / "workflows"
+    standalone_wf_dir = _REPO_ROOT / ".github" / "workflows"
+
+    root_files = sorted(
+        p.name for p in root_wf_dir.glob("codemender-cicd-*.yml")
+    )
+    standalone_files = sorted(
+        p.name for p in standalone_wf_dir.glob("codemender-cicd-*.yml")
+    )
+    self.assertEqual(
+        root_files,
+        standalone_files,
+        "Root .github/workflows/codemender-cicd-*.yml and "
+        "codemender/cicd/.github/workflows/ must contain the same workflow files",
+    )
+
+    for filename in root_files:
+      with self.subTest(workflow=filename):
+        root_text = (root_wf_dir / filename).read_text(encoding="utf-8")
+        standalone_text = (standalone_wf_dir / filename).read_text(
+            encoding="utf-8"
+        )
+        normalized_root = root_text.replace(
+            "context: codemender/cicd", "context: ."
+        ).replace("codemender/cicd/", "")
+
+        if filename == "codemender-cicd-build-image.yml":
+          # Root workflow is verify-only (no GHCR publishing from upstream repo).
+          self.assertNotIn("packages: write", root_text)
+          self.assertNotIn("docker/login-action", root_text)
+          self.assertNotIn("docker push", root_text)
+
+          # Standalone/example workflow retains GHCR publishing for customers.
+          self.assertIn("packages: write", standalone_text)
+          self.assertIn("docker/login-action", standalone_text)
+          self.assertIn("docker push", standalone_text)
+
+          # Shared build and contract-verification steps must remain aligned.
+          build_marker = "      - name: Build Runner Image\n"
+          push_marker = "\n      - name: Push Runner Image\n"
+          self.assertIn(build_marker, normalized_root)
+          self.assertIn(build_marker, standalone_text)
+          self.assertIn(push_marker, standalone_text)
+          root_build_verify = normalized_root.split(build_marker, 1)[1].strip()
+          standalone_build_verify = (
+              standalone_text.split(build_marker, 1)[1]
+              .split(push_marker, 1)[0]
+              .strip()
+          )
+          self.assertEqual(
+              root_build_verify,
+              standalone_build_verify,
+              "Build and verification steps in root "
+              ".github/workflows/codemender-cicd-build-image.yml drifted from "
+              "codemender/cicd/.github/workflows/codemender-cicd-build-image.yml.",
+          )
+          continue
+
+        if filename == "codemender-cicd-ci.yml":
+          normalized_root = normalized_root.replace(
+              "name: CI (codemender/cicd)", "name: CI"
+          )
+          normalized_root = normalized_root.replace(
+              "    paths:\n"
+              "      - '**'\n"
+              "      - '.github/workflows/codemender-cicd-ci.yml'\n"
+              "      - '.github/CODEOWNERS'\n",
+              "",
+          )
+          normalized_root = normalized_root.replace(
+              "    defaults:\n"
+              "      run:\n"
+              "        working-directory: codemender/cicd\n",
+              "",
+          )
+        self.assertEqual(
+            normalized_root,
+            standalone_text,
+            f"Root .github/workflows/{filename} drifted from "
+            f"codemender/cicd/.github/workflows/{filename}. "
+            "Update both files together.",
+        )
+
+
+if __name__ == "__main__":
+  unittest.main()
+

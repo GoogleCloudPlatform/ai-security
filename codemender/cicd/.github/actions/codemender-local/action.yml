@@ -1,0 +1,302 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# CodeMender Local GitHub Action (composite)
+#
+# Used as a single step from a repository's own workflow:
+#
+#   - uses: actions/checkout@v4
+#   - uses: ./codemender/cicd/.github/actions/codemender-local
+#
+# Runs CodeMender (cm-runner) locally in Docker containers under gVisor on the
+# GitHub Actions runner VM.
+#
+# M3 (on-demand verification): when a collaborator replies `@codemender verify`
+# in a CodeMender fix thread (`pull_request_review_comment`), run a fast
+# pre-flight check (`--preflight`) before WIF/gVisor/Docker setup, then run
+# `cm-runner verify` in a gVisor container and update the thread reply in place.
+#
+# Security boundary: GitHub tokens are used only by host steps below (pulling
+# the image and posting PR comments). They are never passed into a cm-runner
+# container (ADR-0003).
+
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0001
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0003
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
+name: CodeMender (Local Runner)
+description: Run CodeMender (cm-runner) on pull requests using Docker and gVisor on the GitHub Actions runner VM.
+
+inputs:
+  runner_image:
+    description: >-
+      Required. Prebuilt cm-runner container image (built from
+      docker/runner.Dockerfile and pushed to your own container registry, or a
+      custom Bring-Your-Own-Image built `FROM` that image with your project's
+      dependencies pre-installed). This repository does not publish images to
+      GHCR; omitting this input fails fast with build and push instructions.
+    required: false
+    default: ''
+  gcp_project_id:
+    description: >-
+      Google Cloud project ID used by CodeMender (`GOOGLE_CLOUD_PROJECT`).
+    required: true
+  gcp_workload_identity_provider:
+    description: >-
+      Full Google Cloud Workload Identity Provider resource name
+      (`projects/<num>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`).
+    required: true
+  gcp_service_account:
+    description: >-
+      Google Cloud service account email for Workload Identity Federation.
+    required: true
+  registry_token:
+    description: >-
+      Optional. Token used only when pulling `runner_image` from your own GHCR
+      namespace. Defaults to the workflow's automatic token (`packages: read`).
+      Only needed when the image is in a GHCR namespace this repository's token
+      cannot read (e.g. another org). For non-GHCR private registries,
+      authenticate Docker before invoking this action.
+    required: false
+    default: ''
+  log_level:
+    description: cm-runner log level (debug, info, warning, error). Logs go to the job log.
+    required: false
+    default: info
+  container_runtime:
+    description: >-
+      Container runtime for cm-runner. `runsc` (default) installs gVisor and
+      runs the container under it, which cm's sandbox needs. `runc` is an
+      explicit opt-out: plain Docker, where cm's sandbox can't start.
+    required: false
+    default: runsc
+  gvisor_release:
+    description: >-
+      gVisor release to install when `container_runtime` is `runsc`, as
+      `yyyymmdd` or a point release `yyyymmdd.N`
+      (https://gvisor.dev/docs/user_guide/install/#versions). Pinned so every
+      run uses the same build.
+    required: false
+    default: '20260921.0'
+  fix:
+    description: >-
+      Whether CodeMender tries a fix for each finding and posts it on the PR.
+      On by default. Set to `false` to only scan. Each fix usually takes 10
+      minutes or more; fixes run in parallel up to `max_parallel_fixes`.
+    required: false
+    default: 'true'
+  max_parallel_fixes:
+    description: >-
+      Maximum number of `cm-runner fix` containers to run in parallel. Defaults
+      to `4` to bound CPU, memory and disk usage on standard GitHub-hosted
+      runners.
+    required: false
+    default: '4'
+  diff_workers:
+    description: >-
+      Number of concurrent workers for `cm-runner find-diff` (1..16).
+    required: false
+    default: '8'
+  artifact_retention_days:
+    description: >-
+      Number of days to retain the uploaded workflow artifacts: `report.sarif`,
+      `report.md`, one SARIF file per finding and one patch per fix.
+    required: false
+    default: '3'
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0001
+    # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
+    - name: Install action dependencies
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GITHUB_WORKSPACE: ${{ github.workspace }}
+      run: |
+        set -euo pipefail
+        if [[ -d "${GITHUB_WORKSPACE:-}/codemender/cicd/packages/repohost" ]]; then
+          PKG_DIR="${GITHUB_WORKSPACE}/codemender/cicd/packages"
+        elif [[ -d "${GITHUB_WORKSPACE:-}/packages/repohost" ]]; then
+          PKG_DIR="${GITHUB_WORKSPACE}/packages"
+        else
+          PKG_DIR="$(cd "${ACTION_PATH}/../../../packages" && pwd)"
+        fi
+        python -m pip install --quiet \
+          "${PKG_DIR}/artifactstore" \
+          "${PKG_DIR}/codemender" \
+          "${PKG_DIR}/launcher" \
+          "${PKG_DIR}/repohost[github]"
+
+    - name: Pre-flight check
+      id: preflight
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PYTHONDONTWRITEBYTECODE: '1'
+      run: cm-github --preflight
+
+    # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0003
+    - name: Validate runner_image
+      if: steps.preflight.outputs.should_run == 'true'
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.runner_image }}
+      run: |
+        set -euo pipefail
+        IMAGE="${IMAGE//[[:space:]]/}"
+        if [[ -z "$IMAGE" ]]; then
+          echo "::error title=Missing runner_image input::codemender-local requires a prebuilt runner_image built from docker/runner.Dockerfile and pushed to your own container registry (this repository does not publish images to GHCR)."
+          printf '%s\n' >&2 \
+            "Build and push your CodeMender runner image before running codemender-local:" \
+            "  1. Clone this repository and enter the codemender/cicd directory." \
+            "  2. Build docker/runner.Dockerfile:" \
+            "       make build-runner RUNNER_IMAGE=<your-registry>/codemender-runner:<tag>" \
+            "     (or: docker build -f docker/runner.Dockerfile -t <your-registry>/codemender-runner:<tag> .)" \
+            "  3. Push the image to your own container registry (for example, your org's GHCR or Artifact Registry):" \
+            "       docker push <your-registry>/codemender-runner:<tag>" \
+            "  4. Pass the image URI via the 'runner_image' input (or set the CODEMENDER_RUNNER_IMAGE repository variable)." \
+            "     For private registries other than GHCR, authenticate Docker before invoking this action." \
+            "See codemender/cicd/docker/README.md for full build and push instructions."
+          exit 1
+        fi
+
+    - name: Authenticate to Google Cloud (WIF)
+      if: steps.preflight.outputs.should_run == 'true'
+      id: gcp_auth
+      uses: google-github-actions/auth@v2
+      with:
+        project_id: ${{ inputs.gcp_project_id }}
+        workload_identity_provider: ${{ inputs.gcp_workload_identity_provider }}
+        service_account: ${{ inputs.gcp_service_account }}
+        create_credentials_file: true
+
+    - name: Install gVisor
+      if: steps.preflight.outputs.should_run == 'true' && inputs.container_runtime == 'runsc'
+      shell: bash
+      env:
+        GVISOR_RELEASE: ${{ inputs.gvisor_release }}
+      run: |
+        set -euo pipefail
+        START=$SECONDS
+        if [[ ! "$GVISOR_RELEASE" =~ ^[0-9]{8}(\.[0-9]+)?$ ]]; then
+          echo "::error::Invalid 'gvisor_release' (expected yyyymmdd or yyyymmdd.N)."
+          exit 1
+        fi
+        ARCH=$(uname -m)
+        URL="https://storage.googleapis.com/gvisor/releases/release/${GVISOR_RELEASE}/${ARCH}"
+        WORK=$(mktemp -d)
+        cd "$WORK"
+        curl -fsSLO "${URL}/gvisor.tar.zstd"
+        curl -fsSLO "${URL}/gvisor.tar.zstd.sha512"
+        sha512sum -c gvisor.tar.zstd.sha512
+        sudo tar --zstd -xf gvisor.tar.zstd -C /usr/local/bin
+        cd /
+        rm -rf "$WORK"
+        sudo /usr/local/bin/runsc install
+        sudo systemctl reload docker
+        /usr/local/bin/runsc --version
+        docker info --format '{{json .Runtimes}}' | grep -q '"runsc"' \
+          || { echo "::error::Docker did not register the runsc runtime."; exit 1; }
+        echo "::notice::gVisor ${GVISOR_RELEASE} (${ARCH}) installed in $((SECONDS - START))s."
+
+    # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0003
+    # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
+    - name: Pull cm-runner image
+      if: steps.preflight.outputs.should_run == 'true'
+      id: pull-image
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.runner_image }}
+        TOKEN: ${{ inputs.registry_token || github.token }}
+        ACTOR: ${{ github.actor }}
+      run: |
+        set -euo pipefail
+        IMAGE="${IMAGE//[[:space:]]/}"
+        if [[ -z "$IMAGE" ]]; then
+          echo "::error title=Missing runner_image input::codemender-local requires a prebuilt runner_image built from docker/runner.Dockerfile and pushed to your own container registry (this repository does not publish images to GHCR)."
+          printf '%s\n' >&2 \
+            "Build and push your CodeMender runner image before running codemender-local:" \
+            "  1. Clone this repository and enter the codemender/cicd directory." \
+            "  2. Build docker/runner.Dockerfile:" \
+            "       make build-runner RUNNER_IMAGE=<your-registry>/codemender-runner:<tag>" \
+            "     (or: docker build -f docker/runner.Dockerfile -t <your-registry>/codemender-runner:<tag> .)" \
+            "  3. Push the image to your own container registry (for example, your org's GHCR or Artifact Registry):" \
+            "       docker push <your-registry>/codemender-runner:<tag>" \
+            "  4. Pass the image URI via the 'runner_image' input (or set the CODEMENDER_RUNNER_IMAGE repository variable)." \
+            "See codemender/cicd/docker/README.md for full build and push instructions."
+          exit 1
+        fi
+        if [[ "$IMAGE" == ghcr.io/* ]]; then
+          repo_part="${IMAGE%:*}"
+          tag_part="${IMAGE##*:}"
+          if [[ "${repo_part}" == "${IMAGE}" ]]; then
+            IMAGE="${IMAGE,,}:latest"
+          else
+            IMAGE="${repo_part,,}:${tag_part}"
+          fi
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+        fi
+        if ! docker pull "$IMAGE"; then
+          echo "::error title=Failed to pull runner_image::Could not pull '${IMAGE}'. Build and push docker/runner.Dockerfile to your own container registry first (see codemender/cicd/docker/README.md)."
+          printf '%s\n' >&2 \
+            "To build and push '${IMAGE}' before running codemender-local:" \
+            "  1. From codemender/cicd, build: make build-runner RUNNER_IMAGE=${IMAGE}" \
+            "  2. Push to your registry:       docker push ${IMAGE}" \
+            "  3. Verify registry auth:        For private GHCR images, grant 'packages: read' (or pass 'registry_token'); for other private registries, authenticate Docker before invoking this action." \
+            "See codemender/cicd/docker/README.md for full instructions."
+          exit 1
+        fi
+        echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+
+    - name: Run CodeMender
+      if: steps.preflight.outputs.should_run == 'true'
+      shell: bash
+      env:
+        CODEMENDER_BACKEND: "local"
+        CODEMENDER_RUNNER_IMAGE: ${{ steps.pull-image.outputs.image || inputs.runner_image }}
+        CODEMENDER_LOG_LEVEL: ${{ inputs.log_level }}
+        CODEMENDER_CONTAINER_RUNTIME: ${{ inputs.container_runtime }}
+        CODEMENDER_DIFF_WORKERS: ${{ inputs.diff_workers }}
+        CODEMENDER_FIX: ${{ inputs.fix }}
+        CODEMENDER_MAX_PARALLEL_FIXES: ${{ inputs.max_parallel_fixes }}
+        CODEMENDER_VERIFY_REPLY_ID: ${{ steps.preflight.outputs.verify_reply_id }}
+        CODEMENDER_OUT_DIR: ${{ runner.temp }}/codemender-out-${{ github.run_id }}-${{ github.run_attempt }}
+        GOOGLE_CLOUD_PROJECT: ${{ inputs.gcp_project_id }}
+        GOOGLE_GHA_CREDS_PATH: ${{ steps.gcp_auth.outputs.credentials_file_path }}
+        GITHUB_TOKEN: ${{ github.token }}
+        PYTHONDONTWRITEBYTECODE: '1'
+      run: exec cm-github
+
+    - name: Upload CodeMender report artifacts
+      if: always() && steps.preflight.outputs.should_run == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: codemender-report-pr-${{ github.event.pull_request.number || github.run_id }}
+        path: |
+          ${{ runner.temp }}/codemender-out-${{ github.run_id }}-${{ github.run_attempt }}/report.sarif
+          ${{ runner.temp }}/codemender-out-${{ github.run_id }}-${{ github.run_attempt }}/report.md
+          ${{ runner.temp }}/codemender-out-${{ github.run_id }}-${{ github.run_attempt }}/findings/*.sarif
+          ${{ runner.temp }}/codemender-out-${{ github.run_id }}-${{ github.run_attempt }}/fixes/*.diff
+          ${{ runner.temp }}/codemender-out-${{ github.run_id }}-${{ github.run_attempt }}/verified/*.sarif
+        if-no-files-found: ignore
+        retention-days: ${{ inputs.artifact_retention_days }}

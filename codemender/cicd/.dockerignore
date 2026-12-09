@@ -1,0 +1,43 @@
+# Governing: docs/openspec/specs/tech/components/runner-container-packaging/spec.md#req-0004
+# Governing: docs/openspec/specs/tech/systems/codemender-runner/spec.md#req-0001
+
+# Git, CI/CD, and non-package directories
+.git/
+.github/
+docs/
+scripts/
+dist/
+terraform/
+
+# Virtual environments, build artifacts, and Python bytecode
+.venv/
+venv/
+env/
+.pytest_cache/
+*.egg-info/
+build/
+**/__pycache__/
+**/*.pyc
+**/*.py[cod]
+**/*$py.class
+
+# Co-located unit tests and test fixtures (ADR-0005)
+**/test_*.py
+**/*_test.py
+**/testdata/
+
+# Local state, transit caches, databases, and logs
+.cm_project/
+.codemender_transit/
+state.db
+*.db
+*.sqlite
+*.sqlite3
+*.log
+report.html
+report.json
+report.sarif
+
+# Secrets, credentials, and local certificates
+*.key
+*.pem
