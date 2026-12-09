@@ -59,10 +59,10 @@ sdd_extends: docs/openspec/specs/tech/components/repohost/spec.md
   - *Always exit `0` and rely solely on GitLab MR approval policies:* Leaves GitLab Free and Premium repositories without merge gating because `reports: sarif:` ingestion and security approval policies require GitLab Ultimate.
   - *Separate downstream `codemender-gate` CI job:* Adds extra runner queue wait, container pull, and WIF token exchange overhead on every MR pipeline.
 
-### Decision 5: In-Process WIF Impersonation of Per-Project Service Accounts {#decision-5}
+### Decision 5: In-Process WIF Impersonation of Shared Coordinator Service Account {#decision-5}
 
 - **Implements:** [REQ-0005](spec.md#req-0005).
-- **Choice:** `cm-gitlab` writes `GCP_OIDC_TOKEN` and an `external_account` ADC file (`0600`, outside `$CI_PROJECT_DIR`) impersonating the project's dedicated `GCP_SERVICE_ACCOUNT` ([Terraform REQ-0004](../terraform/spec.md#req-0004)), since Cloud Run does not support federated principals directly.
+- **Choice:** `cm-gitlab` writes `GCP_OIDC_TOKEN` and an `external_account` ADC file (`0600`, outside `$CI_PROJECT_DIR`) impersonating the shared coordinator `GCP_SERVICE_ACCOUNT` ([Terraform (GitLab) Decision 2](../terraform-gitlab/design.md#decision-2), [Terraform REQ-0004](../terraform/spec.md#req-0004)), since Cloud Run does not support federated principals directly.
 
 ### Decision 6: Deterministic MR + Commit Scan Prefix {#decision-6}
 
