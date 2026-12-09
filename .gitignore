@@ -47,8 +47,7 @@ override.tf.json
 *_override.tf
 *_override.tf.json
 
-!terraform/gcp_override.tf
-!.github/terraform/gcp_override.tf
+!codemender/cicd/terraform/gcp_override.tf
 
 # Local task breakdown file
 tasks.md
