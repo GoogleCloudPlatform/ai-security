@@ -95,12 +95,12 @@ run "storage_iam_bindings" {
   command = plan
 
   assert {
-    condition     = length(google_project_iam_member.cloudbuild_run_developer) > 0
-    error_message = "Cloud Build SAs must be granted run.developer role on the project."
+    condition     = length(google_artifact_registry_repository_iam_member.cloudbuild_ar_writer) > 0
+    error_message = "Cloud Build SAs must be granted roles/artifactregistry.writer on the Docker repository."
   }
 
   assert {
-    condition     = length(google_service_account_iam_member.cloudbuild_runner_sa_user) > 0
-    error_message = "Cloud Build SAs must be granted iam.serviceAccountUser role on the runner SA."
+    condition     = google_service_account_iam_member.cloudbuild_runner_sa_user.role == "roles/iam.serviceAccountUser"
+    error_message = "Dedicated Cloud Build SA must be granted iam.serviceAccountUser role on the runner SA."
   }
 }

@@ -60,8 +60,13 @@ run "iam_resources_created_correctly" {
   }
 
   assert {
-    condition     = google_storage_bucket_iam_member.runner_reports_admin.role == "roles/storage.objectUser" && google_storage_bucket_iam_member.runner_reports_admin.member == "serviceAccount:test-iam-runner-sa@test-project-123.iam.gserviceaccount.com"
-    error_message = "Runner SA must be granted roles/storage.objectUser on the transit/reports bucket."
+    condition     = google_storage_bucket_iam_member.runner_reports_creator.role == "roles/storage.objectCreator" && google_storage_bucket_iam_member.runner_reports_creator.member == "serviceAccount:test-iam-runner-sa@test-project-123.iam.gserviceaccount.com"
+    error_message = "Runner SA must be granted roles/storage.objectCreator on the transit/reports bucket."
+  }
+
+  assert {
+    condition     = google_storage_bucket_iam_member.runner_reports_viewer.role == "roles/storage.objectViewer" && google_storage_bucket_iam_member.runner_reports_viewer.member == "serviceAccount:test-iam-runner-sa@test-project-123.iam.gserviceaccount.com"
+    error_message = "Runner SA must be granted roles/storage.objectViewer on the transit/reports bucket."
   }
 
   assert {
@@ -78,6 +83,11 @@ run "iam_resources_created_correctly" {
   assert {
     condition     = google_project_iam_member.cloudbuild_sa_run_viewer.role == "roles/run.viewer" && google_project_iam_member.cloudbuild_sa_run_viewer.member == "serviceAccount:test-iam-cloudbuild-sa@test-project-123.iam.gserviceaccount.com"
     error_message = "Dedicated Cloud Build SA must be granted roles/run.viewer for LRO update polling."
+  }
+
+  assert {
+    condition     = google_service_account_iam_member.cloudbuild_runner_sa_user.role == "roles/iam.serviceAccountUser" && google_service_account_iam_member.cloudbuild_runner_sa_user.member == "serviceAccount:test-iam-cloudbuild-sa@test-project-123.iam.gserviceaccount.com"
+    error_message = "Dedicated Cloud Build SA must be granted roles/iam.serviceAccountUser on the runner SA."
   }
 }
 
