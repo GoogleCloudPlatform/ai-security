@@ -65,10 +65,26 @@ variable "gcs_transit_bucket_name" {
   }
 }
 
-variable "cloud_run_runtime_sa_emails" {
-  type        = list(string)
-  default     = []
-  description = "List of Cloud Run Job runtime Service Account email addresses (e.g. runner_service_account_email from terraform/modules/gcp) that the WIF Service Account is authorized to actAs (roles/iam.serviceAccountUser) when execution_mode is 'cloud_run'."
+variable "cloud_run_job_name" {
+  type        = string
+  default     = ""
+  description = "Name of the Cloud Run v2 Job (e.g. runner_job_name from terraform/modules/gcp) that the WIF Coordinator SA is authorized to execute with overrides and view when execution_mode is 'cloud_run'."
+
+  validation {
+    condition     = var.execution_mode != "cloud_run" || length(trimspace(var.cloud_run_job_name)) > 0
+    error_message = "cloud_run_job_name is required when execution_mode is 'cloud_run'."
+  }
+}
+
+variable "cloud_run_job_location" {
+  type        = string
+  default     = ""
+  description = "GCP location/region of the target Cloud Run v2 Job (e.g. 'us-central1') when execution_mode is 'cloud_run'."
+
+  validation {
+    condition     = var.execution_mode != "cloud_run" || length(trimspace(var.cloud_run_job_location)) > 0
+    error_message = "cloud_run_job_location is required when execution_mode is 'cloud_run'."
+  }
 }
 
 # --- Repo-Host-Agnostic Workload Identity Federation (WIF) Inputs ---

@@ -105,6 +105,16 @@ run "cloud_run_mode_composition" {
     condition     = output.cloud_run_cloudbuild_trigger_id == null
     error_message = "Expected cloud_run_cloudbuild_trigger_id to be null when cloudbuild_connection is unset."
   }
+
+  assert {
+    condition     = length(module.wif.google_cloud_run_v2_job_iam_member.cloud_run_job_executor) == 1 && module.wif.google_cloud_run_v2_job_iam_member.cloud_run_job_executor[0].role == "roles/run.jobsExecutorWithOverrides" && module.wif.google_cloud_run_v2_job_iam_member.cloud_run_job_executor[0].location == "us-central1"
+    error_message = "Expected module.wif to bind job-scoped roles/run.jobsExecutorWithOverrides on the provisioned Cloud Run Job."
+  }
+
+  assert {
+    condition     = length(module.wif.google_cloud_run_v2_job_iam_member.cloud_run_job_viewer) == 1 && module.wif.google_cloud_run_v2_job_iam_member.cloud_run_job_viewer[0].role == "roles/run.viewer" && module.wif.google_cloud_run_v2_job_iam_member.cloud_run_job_viewer[0].location == "us-central1"
+    error_message = "Expected module.wif to bind job-scoped roles/run.viewer on the provisioned Cloud Run Job."
+  }
 }
 
 run "cloud_run_mode_cloudbuild_trigger_auto_derives_github_repo_uri" {

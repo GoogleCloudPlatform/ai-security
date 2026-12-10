@@ -36,10 +36,16 @@ resource "google_service_account" "cloudbuild_sa" {
 # Governing: docs/openspec/specs/tech/components/artifact-cache/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0004
 # Governing: docs/openspec/specs/tech/systems/security-and-trust-zones/spec.md#req-0005
-# Bucket-level IAM for Runner SA
-resource "google_storage_bucket_iam_member" "runner_reports_admin" {
+# Bucket-level IAM for Runner SA (write-once objectCreator + objectViewer, no overwrite/delete)
+resource "google_storage_bucket_iam_member" "runner_reports_creator" {
   bucket = google_storage_bucket.reports.name
-  role   = "roles/storage.objectUser"
+  role   = "roles/storage.objectCreator"
+  member = "serviceAccount:${google_service_account.runner_sa.email}"
+}
+
+resource "google_storage_bucket_iam_member" "runner_reports_viewer" {
+  bucket = google_storage_bucket.reports.name
+  role   = "roles/storage.objectViewer"
   member = "serviceAccount:${google_service_account.runner_sa.email}"
 }
 
@@ -64,18 +70,6 @@ resource "google_project_iam_member" "runner_aiplatform_user" {
   member  = "serviceAccount:${google_service_account.runner_sa.email}"
 }
 
-# Grant Cloud Run Developer to default Cloud Build SAs so manual gcloud builds submit runs can update the Cloud Run Job image
-resource "google_project_iam_member" "cloudbuild_run_developer" {
-  for_each = local.default_cloudbuild_service_accounts
-  project  = var.project_id
-  role     = "roles/run.developer"
-  member   = each.value
-  depends_on = [
-    google_project_service.enabled_services["iam.googleapis.com"],
-    google_project_service.enabled_services["cloudbuild.googleapis.com"],
-  ]
-}
-
 # Governing: docs/openspec/specs/tech/components/cloud-build/spec.md#req-0002
 # Grant job-scoped Cloud Run Developer + project Cloud Run Viewer (for LRO polling) to the dedicated Cloud Build SA
 resource "google_cloud_run_v2_job_iam_member" "cloudbuild_sa_job_developer" {
@@ -96,10 +90,11 @@ resource "google_project_iam_member" "cloudbuild_sa_run_viewer" {
   ]
 }
 
-# Grant Service Account User to Cloud Build SAs on the Runner SA
+# Governing: docs/openspec/specs/tech/components/cloud-build/spec.md#req-0002
+# Grant Service Account User strictly to the dedicated Cloud Build SA on the Runner SA
+# (required for gcloud run jobs update in cloudbuild.yaml; default Cloud Build SAs receive no Cloud Run or actAs IAM)
 resource "google_service_account_iam_member" "cloudbuild_runner_sa_user" {
-  for_each           = local.cloudbuild_service_accounts
   service_account_id = google_service_account.runner_sa.name
   role               = "roles/iam.serviceAccountUser"
-  member             = each.value
+  member             = "serviceAccount:${google_service_account.cloudbuild_sa.email}"
 }

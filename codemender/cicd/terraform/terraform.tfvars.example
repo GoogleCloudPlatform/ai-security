@@ -63,9 +63,9 @@ gcp_wif_provider_id = "codemender-wif-provider"
 #   them into terraform/modules/wif and terraform/modules/github without manual wiring.
 #   GitHub Actions acts as an orchestrator staging repository snapshots to GCS and
 #   triggering remote Cloud Run Job execution. The WIF Service Account is granted
-#   roles/run.developer, roles/storage.objectUser on the transit bucket, and
-#   roles/iam.serviceAccountUser on Cloud Run runtime SAs (Vertex AI permissions
-#   reside solely on Cloud Run SAs).
+#   job-scoped roles/run.jobsExecutorWithOverrides and roles/run.viewer on the
+#   target Cloud Run Job, plus roles/storage.objectUser on the transit bucket
+#   (Vertex AI permissions reside solely on the Cloud Run runtime SA).
 #
 # - "local": Runs cm-runner directly on the GitHub Actions runner host
 #   (LocalDockerLauncher). The WIF Service Account is granted roles/aiplatform.user
