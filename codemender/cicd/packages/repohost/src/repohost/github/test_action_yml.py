@@ -63,7 +63,7 @@ class TestCompositeActionsDualModeAndRunnerImage(unittest.TestCase):
             content, "Install action dependencies"
         )
         self.assertIn(
-            'if [[ -d "${GITHUB_WORKSPACE:-}/codemender/cicd/packages/repohost" ]]; then',
+            'if has_all_pkgs "${GITHUB_WORKSPACE:-}/codemender/cicd/packages"; then',
             run_script,
         )
         self.assertIn(
@@ -102,9 +102,10 @@ class TestCompositeActionsDualModeAndRunnerImage(unittest.TestCase):
         )
         fake_python.chmod(0o755)
 
-        # Case 1: Self-testing workspace WITH packages/repohost
+        # Case 1: Self-testing workspace WITH all 4 packages
         selftest_ws = tmp_path / "selftest_workspace"
-        (selftest_ws / "packages" / "repohost").mkdir(parents=True)
+        for pkg in ("artifactstore", "codemender", "launcher", "repohost"):
+          (selftest_ws / "packages" / pkg).mkdir(parents=True)
         env_selftest = {
             "PATH": f"{fake_bin}:/usr/bin:/bin",
             "ACTION_PATH": str(action_path),
@@ -152,6 +153,33 @@ class TestCompositeActionsDualModeAndRunnerImage(unittest.TestCase):
         )
         self.assertIn(
             f"{action_pkgs.resolve()}/repohost[github]", pip_args_external
+        )
+
+        # Case 3: External target repo WITH partial packages/repohost (missing artifactstore)
+        partial_ws = tmp_path / "partial_vendored_repo"
+        (partial_ws / "packages" / "repohost").mkdir(parents=True)
+        env_partial = {
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "ACTION_PATH": str(action_path),
+            "GITHUB_WORKSPACE": str(partial_ws),
+        }
+        res_partial = subprocess.run(
+            ["bash", "-c", run_script],
+            env=env_partial,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_partial.returncode, 0, msg=res_partial.stderr)
+        pip_args_partial = pip_log.read_text(encoding="utf-8")
+        self.assertIn(
+            f"{action_pkgs.resolve()}/artifactstore", pip_args_partial
+        )
+        self.assertIn(
+            f"{action_pkgs.resolve()}/codemender", pip_args_partial
+        )
+        self.assertIn(
+            f"{action_pkgs.resolve()}/repohost[github]", pip_args_partial
         )
 
   def test_codemender_cloud_run_inputs_optional_and_blank_default_in_yaml(self):
