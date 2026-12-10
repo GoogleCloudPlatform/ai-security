@@ -889,6 +889,43 @@ class TestCloudRunClient(unittest.TestCase):
         receipt = ExecutionReceipt(command="verify")
         self.assertEqual(receipt.stdout, payload)
 
+  def test_execution_receipt_resolve_stdout_confines_sarif_to_out_dir(self):
+    from launcher.cloudrun.client import ExecutionReceipt  # pylint: disable=g-import-not-at-top
+
+    with tempfile.TemporaryDirectory() as tmp:
+      out_dir = os.path.join(tmp, "out")
+      os.makedirs(out_dir)
+      outside_secret = os.path.join(tmp, "secret.sarif")
+      with open(outside_secret, "wb") as f:
+        f.write(b"TOP_SECRET")
+      escaping_link = os.path.join(out_dir, "escape.sarif")
+      os.symlink(outside_secret, escaping_link)
+
+      inside_sarif = os.path.join(out_dir, "custom.sarif")
+      with open(inside_sarif, "wb") as f:
+        f.write(b'{"version": "2.1.0"}')
+
+      with patch.dict(os.environ, {"CODEMENDER_OUT_DIR": out_dir}, clear=False):
+        # Absolute path outside out_dir must be rejected
+        rec_abs = ExecutionReceipt(artifacts={"sarif": outside_secret})
+        self.assertEqual(rec_abs.stdout, b"")
+        # Relative traversal outside out_dir must be rejected
+        rec_trav = ExecutionReceipt(
+            artifacts={"sarif": os.path.join(out_dir, "..", "secret.sarif")}
+        )
+        self.assertEqual(rec_trav.stdout, b"")
+        # Symlink escaping out_dir must be rejected
+        rec_sym = ExecutionReceipt(artifacts={"sarif": escaping_link})
+        self.assertEqual(rec_sym.stdout, b"")
+        # Path strictly inside out_dir is allowed
+        rec_ok = ExecutionReceipt(artifacts={"sarif": f"file://{inside_sarif}"})
+        self.assertEqual(rec_ok.stdout, b'{"version": "2.1.0"}')
+
+      # Unset CODEMENDER_OUT_DIR must not read arbitrary paths
+      with patch.dict(os.environ, {"CODEMENDER_OUT_DIR": ""}, clear=False):
+        rec_no_out = ExecutionReceipt(artifacts={"sarif": outside_secret})
+        self.assertEqual(rec_no_out.stdout, b"")
+
 
 class TestPackageWorkspace(unittest.TestCase):
 

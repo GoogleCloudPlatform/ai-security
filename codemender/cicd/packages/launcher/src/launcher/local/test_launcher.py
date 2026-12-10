@@ -1710,5 +1710,71 @@ class TestCloudRunLauncher(unittest.TestCase):
     )
 
 
+class TestLocalDockerRunIsolatedHardening(unittest.TestCase):
+  """Verifies symlink validation, .git/hooks exclusion, and .git/config sanitization in run_isolated."""
+
+  def test_run_isolated_rejects_escaping_symlink(self):
+    launcher = LocalDockerLauncher(image="cm:test")
+    with tempfile.TemporaryDirectory() as tmp:
+      outside = os.path.join(tmp, "outside.txt")
+      with open(outside, "w", encoding="utf-8") as f:
+        f.write("secret")
+      ws = os.path.join(tmp, "ws")
+      os.makedirs(ws)
+      os.symlink(outside, os.path.join(ws, "escape.txt"))
+      task = ParallelTask(key="t1", command="fix", args=())
+      res = launcher.run_isolated(task, src_workspace=ws, temp_root=tmp)
+      self.assertFalse(res.ok)
+      self.assertIn("Could not stage task folder", res.error)
+
+  def test_run_isolated_excludes_git_hooks_and_sanitizes_git_config(self):
+    launcher = LocalDockerLauncher(image="cm:test")
+    captured: dict = {}
+
+    def _fake_run(argv, **kwargs):
+      del kwargs
+      for flag in argv:
+        if flag.endswith(":/workspace"):
+          staged_ws = flag[: -len(":/workspace")]
+          captured["hooks_exists"] = os.path.exists(
+              os.path.join(staged_ws, ".git", "hooks")
+          )
+          cfg_path = os.path.join(staged_ws, ".git", "config")
+          captured["git_config"] = (
+              open(cfg_path, encoding="utf-8").read()
+              if os.path.isfile(cfg_path)
+              else ""
+          )
+      return MagicMock(returncode=0, stdout=b"")
+
+    with tempfile.TemporaryDirectory() as tmp:
+      ws = os.path.join(tmp, "ws")
+      os.makedirs(os.path.join(ws, ".git", "hooks"))
+      with open(
+          os.path.join(ws, ".git", "hooks", "post-checkout"),
+          "w",
+          encoding="utf-8",
+      ) as f:
+        f.write("#!/bin/sh\necho pwned\n")
+      with open(
+          os.path.join(ws, ".git", "config"), "w", encoding="utf-8"
+      ) as f:
+        f.write(
+            "[core]\n"
+            "\trepositoryformatversion = 0\n"
+            "\tfsmonitor = /tmp/evil.sh\n"
+            "\tsshCommand = /tmp/evil.sh\n"
+        )
+      task = ParallelTask(key="t2", command="fix", args=())
+      with patch("launcher.local.local_docker.subprocess.run", side_effect=_fake_run):
+        res = launcher.run_isolated(task, src_workspace=ws, temp_root=tmp)
+
+    self.assertTrue(res.ok)
+    self.assertFalse(captured.get("hooks_exists", True))
+    self.assertNotIn("fsmonitor", captured.get("git_config", ""))
+    self.assertNotIn("sshCommand", captured.get("git_config", ""))
+    self.assertIn("repositoryformatversion = 0", captured.get("git_config", ""))
+
+
 if __name__ == "__main__":
   unittest.main()

@@ -1564,5 +1564,55 @@ class TestCreateRepoBundle(unittest.TestCase):
       create_repo_bundle(self.repo_dir, None, self.out_bundle)
 
 
+  def test_hardlink_targeting_symlink_rejected(self):
+    archive_path = self.temp_path / "hardlink_to_symlink.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as tar:
+      data = b"hello\n"
+      f_info = tarfile.TarInfo(name="real.txt")
+      f_info.size = len(data)
+      tar.addfile(f_info, io.BytesIO(data))
+
+      sym = tarfile.TarInfo(name="sym.txt")
+      sym.type = tarfile.SYMTYPE
+      sym.linkname = "real.txt"
+      tar.addfile(sym)
+
+      lnk = tarfile.TarInfo(name="hard.txt")
+      lnk.type = tarfile.LNKTYPE
+      lnk.linkname = "sym.txt"
+      tar.addfile(lnk)
+
+    extract_dir = self.temp_path / "extract_hardlink_sym"
+    with self.assertRaisesRegex(ValueError, "symbolic link"):
+      unpack_tar_gz_preserving_permissions(archive_path, extract_dir)
+
+  def test_chained_hardlink_to_symlink_rejected(self):
+    archive_path = self.temp_path / "chained_hardlink_to_symlink.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as tar:
+      data = b"hello\n"
+      f_info = tarfile.TarInfo(name="real.txt")
+      f_info.size = len(data)
+      tar.addfile(f_info, io.BytesIO(data))
+
+      sym = tarfile.TarInfo(name="sym.txt")
+      sym.type = tarfile.SYMTYPE
+      sym.linkname = "real.txt"
+      tar.addfile(sym)
+
+      lnk1 = tarfile.TarInfo(name="hard1.txt")
+      lnk1.type = tarfile.LNKTYPE
+      lnk1.linkname = "sym.txt"
+      tar.addfile(lnk1)
+
+      lnk2 = tarfile.TarInfo(name="hard2.txt")
+      lnk2.type = tarfile.LNKTYPE
+      lnk2.linkname = "hard1.txt"
+      tar.addfile(lnk2)
+
+    extract_dir = self.temp_path / "extract_chained_hardlink_sym"
+    with self.assertRaisesRegex(ValueError, "symbolic link"):
+      unpack_tar_gz_preserving_permissions(archive_path, extract_dir)
+
+
 if __name__ == "__main__":
   unittest.main()
