@@ -212,3 +212,20 @@ Delayed `verify` jobs MUST consume `ArtifactStore.get_finding_sarif(finding_id, 
 #### Scenario: Comment fallback on missing or errored artifact store lookup
 - **WHEN** `ArtifactStore.get_finding_sarif()` returns `None` or raises `ArtifactStoreError` in an `InMemoryArtifactStore` test or live `verify` run
 - **THEN** orchestration MUST emit a warning, synthesize a valid 1-result SARIF 2.1.0 slice from trusted bot comments, and proceed with verification.
+
+---
+
+### REQ-0011: Finding Severity Labels {#req-0011}
+
+The sticky summary MUST display each finding's severity as a human-readable label decoded from the SARIF result's own `properties.security-severity` score, never from the SARIF `level`:
+1. **Result-Only Source:** Severity MUST be read only from the result's `properties.security-severity`. The SARIF `level` and the rule-level `properties.security-severity` MUST NOT be used, because `level` collapses Critical and High into `error` and a rule's score MAY reflect a different result sharing that rule.
+2. **CodeMender Severity Bands:** A valid score MUST map to the same severity label that CodeMender assigns to that score, so the Severity cell always matches CodeMender's own classification. When CodeMender changes how it maps severities to `security-severity` scores, these bands MUST change to match. The current bands, which decode CodeMender's current scores (Critical 9.0, High 7.5, Medium 5.0, Low 2.0), are `Critical` (≥ 9.0), `High` (≥ 7.0), `Medium` (≥ 4.0), and `Low` (> 0.0). A valid score is a number, or a string parsing to a number, greater than 0.0 and at most 10.0.
+3. **Not Reported:** When the result has no valid score (missing, non-numeric, non-finite, boolean, ≤ 0.0, or > 10.0), the Severity cell MUST read `Not reported` rather than substituting another value.
+
+#### Scenario: Labels decoded from result-level scores at band boundaries
+- **WHEN** the current CodeMender bands apply and SARIF results carry `properties.security-severity` values `"10.0"`, `"9.0"`, `"8.9"`, `"7.0"`, `"6.9"`, `"4.0"`, `"3.9"`, and `"0.1"`, each with `level: "error"`
+- **THEN** the summary Severity cells MUST read `Critical`, `Critical`, `High`, `High`, `Medium`, `Medium`, `Low`, and `Low`, and MUST NOT contain `error`.
+
+#### Scenario: Missing, invalid, or rule-only scores
+- **WHEN** a SARIF result has no `properties.security-severity`, has a value of `"high"`, `"0.0"`, `"11"`, or `true`, or carries a score only on its rule descriptor
+- **THEN** the summary Severity cell MUST read `Not reported`.

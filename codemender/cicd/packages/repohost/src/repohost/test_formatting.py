@@ -14,6 +14,7 @@
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0009
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0011
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0007
 # Governing: docs/openspec/specs/tech/systems/codemender-runner/spec.md#req-0001
@@ -25,6 +26,7 @@ import time
 import unittest
 
 from codemender.cm import Finding
+from codemender.sarif import SarifDocument
 from repohost.formatting import (
     CELL_DISMISSED,
     CELL_FAILED,
@@ -586,6 +588,7 @@ class TestWorkflowFormatting(unittest.TestCase):
         finding_id="find-1",
         rule_id="CWE-79",
         level="error",
+        severity="HIGH",
         message="XSS",
         file_path="app/web.py",
         start_line=42,
@@ -596,13 +599,13 @@ class TestWorkflowFormatting(unittest.TestCase):
         summary,
     )
     self.assertIn(
-        "| find-1 | error | CWE-79 | XSS | app/web.py:42 | Fixed |", summary
+        "| find-1 | High | CWE-79 | XSS | app/web.py:42 | Fixed |", summary
     )
 
     # REQ-0009.1: Default status uses CELL_WORKING when omitted
     default_status_summary = default_render_summary([finding])
     self.assertIn(
-        f"| find-1 | error | CWE-79 | XSS | app/web.py:42 | {CELL_WORKING} |",
+        f"| find-1 | High | CWE-79 | XSS | app/web.py:42 | {CELL_WORKING} |",
         default_status_summary,
     )
 
@@ -627,12 +630,13 @@ class TestWorkflowFormatting(unittest.TestCase):
     self.assertIn("❌ **CodeMender scan failed.**", partial_err_summary)
     self.assertIn("Run was cancelled or interrupted.", partial_err_summary)
     self.assertIn(
-        f"| find-1 | error | CWE-79 | XSS | app/web.py:42"
+        f"| find-1 | High | CWE-79 | XSS | app/web.py:42"
         f" | [{CELL_SUGGESTED}](https://example.com/c1) |",
         partial_err_summary,
     )
     self.assertIn(
-        f"| find-2 | warning | CWE-89 | SQLi | app/db.py:12 | {CELL_FAILED} |",
+        f"| find-2 | Not reported | CWE-89 | SQLi | app/db.py:12"
+        f" | {CELL_FAILED} |",
         partial_err_summary,
     )
     self.assertLess(
@@ -760,25 +764,104 @@ class TestWorkflowFormatting(unittest.TestCase):
     expected_title = "T" * (MAX_FINDING_TITLE_LENGTH - 1) + "…"
     expected_rule = "R" * (MAX_FINDING_TITLE_LENGTH - 1) + "…"
     self.assertIn(
-        f"| f-title | error | CWE-89 | {expected_title} | db.py:7"
+        f"| f-title | Not reported | CWE-89 | {expected_title} | db.py:7"
         f" | {CELL_WORKING} |",
         summary,
     )
     self.assertIn(
-        f"| f-rule | warning | {expected_rule} | — | api.py:9"
+        f"| f-rule | Not reported | {expected_rule} | — | api.py:9"
         f" | {CELL_WORKING} |",
         summary,
     )
     self.assertIn(
-        f"| f-exact | note | {'Q' * MAX_FINDING_TITLE_LENGTH} | —"
+        f"| f-exact | Not reported | {'Q' * MAX_FINDING_TITLE_LENGTH} | —"
         f" | ok.py:1 | {CELL_WORKING} |",
         summary,
     )
     expected_ent = "A" * (MAX_FINDING_TITLE_LENGTH - 2) + "&lt;…"
     self.assertIn(
-        f"| f-ent | error | CWE-79 | {expected_ent} | ui.py:3"
+        f"| f-ent | Not reported | CWE-79 | {expected_ent} | ui.py:3"
         f" | {CELL_WORKING} |",
         summary,
+    )
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0011
+  def test_default_render_summary_severity_labels(self) -> None:
+    for severity, label in (
+        ("CRITICAL", "Critical"),
+        ("HIGH", "High"),
+        ("MEDIUM", "Medium"),
+        ("LOW", "Low"),
+        ("high", "High"),
+        ("", "Not reported"),
+        ("  ", "Not reported"),
+    ):
+      with self.subTest(severity=severity):
+        summary = default_render_summary([
+            Finding(
+                finding_id="sev-1",
+                rule_id="CWE-79",
+                level="error",
+                severity=severity,
+                message="XSS",
+                file_path="app/web.py",
+                start_line=4,
+            )
+        ])
+        self.assertIn(
+            f"| sev-1 | {label} | CWE-79 | XSS | app/web.py:4"
+            f" | {CELL_WORKING} |",
+            summary,
+        )
+        self.assertNotIn("| error |", summary)
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0011
+  def test_default_render_summary_from_cm_sarif(self) -> None:
+    def result(score: str | None, uri: str) -> dict[str, object]:
+      entry: dict[str, object] = {
+          "ruleId": "CWE-79",
+          "level": "error",
+          "message": {"text": "XSS"},
+          "locations": [{
+              "physicalLocation": {
+                  "artifactLocation": {"uri": uri},
+                  "region": {"startLine": 1},
+              }
+          }],
+      }
+      if score is not None:
+        entry["properties"] = {"security-severity": score}
+      return entry
+
+    report = SarifDocument.from_dict({
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "CodeMender",
+                    "rules": [{
+                        "id": "CWE-79",
+                        "properties": {"security-severity": "9.0"},
+                    }],
+                }
+            },
+            "results": [
+                result("9.0", "a.ts"),
+                result("7.5", "b.ts"),
+                result("5.0", "c.ts"),
+                result("2.0", "d.ts"),
+                result(None, "e.ts"),
+            ],
+        }],
+    })
+    summary = default_render_summary(report.to_findings())
+    severities = [
+        line.split(" | ")[1]
+        for line in summary.splitlines()
+        if line.startswith("| ") and line.endswith(f"{CELL_WORKING} |")
+    ]
+    self.assertEqual(
+        severities, ["Critical", "High", "Medium", "Low", "Not reported"]
     )
 
   def test_default_render_verify_reply(self) -> None:
@@ -908,6 +991,7 @@ class TestSummaryParsingAndReconstruction(unittest.TestCase):
                 finding_id="fp-1",
                 rule_id="CWE-89",
                 level="error",
+                severity="CRITICAL",
                 title="SQL injection",
                 file_path="src/db/query.py",
                 start_line=12,
@@ -930,6 +1014,30 @@ class TestSummaryParsingAndReconstruction(unittest.TestCase):
     phys = result["locations"][0]["physicalLocation"]
     self.assertEqual(phys["artifactLocation"]["uri"], "src/db/query.py")
     self.assertEqual(phys["region"], {"startLine": 12, "endLine": 12})
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0011
+  def test_reconstruct_finding_sarif_parses_severity_labels(self) -> None:
+    for severity, level in (
+        ("CRITICAL", "error"),
+        ("HIGH", "error"),
+        ("MEDIUM", "warning"),
+        ("LOW", "note"),
+        ("", "warning"),
+    ):
+      with self.subTest(severity=severity):
+        summary = default_render_summary([
+            Finding(
+                finding_id="fp-1",
+                rule_id="CWE-89",
+                severity=severity,
+                title="SQL injection",
+                file_path="src/db/query.py",
+                start_line=12,
+            )
+        ])
+        sarif = reconstruct_finding_sarif("fp-1", "", summary)
+        self.assertEqual(sarif["runs"][0]["results"][0]["level"], level)
 
   def test_mark_summary_finding_dismissed_preserves_siblings_and_crlf(
       self,

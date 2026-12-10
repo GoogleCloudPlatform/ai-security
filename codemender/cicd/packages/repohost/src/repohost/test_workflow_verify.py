@@ -304,7 +304,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     finding = Finding(
         finding_id="finding_001", file_path="src/archive/unpack.py",
         start_line=18, end_line=18, rule_id="CWE-78", level="error",
-        message="OS Command Injection",
+        severity="HIGH", message="OS Command Injection",
     )
     existing = [
         make_comment(
@@ -803,12 +803,12 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     findings = [
         Finding(
             finding_id="finding_001", file_path="src/archive/unpack.py",
-            start_line=18, rule_id="CWE-78", level="error",
+            start_line=18, rule_id="CWE-78", level="error", severity="HIGH",
             title="Cmd | Injection",
         ),
         Finding(
             finding_id="finding_002", file_path="src/db/query.py",
-            start_line=42, rule_id="CWE-89", level="warning",
+            start_line=42, rule_id="CWE-89", level="warning", severity="MEDIUM",
             title="SQL Injection",
         ),
     ]
@@ -823,12 +823,12 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     self.assertTrue(outcome.ok)
     updated = host.current_summary or ""
     self.assertIn(
-        "| finding_001 | error | CWE-78 | Cmd \\| Injection |"
+        "| finding_001 | High | CWE-78 | Cmd \\| Injection |"
         f" src/archive/unpack.py:18 | {CELL_DISMISSED} |",
         updated,
     )
     self.assertIn(
-        "| finding_002 | warning | CWE-89 | SQL Injection |"
+        "| finding_002 | Medium | CWE-89 | SQL Injection |"
         f" src/db/query.py:42 | {CELL_PATCH} |",
         updated,
     )
@@ -965,7 +965,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     base_sha, head_sha = init_git_repo(repo_dir)
     finding = Finding(
         finding_id=fid, file_path="src/archive/unpack.py",
-        start_line=18, rule_id="CWE-78", level="error",
+        start_line=18, rule_id="CWE-78", level="error", severity="HIGH",
     )
     host = InMemoryRepoHost(
         change_context=make_change_context(
@@ -1017,7 +1017,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     self.assertIn(verify_tag("done", fid, "DISMISSED"), host.replies[0][1])
     self.assertIn("Patched upstream", host.replies[0][1])
     self.assertIn(
-        f"| {fid} | error | CWE-78 | — | src/archive/unpack.py:18 |"
+        f"| {fid} | High | CWE-78 | — | src/archive/unpack.py:18 |"
         f" {CELL_DISMISSED} |",
         host.current_summary or "",
     )

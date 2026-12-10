@@ -212,7 +212,9 @@ class Finding:
     finding_id: The ID or fingerprint identifying the finding.
     status: `cm`'s lifecycle status (e.g. "OPEN", "FIXED", "VERIFIED").
     title: Short title reported by `cm`, if present.
-    severity: Severity reported by `cm`, if present.
+    severity: Severity label (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`) reported
+      by `cm` or decoded from a SARIF result's `security-severity`; empty
+      when unknown.
     file_path: Repository-relative file path, if present.
     dismiss_reason: Reason `cm` gave when dismissing a finding, if present.
     index: 1-based position of the finding in a SARIF report (0 when unset).

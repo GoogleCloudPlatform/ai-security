@@ -17,6 +17,7 @@
 # Governing: docs/openspec/specs/tech/components/verify/spec.md#req-0002
 # Governing: docs/openspec/specs/tech/components/verify/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/systems/codemender-runner/spec.md#req-0003
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0011
 """SARIF 2.1.0 document abstraction for `cm-runner` CLI commands."""
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ import copy
 import dataclasses
 import hashlib
 import json
+import math
 import posixpath
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -35,6 +37,17 @@ SARIF_SCHEMA_URL = (
     "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/"
     "sarif-2.1/schema/sarif-schema-2.1.0.json"
 )
+
+# Bands that decode `properties.security-severity` back to cm's own severity
+# label, checked highest first. They MUST track cm's severity-to-score mapping
+# (currently CRITICAL 9.0, HIGH 7.5, MEDIUM 5.0, LOW 2.0); update them whenever
+# cm changes those scores.
+_SECURITY_SEVERITY_BANDS: Tuple[Tuple[float, str], ...] = (
+    (9.0, "CRITICAL"),
+    (7.0, "HIGH"),
+    (4.0, "MEDIUM"),
+)
+_LOWEST_SECURITY_SEVERITY = "LOW"
 
 
 class SarifError(ValueError):
@@ -246,7 +259,7 @@ class SarifDocument:
                 end_line=end_line,
                 rule_id=rule_id,
                 level=level,
-                severity=level.upper(),
+                severity=_result_security_severity(result),
                 message=message,
                 document=_single_result_doc(self.data, run_entry, result),
             )
@@ -271,6 +284,37 @@ def normalize_sarif_path(uri: str) -> str:
   if text in (".", "..") or text.startswith("../"):
     return ""
   return text
+
+
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0011
+def _result_security_severity(result: Dict[str, Any]) -> str:
+  """Returns the result's severity label from its own `security-severity`.
+
+  Reads only the result's `properties.security-severity`. The rule-level
+  score is ignored because cm keeps the highest score across every result
+  that shares a rule, and SARIF `level` cannot tell Critical from High.
+
+  Args:
+    result: One SARIF result object.
+
+  Returns:
+    `"CRITICAL"`, `"HIGH"`, `"MEDIUM"`, or `"LOW"`, or `""` when the score is
+    missing or not a number in (0.0, 10.0].
+  """
+  props = result.get("properties")
+  raw = props.get("security-severity") if isinstance(props, dict) else None
+  if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+    return ""
+  try:
+    score = float(raw)
+  except ValueError:
+    return ""
+  if not (math.isfinite(score) and 0.0 < score <= 10.0):
+    return ""
+  for floor, label in _SECURITY_SEVERITY_BANDS:
+    if score >= floor:
+      return label
+  return _LOWEST_SECURITY_SEVERITY
 
 
 def _is_result_dismissed(result: Dict[str, Any]) -> bool:

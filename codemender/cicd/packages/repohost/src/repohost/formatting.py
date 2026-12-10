@@ -16,6 +16,7 @@
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0009
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0011
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0007
 # Governing: docs/openspec/specs/tech/systems/codemender-runner/spec.md#req-0001
@@ -60,6 +61,8 @@ CELL_PATCH = "📎 Patch"
 CELL_NO_FIX = "❌ No fix"
 CELL_FAILED = "⚠️ Failed"
 CELL_DISMISSED = "🚫 Dismissed"
+
+SEVERITY_NOT_REPORTED = "Not reported"
 
 _MARKDOWN_FENCE_PATTERN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_RUN_PATTERN = re.compile(r"`{3,}|~{3,}")
@@ -1109,9 +1112,20 @@ def format_downgraded_patch_summary(
   return "\n\n".join(summary_parts)
 
 
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0011
+def _severity_label(finding: Finding) -> str:
+  """Returns the title-cased Severity cell text for `finding`.
+
+  Renders only `Finding.severity` (never the SARIF `level`), so findings
+  without a decoded severity read `Not reported`.
+  """
+  severity = finding.severity.strip()
+  return severity.title() if severity else SEVERITY_NOT_REPORTED
+
+
 def _render_summary_row(finding: Finding, status: str) -> str:
   """Formats a single sanitized Markdown summary table row for `finding`."""
-  level = finding.level or finding.severity
+  severity = _severity_label(finding)
   rule = finding.rule_id or "—"
   details = finding.title or finding.message or "—"
   location = finding.file_path or "—"
@@ -1119,7 +1133,7 @@ def _render_summary_row(finding: Finding, status: str) -> str:
     location = f"{location}:{finding.start_line}"
   return (
       f"| {sanitize_markdown_cell(finding.finding_id)}"
-      f" | {sanitize_markdown_cell(level)}"
+      f" | {sanitize_markdown_cell(severity)}"
       f" | {_sanitize_truncated_cell(rule, MAX_FINDING_TITLE_LENGTH)}"
       f" | {_sanitize_truncated_cell(details, MAX_FINDING_TITLE_LENGTH)}"
       f" | {sanitize_markdown_cell(location)}"
