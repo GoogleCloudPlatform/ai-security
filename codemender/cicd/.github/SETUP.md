@@ -157,7 +157,7 @@ Configure the secrets and variables from
 [Step 2](#step-2--provision-your-execution-environment) in your repository, then
 add `.github/workflows/codemender.yml` using either a reusable workflow call or
 a direct composite action step (pinning `@<ref>` to a release tag/commit SHA or
-referencing `<your-org>/codemender-runner` to isolate from live upstream `@main`
+referencing `<your-org>/ai-security` to isolate from live upstream `@main`
 changes):
 
 #### Call the Reusable Workflow (`workflow_call`)
@@ -187,6 +187,7 @@ permissions:
   id-token: write
   packages: read
   pull-requests: write
+  statuses: write
 
 jobs:
   codemender:
@@ -215,6 +216,7 @@ permissions:
   id-token: write
   packages: read
   pull-requests: write
+  statuses: write
 
 jobs:
   codemender:
@@ -317,7 +319,7 @@ from a CodeMender Runner CI/CD pipeline (see
 remove the identifier, set `CM_TEAM_ID` in the `env:` of the workflow or job
 that runs the CodeMender action:
 
-- your fork's `.github/workflows/cm-merge-scan.yml`, when you use Organization
+- your fork's `.github/workflows/codemender-cicd-scan.yml`, when you use Organization
   Rulesets or call it as a reusable workflow (GitHub does not pass a caller
   workflow's `env` to a reusable workflow); or
 - your own `.github/workflows/codemender.yml`, when it invokes the composite
@@ -399,6 +401,7 @@ jobs:
 | `id-token: write` | Request a GitHub OIDC token for Google Cloud Workload Identity Federation. |
 | `packages: read` | Pull your custom `cm-runner` image from GHCR with the workflow token (only needed if using `codemender-local` with a private GHCR image). |
 | `pull-requests: write` | Post and update the CodeMender summary comment, inline review suggestions, and verification replies. |
+| `statuses: write` | Set the commit status for the CodeMender Security Gate. |
 
 </details>
 
