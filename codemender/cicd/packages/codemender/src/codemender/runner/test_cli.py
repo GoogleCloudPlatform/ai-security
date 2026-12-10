@@ -746,6 +746,10 @@ class TestPackagingAndDockerContract(unittest.TestCase):
     self.assertTrue(dockerfile_path.is_file(), f"Missing {dockerfile_path}")
     content = dockerfile_path.read_text(encoding="utf-8")
 
+    self.assertIn("FROM ubuntu:22.04@sha256:", content)
+    self.assertIn("ARG GO_SHA256=", content)
+    self.assertIn("ARG CM_DEFAULT_SHA256=", content)
+    self.assertIn("sha256sum -c -", content)
     self.assertIn("VIRTUAL_ENV=/opt/codemender/venv", content)
     self.assertIn("/opt/codemender/venv/bin", content)
     self.assertIn("ARG CM_DEFAULT_VERSION=0.23.0", content)

@@ -103,6 +103,29 @@ def sanitize_git_url(url: str) -> str:
   return cleaned
 
 
+def validate_https_git_url(url: str) -> str:
+  """Sanitizes `url` and verifies it uses an explicit `https://` scheme.
+
+  Args:
+    url: Repository URL (HTTPS or SSH).
+
+  Returns:
+    Sanitized `https://` repository URL.
+
+  Raises:
+    ValueError: If the sanitized URL does not start with `https://`, starts
+      with `-`, or contains whitespace or control characters.
+  """
+  cleaned = sanitize_git_url(url)
+  if (
+      not cleaned.startswith("https://")
+      or any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned)
+      or len(cleaned) <= len("https://")
+  ):
+    raise ValueError(f"Repository URL must use https:// scheme: {url!r}")
+  return cleaned
+
+
 def get_git_auth_header(token: str) -> str:
   """Generates a Basic authentication header value for GitHub Git transactions."""
   auth_str = f"x-access-token:{token}"
@@ -122,6 +145,14 @@ def parse_repo_owner_and_name(repo_url: str) -> Tuple[str, str]:
   raise ValueError(f"Could not parse owner and repo name from URL: {repo_url}")
 
 
+_SAFE_GIT_CONFIG_ARGS: Tuple[str, ...] = (
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+)
+
+
 def is_git_repository(repo_dir: str) -> bool:
   """Verifies whether repo_dir is inside a valid Git working tree."""
   if not repo_dir or not os.path.isdir(repo_dir):
@@ -129,7 +160,7 @@ def is_git_repository(repo_dir: str) -> bool:
 
   try:
     res = subprocess.run(
-        ["git", "rev-parse", "--is-inside-work-tree"],
+        ["git", *_SAFE_GIT_CONFIG_ARGS, "rev-parse", "--is-inside-work-tree"],
         cwd=repo_dir,
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -154,6 +185,7 @@ def ref_exists(repo_dir: str, ref: str) -> bool:
     res = subprocess.run(
         [
             "git",
+            *_SAFE_GIT_CONFIG_ARGS,
             "rev-parse",
             "--verify",
             "--quiet",
@@ -434,7 +466,7 @@ def _run_git_for_bytes(repo_dir: str, args: Sequence[str]) -> Optional[bytes]:
   """
   try:
     res = subprocess.run(
-        ["git", *args],
+        ["git", *_SAFE_GIT_CONFIG_ARGS, *args],
         cwd=repo_dir,
         stdin=subprocess.DEVNULL,
         capture_output=True,

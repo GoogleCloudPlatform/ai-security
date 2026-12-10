@@ -462,6 +462,48 @@ class TestProtectedConfigPaths(unittest.TestCase):
         )
 
 
+  def test_validate_https_git_url(self):
+    from codemender.vcs.git import validate_https_git_url  # pylint: disable=g-import-not-at-top
+
+    self.assertEqual(
+        validate_https_git_url("git@github.com:org/repo.git"),
+        "https://github.com/org/repo.git",
+    )
+    self.assertEqual(
+        validate_https_git_url("https://user:tok@github.com/org/repo.git"),
+        "https://github.com/org/repo.git",
+    )
+    for bad_url in (
+        "http://github.com/org/repo.git",
+        "file:///tmp/repo",
+        "ext::sh -c evil",
+        "--upload-pack=evil",
+        "https://github.com/org/repo with space",
+    ):
+      with self.subTest(bad_url=bad_url):
+        with self.assertRaises(ValueError):
+          validate_https_git_url(bad_url)
+
+  def test_run_git_for_bytes_disables_hooks_and_fsmonitor(self):
+    from unittest.mock import MagicMock, patch  # pylint: disable=g-import-not-at-top
+    from codemender.vcs.git import _run_git_for_bytes  # pylint: disable=g-import-not-at-top
+
+    with patch("codemender.vcs.git.subprocess.run") as mock_run:
+      mock_run.return_value = MagicMock(returncode=0, stdout=b"ok", stderr=b"")
+      self.assertEqual(_run_git_for_bytes("/tmp", ["status"]), b"ok")
+      cmd = mock_run.call_args.args[0]
+      self.assertEqual(
+          cmd[:5],
+          [
+              "git",
+              "-c",
+              "core.hooksPath=/dev/null",
+              "-c",
+              "core.fsmonitor=false",
+          ],
+      )
+
+
 if __name__ == "__main__":
   unittest.main()
 

@@ -36,6 +36,7 @@ import dataclasses
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import secrets
 import shutil
@@ -158,34 +159,40 @@ class ExecutionReceipt:
   events: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
 
   def resolve_stdout(self) -> bytes:
-    """Resolves and returns stdout bytes, discovering from artifacts or local output if needed."""
+    """Resolves and returns stdout bytes, confined strictly to `CODEMENDER_OUT_DIR`."""
     if self.stdout:
       return self.stdout
+    out_dir = os.environ.get("CODEMENDER_OUT_DIR", "").strip()
+    if not out_dir:
+      return b""
+    allowed_root = Path(out_dir).resolve()
+
+    def _read_confined(candidate: str) -> bytes | None:
+      if not candidate:
+        return None
+      try:
+        resolved = Path(candidate).resolve()
+        if not resolved.is_relative_to(allowed_root) or not resolved.is_file():
+          return None
+        return resolved.read_bytes()
+      except (OSError, RuntimeError, ValueError):
+        return None
+
     if self.artifacts and isinstance(self.artifacts, dict) and "sarif" in self.artifacts:
       sarif_path = self.artifacts["sarif"]
-      if sarif_path.startswith("file://"):
-        sarif_path = sarif_path[len("file://") :]
-      if os.path.isfile(sarif_path):
-        try:
-          with open(sarif_path, "rb") as f:
-            return f.read()
-        except OSError:
-          pass
-    out_dir = os.environ.get("CODEMENDER_OUT_DIR", "")
-    for cand in [
-        os.path.join(out_dir, "report.sarif") if out_dir else "",
-        os.path.join("output", "report.sarif"),
-        "report.sarif",
-        os.path.join(out_dir, "finding.sarif") if out_dir else "",
-        os.path.join("output", "finding.sarif"),
-        "finding.sarif",
-    ]:
-      if cand and os.path.isfile(cand):
-        try:
-          with open(cand, "rb") as f:
-            return f.read()
-        except OSError:
-          pass
+      if isinstance(sarif_path, str):
+        if sarif_path.startswith("file://"):
+          sarif_path = sarif_path[len("file://") :]
+        data = _read_confined(sarif_path)
+        if data is not None:
+          return data
+    for cand in (
+        os.path.join(out_dir, "report.sarif"),
+        os.path.join(out_dir, "finding.sarif"),
+    ):
+      data = _read_confined(cand)
+      if data is not None:
+        return data
     return b""
 
   def __post_init__(self):
