@@ -124,6 +124,18 @@ This design extracts that coordination state machine out of `gha_runner.py` and 
 - **Alternatives Considered:**
   - *Invoking low-level `Launcher.run()` or `run_parallel()`:* Rejected for `Workflow` as `Launcher.run()` and legacy `ParallelTask` are deprecated in the [Launcher Component Design](../launcher/design.md).
 
+
+### Decision 6: Result-Only Severity Labels via CodeMender's Severity Bands
+
+**Implements:** [REQ-0011](spec.md#req-0011)
+
+- **Choice:** `SarifReport.to_findings()` decodes each result's own `properties.security-severity` into `Finding.severity` (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, or empty when no valid score exists) using bands that track CodeMender's severity-to-score mapping (currently ≥ 9.0, ≥ 7.0, ≥ 4.0, > 0.0), while `Finding.level` keeps the raw SARIF level. `repohost.formatting` renders only `Finding.severity`, title-cased, and renders `Not reported` when it is empty.
+- **Rationale:** SARIF 2.1.0 restricts `level` to `none`, `note`, `warning`, and `error`, so `cm` writes Critical and High findings as `error` and carries the real severity only as a numeric `security-severity` (Critical 9.0, High 7.5, Medium 5.0, Low 2.0) on both the result and its rule. The bands exist to recover CodeMender's own label, so CodeMender's mapping is the source of truth (REQ-0011.2): the current bands are an exact inverse of those scores (and happen to coincide with GitHub Code Scanning's CVSS bands), and they MUST be updated whenever CodeMender changes its scores. `cm` deduplicates rules by vulnerability type and keeps the highest score across results sharing a rule, so the rule-level score MAY belong to a different finding; reading it would turn an unscored finding into a sibling's severity. Comment-based SARIF reconstruction (REQ-0010) still parses the new labels back into `level` (`Critical`/`High` → `error`, `Medium` → `warning`, `Low` → `note`) without changes.
+- **Alternatives Considered:**
+  - *Displaying the SARIF `level`:* Rejected because `error` reads as a scan failure and cannot distinguish Critical from High.
+  - *Falling back to the rule-level score or to `level`:* Rejected because both can misstate a finding's severity; `Not reported` is explicit.
+  - *Joining `cm report --format json` by finding ID:* Rejected because it needs a second report artifact on every find path for information the SARIF already carries.
+
 ---
 
 ## Architecture
