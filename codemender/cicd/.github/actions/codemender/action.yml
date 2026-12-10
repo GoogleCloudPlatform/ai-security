@@ -110,9 +110,13 @@ runs:
         GITHUB_WORKSPACE: ${{ github.workspace }}
       run: |
         set -euo pipefail
-        if [[ -d "${GITHUB_WORKSPACE:-}/codemender/cicd/packages/repohost" ]]; then
+        has_all_pkgs() {
+          local dir="$1"
+          [[ -d "${dir}/artifactstore" && -d "${dir}/codemender" && -d "${dir}/launcher" && -d "${dir}/repohost" ]]
+        }
+        if has_all_pkgs "${GITHUB_WORKSPACE:-}/codemender/cicd/packages"; then
           PKG_DIR="${GITHUB_WORKSPACE}/codemender/cicd/packages"
-        elif [[ -d "${GITHUB_WORKSPACE:-}/packages/repohost" ]]; then
+        elif has_all_pkgs "${GITHUB_WORKSPACE:-}/packages"; then
           PKG_DIR="${GITHUB_WORKSPACE}/packages"
         else
           PKG_DIR="$(cd "${ACTION_PATH}/../../../packages" && pwd)"
