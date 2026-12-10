@@ -145,6 +145,95 @@ class TestSarifDocument(unittest.TestCase):
     self.assertEqual(doc.active_result_count, 2)
 
 
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0011
+class TestFindingSeverity(unittest.TestCase):
+  """Tests how `SarifDocument.to_findings()` decodes `Finding.severity`."""
+
+  def _severity(self, result_props: Any, rule_props: Any = None) -> str:
+    result: Dict[str, Any] = {
+        "ruleId": "CWE-79",
+        "level": "error",
+        "message": {"text": "Reflected XSS"},
+    }
+    if result_props is not None:
+      result["properties"] = result_props
+    rule: Dict[str, Any] = {"id": "CWE-79"}
+    if rule_props is not None:
+      rule["properties"] = rule_props
+    report = {
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {"name": "CodeMender", "rules": [rule]}},
+            "results": [result],
+        }],
+    }
+    (finding,) = sarif.SarifDocument.from_dict(report).to_findings()
+    return finding.severity
+
+  def test_cm_scores_decode_to_cm_labels(self) -> None:
+    for score, label in (
+        ("9.0", "CRITICAL"),
+        ("7.5", "HIGH"),
+        ("5.0", "MEDIUM"),
+        ("2.0", "LOW"),
+    ):
+      with self.subTest(score=score):
+        self.assertEqual(self._severity({"security-severity": score}), label)
+
+  def test_band_boundaries(self) -> None:
+    for score, label in (
+        ("10.0", "CRITICAL"),
+        ("9.0", "CRITICAL"),
+        ("8.9", "HIGH"),
+        ("7.0", "HIGH"),
+        ("6.9", "MEDIUM"),
+        ("4.0", "MEDIUM"),
+        ("3.9", "LOW"),
+        ("0.1", "LOW"),
+        (8, "HIGH"),
+        (9.5, "CRITICAL"),
+    ):
+      with self.subTest(score=score):
+        self.assertEqual(self._severity({"security-severity": score}), label)
+
+  def test_missing_or_invalid_score_is_empty(self) -> None:
+    for props in (
+        None,
+        {},
+        {"security-severity": None},
+        {"security-severity": ""},
+        {"security-severity": "high"},
+        {"security-severity": "0.0"},
+        {"security-severity": 0},
+        {"security-severity": "-1"},
+        {"security-severity": "10.1"},
+        {"security-severity": "11"},
+        {"security-severity": "nan"},
+        {"security-severity": "inf"},
+        {"security-severity": True},
+        {"security-severity": ["9.0"]},
+        "not-a-dict",
+    ):
+      with self.subTest(props=props):
+        self.assertEqual(self._severity(props), "")
+
+  def test_rule_level_score_is_ignored(self) -> None:
+    self.assertEqual(self._severity(None, {"security-severity": "9.0"}), "")
+    self.assertEqual(
+        self._severity(
+            {"security-severity": "7.5"}, {"security-severity": "9.0"}
+        ),
+        "HIGH",
+    )
+
+  def test_level_does_not_drive_severity(self) -> None:
+    findings = sarif.SarifDocument.from_dict(_cm_sarif()).to_findings()
+    self.assertEqual(
+        [(f.level, f.severity) for f in findings],
+        [("error", "CRITICAL"), ("error", "HIGH"), ("error", "HIGH")],
+    )
+
+
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0003
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0009
 class TestFindingId(unittest.TestCase):
