@@ -50,7 +50,8 @@
           "properties": {
             "finding_id": "9f7b066a-0d33-5ced-b834-9ad42e83aa40",
             "confidence": 100,
-            "status": "OPEN"
+            "status": "OPEN",
+            "security-severity": "10.0"
           }
         }
       ]
