@@ -113,7 +113,7 @@ per-platform modules under `terraform/modules/<platform>/`:
      deployments MUST preserve live WIF and GitHub resources in-place without
      destroying or recreating them.
    - Child modules under `terraform/modules/*` MUST NOT declare concrete
-     `provider` blocks; they MUST declare only `required_version` (`>= 1.5.0`)
+     `provider` blocks; they MUST declare only `required_version` (`>= 1.9.0`)
      and `required_providers`. Concrete `provider` blocks MUST live only in
      root `terraform/provider.tf`.
 1. **Automatic Host Activation:**
@@ -122,8 +122,9 @@ per-platform modules under `terraform/modules/<platform>/`:
      - When only GitHub inputs are set, Terraform MUST provision only GitHub.
        Existing GitHub `terraform.tfvars` files MUST keep working unchanged.
      - When another platform's inputs are set without GitHub inputs, Terraform
-       MUST provision only that platform. It MUST NOT require GitHub inputs or
-       make GitHub API calls.
+       MUST provision only that platform and MUST NOT require GitHub inputs or
+       GitHub credentials (making zero GitHub API calls when no ambient `gh`
+       CLI session or `GITHUB_*` environment variables are present).
      - When inputs for multiple platforms are set, Terraform MUST provision all
        configured platforms, sharing one Cloud Run job and transit bucket when
        in `"cloud_run"` mode. Each active platform MUST receive its own Workload
@@ -289,9 +290,11 @@ GitHub provider authentication variables:
      `owner = null` when empty.
    - Root `terraform/provider.tf` MUST accept either a file path (`~` expanded)
      or inline PEM text in `var.github_app_pem_file`.
-   - When GitHub is inactive, `provider "github"` MUST skip owner, token, and
-     `app_auth` settings so non-GitHub runs make zero GitHub API calls and
-     ignore unused GitHub inputs.
+   - When GitHub is inactive, root Terraform MUST ignore unused GitHub inputs
+     (including `var.github_owner`, `var.github_mgmt_token`, and
+     `var.github_app_*`) so non-GitHub runs require no GitHub credentials and
+     make zero GitHub API calls when no ambient `gh` CLI session or `GITHUB_*`
+     environment variables are present.
    - Authentication precedence MUST be:
      1. GitHub App `app_auth` (`token = null`) when `github_app_id`,
         `github_app_installation_id`, and `github_app_pem_file` are all

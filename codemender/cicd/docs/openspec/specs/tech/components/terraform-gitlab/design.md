@@ -43,20 +43,26 @@ non-Merge-Request pipelines, and per-project Cloud Run multi-tenancy in V1.
   object (`allowed_group_ids`, `allowed_project_ids`, and optional `url`
   defaulting to `https://gitlab.com`), using fixed `codemender-gitlab-wif-*`
   WIF defaults. Configure `provider "gitlab"` in root `terraform/provider.tf`
-  with `base_url = "${local.gitlab_normalized_url}/api/v4/"` and
-  `GITLAB_TOKEN` environment-variable authentication (never plaintext `tfvars`)
-  when `var.gitlab != null`, and `early_auth_check = false` when `var.gitlab == null`.
+  with `base_url = "${local.gitlab_normalized_url}/api/v4/"` and `GITLAB_TOKEN`
+  environment-variable authentication (`token = null`, never plaintext `tfvars`)
+  when `var.gitlab != null`, an inert placeholder `token` when `var.gitlab == null`
+  (since `gitlabhq/gitlab` requires a non-empty token string during provider
+  initialization even with zero GitLab resources), and `early_auth_check = false`
+  (so inactive runs make zero GitLab API calls and active runs work with
+  least-privilege fine-grained PATs scoped only to CI/CD Variables without
+  requiring `User: Read` or `Metadata: Read`).
 - **Rationale:**
   - **Inherits shared root wiring:** GitLab reuses the root's var-driven
     `for_each` WIF composition and shared Cloud Run job and transit bucket
     ([Terraform Decision 6](../terraform/design.md#decision-6)) with zero
     duplicated root plumbing.
   - **Self-contained validation:** Keeping GitLab inputs inside `var.gitlab`
-    isolates validation in one block on Terraform `>= 1.5.0`, while fixed
+    isolates validation in one block on Terraform `>= 1.9.0`, while fixed
     `codemender-gitlab-wif-*` prefixes avoid collisions with other hosts.
   - **Safe provider wiring:** Setting `base_url` keeps self-managed tokens off
-    `gitlab.com`, and `early_auth_check = false` when `gitlab` is `null` keeps
-    GitHub-only runs free of GitLab API calls.
+    `gitlab.com`, and `early_auth_check = false` alongside an inactive-only
+    placeholder token keeps GitHub-only runs free of GitLab API calls while
+    preserving least-privilege token scoping when GitLab is active.
 
 ### Decision 2: Single Shared Coordinator Service Account {#decision-2}
 

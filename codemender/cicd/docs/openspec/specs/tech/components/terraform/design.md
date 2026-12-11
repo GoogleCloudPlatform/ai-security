@@ -8,32 +8,31 @@ sdd_implements:
 sdd_extends: NONE
 -->
 
-# Terraform Component Design: Unified Terraform Root & Composable WIF, GitHub & GCP Modules (`terraform/` & `terraform/modules/{wif,github,gcp}`)
+# Terraform Component Design: Unified Multi-Host Terraform Root & Composable WIF, Platform & GCP Modules (`terraform/` & `terraform/modules/{wif,github,gitlab,gcp}`)
 
 ## Context
 
-CodeMender supports two primary GitHub Actions execution topologies as defined
-in [ADR-0005](../../../../../adr/ADR-0005.md)
-and the
+CodeMender supports two primary execution topologies across supported CI/CD
+platforms as defined in [ADR-0005](../../../../../adr/ADR-0005.md) and the
 [Distributed Execution and Transit System Design](../../systems/distributed-execution-and-transit/design.md):
 
 1. **Local Execution on the GitHub Actions Runner
-   (`execution_mode = "local"`):** The composite action runs `cm-runner`
-   (`LocalDockerLauncher`) directly on the GitHub Actions runner and
-   authenticates to Google Cloud via Workload Identity Federation (WIF) to
-   invoke Vertex AI Gemini models (`roles/aiplatform.user`).
+   (`execution_mode = "local"`):** The GitHub Actions composite action runs
+   `cm-runner` (`LocalDockerLauncher`) directly on the runner and authenticates
+   to Google Cloud via Workload Identity Federation (WIF) to invoke Vertex AI
+   Gemini models (`roles/aiplatform.user`).
 1. **Remote Execution via Cloud Run Jobs (`execution_mode = "cloud_run"`):** The
-   composite action packages the repository snapshot, uploads it to a GCS
-   transit bucket (`gs://<bucket>/<run_id>/`), executes the isolated Cloud Run
-   Job (via the Cloud Run v2 Jobs API with `--cache-uri` and `--task-id`
-   container overrides), and downloads the resulting execution receipt and
-   SARIF/patch artifacts.
+   CI/CD workflow packages the repository snapshot, uploads it to a GCS transit
+   bucket (`gs://<bucket>/<run_id>/`), executes the isolated Cloud Run Job (via
+   the Cloud Run v2 Jobs API with `--cache-uri` and `--task-id` container
+   overrides), and downloads the resulting execution receipt and SARIF/patch
+   artifacts.
 
 Summary: Rather than forcing operators to run `terraform apply` across separate
 directories and manually copy output values between them, or mixing Google
 Cloud WIF configuration with repository host settings in a single module, this
-design establishes `terraform/` as the single root Terraform entrypoint
-composing three focused child modules:
+design establishes `terraform/` as the single multi-host root Terraform
+entrypoint composing focused child modules:
 
 1. `terraform/modules/wif/`: Repo-host-agnostic Google Cloud Workload Identity
    Federation and mode-aware Caller Service Account IAM (`hashicorp/google`
@@ -41,6 +40,9 @@ composing three focused child modules:
 1. `terraform/modules/github/`: GitHub OIDC trust scoping and optional GitHub
    repository secret, variable, and label bootstrap (`integrations/github`
    only).
+1. `terraform/modules/gitlab/`: GitLab OIDC trust scoping and GitLab group and
+   project CI/CD variable setup (`gitlabhq/gitlab` only; see
+   [Terraform (GitLab) Component Design](../terraform-gitlab/design.md)).
 1. `terraform/modules/gcp/`: Cloud Run v2 Jobs, Artifact Registry, optional
    Cloud Build and VPC/NAT egress, GCS transit/reports bucket, and dedicated
    runtime Service Account.
@@ -55,25 +57,29 @@ and the [Security and Trust Zones System Design](../../systems/security-and-trus
 
 ### Goals
 
-- Provide a single root Terraform entrypoint at `terraform/` (with
+- Provide a single multi-host root Terraform entrypoint at `terraform/` (with
   `terraform/terraform.tfvars.example`) that composes child modules under
-  `terraform/modules/wif/`, `terraform/modules/github/`, and
-  `terraform/modules/gcp/`, standardizing default GCP WIF resource identifiers
-  on `codemender-wif-sa`, `codemender-wif-pool`, and `codemender-wif-provider`.
+  `terraform/modules/wif/`, `terraform/modules/github/`,
+  `terraform/modules/gitlab/`, and `terraform/modules/gcp/`, preserving
+  GitHub's default GCP WIF identifiers (`codemender-wif-sa`,
+  `codemender-wif-pool`, `codemender-wif-provider`) while isolating GitLab onto
+  `codemender-gitlab-wif-*` identifiers.
 - Keep `terraform/modules/wif/` 100% independent of the repository hosting
   platform (`hashicorp/google` provider only, accepting generic
   `oidc_issuer_uri`, `oidc_attribute_mapping`, `oidc_attribute_condition`, and
-  `wif_principal_subpaths` inputs) while isolating all GitHub OIDC scoping and
-  GitHub repository bootstrap (`integrations/github` provider only) inside
-  `terraform/modules/github/`.
-- Support both `"local"` (default) and `"cloud_run"` execution modes via
-  `var.execution_mode`:
-  - In `"local"` mode, `module.wif` and `module.github` are provisioned
-    (`module.gcp` has `count = 0`).
+  `wif_principal_subpaths` inputs) while isolating each platform's OIDC scoping
+  and bootstrap in its own child module (`terraform/modules/github/` with
+  `integrations/github` only, and `terraform/modules/gitlab/` with
+  `gitlabhq/gitlab` only).
+- Support both `"local"` (default, GitHub-only) and `"cloud_run"` execution
+  modes via `var.execution_mode`:
+  - In `"local"` mode, `module.wif["github"]` and `module.github[0]` are
+    provisioned (`module.gcp` has `count = 0`).
   - In `"cloud_run"` mode, root `terraform/` automatically provisions
     `module.gcp[0]` and wires its outputs (`reports_bucket_name`,
-    `runner_job_name`, `runner_service_account_email`) into `module.wif` and
-    `module.github`.
+    `runner_job_name`, `runner_service_account_email`) into every active
+    `module.wif[<host>]` and active platform module (`module.github[0]` and/or
+    `module.gitlab[0]`).
 - Isolate `module "gcp"`, its local overrides, and its outputs in
   `terraform/gcp.tf`, `terraform/gcp_override.tf`, and
   `terraform/tests/root_gcp_test.tftest.hcl` so local-mode customer
@@ -101,13 +107,13 @@ and the [Security and Trust Zones System Design](../../systems/security-and-trus
 - Support 3 GitHub provider authentication methods in root
   `terraform/provider.tf`: GitHub App (`app_auth`), explicit
   `github_mgmt_token`, or ambient `gh auth login` / `GITHUB_TOKEN`.
-- Verify root and all child modules (`wif`, `github`, `gcp`) offline via
-  `terraform test`.
+- Verify root and all child modules (`wif`, `github`, `gitlab`, `gcp`) offline
+  via `terraform test`.
 
 ### Non-Goals
 
-- Storing long-lived GCP Service Account JSON keys or GitHub Actions runtime
-  private keys (`GH_APP_PRIVATE_KEY`) in Terraform state.
+- Storing long-lived GCP Service Account JSON keys or runtime repository-host
+  credentials (`GH_APP_PRIVATE_KEY`) in Terraform state.
 
 ## Decisions
 
@@ -123,9 +129,8 @@ and the [Security and Trust Zones System Design](../../systems/security-and-trus
   `wif_pool` and `google_iam_workload_identity_pool_provider.github_provider`
   to `wif_provider`), `terraform/modules/github/` (GitHub OIDC scoping & GitHub
   repository bootstrap, paired with root `moved` blocks in `terraform/main.tf`
-  from `module.wif` to `module.wif["github"]`, `module.github` to
-  `module.github[0]`, and `module.wif.github_*` to
-  `module.github[0].github_*`), and
+  from `module.wif` to `module.wif["github"]` and `module.github` to
+  `module.github[0]`), and
   `terraform/modules/gcp/` (Cloud Run & GCS). See [Decision 6](#decision-6)
   for input-driven host activation and per-host WIF wiring. Remove concrete
   `provider "..." {}` blocks from all child modules so they only declare
@@ -290,8 +295,14 @@ and the [Security and Trust Zones System Design](../../systems/security-and-trus
   (`gh auth login` or `GITHUB_TOKEN` environment variable, documented alongside
   `github_mgmt_token` in Section 4 of `terraform/terraform.tfvars.example`)
   without requiring code edits to `provider.tf`. When GitHub is not
-  configured, `provider "github"` gates owner, token, and `app_auth` wiring so
-  non-GitHub runs make zero GitHub API calls.
+  configured, `provider "github"` sets `owner = null`, `token = ""`
+  (suppressing direct `GITHUB_TOKEN` fallback), and omits `app_auth` so
+  non-GitHub runs require no GitHub credentials. Because `integrations/github`
+  v6 still probes `gh auth token` when `gh` is on `PATH` (reading
+  `GITHUB_TOKEN` or a saved login) and reads ambient `GITHUB_OWNER`,
+  `GITHUB_ORGANIZATION`, or `GITHUB_APP_*` environment variables, non-GitHub
+  runs make zero GitHub API calls only when those ambient CLI/environment
+  settings are absent.
 
 ### Decision 6: Activate Repository Hosts From Configured Inputs {#decision-6}
 
@@ -305,8 +316,8 @@ and the [Security and Trust Zones System Design](../../systems/security-and-trus
     `local.enabled_hosts`), and configure every new platform via
     one nullable object variable defaulting to `null` (such as `gitlab`).
   - Build a var-only `local.enabled_hosts` set (`["github"]`, `["gitlab"]`,
-    both, or `[]`). Use a root `terraform_data` precondition (`>= 1.5.0`) to
-    reject zero enabled hosts and enforce the strictest active
+    both, or `[]`). Use stateless root variable `validation` blocks
+    (`>= 1.9.0`) to reject zero enabled hosts and enforce the strictest active
     `var.execution_mode`.
   - Gate each platform child module under `terraform/modules/<platform>/` with
     `count`, and run `module "wif"` with `for_each = local.enabled_hosts`.
@@ -327,8 +338,7 @@ and the [Security and Trust Zones System Design](../../systems/security-and-trus
     `Makefile` parsing, and root tests for every VCS added.
   - *Flat prefixed `<vcs>_*` variables instead of a nullable `<vcs>` object:*
     Adds many top-level root variables per new VCS and makes presence checks
-    fragile across defaults. It also complicates self-contained validation on
-    Terraform `>= 1.5.0`.
+    fragile across defaults. It also complicates self-contained validation.
 - **Rationale:**
   - **Configured inputs match provisioned hosts:** Operators configure GitHub,
     GitLab, or multiple hosts together in one apply, while empty configs fail
@@ -441,9 +451,8 @@ flowchart TD
     whole module blocks, ensuring zero cycles verified by `terraform validate`
     and `terraform test`.
 - **Upgrading Existing Deployments Across WIF Resource Renames and
-  Multi-Host Keying** -> Extracting GitHub resources out of
-  `module.wif` into `module.github[0]`, keying `module.wif` as
-  `module.wif["github"]`, and renaming `github_pool` /
+  Multi-Host Keying** -> Keying `module.wif` as `module.wif["github"]`, gating
+  `module.github` as `module.github[0]`, and renaming `github_pool` /
   `github_provider` to `wif_pool` / `wif_provider` changes resource addresses in
   Terraform state.
   - *Mitigation:* Declarative `moved` blocks in `terraform/main.tf`
