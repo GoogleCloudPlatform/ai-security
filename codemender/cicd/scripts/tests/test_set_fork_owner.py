@@ -125,15 +125,17 @@ class TestSetForkOwner(unittest.TestCase):
     wf = self._workflow_text()
     ref = self._expected_ref()
     self.assertIn(
-        f"- uses: acme-corp/codemender-runner/.github/actions/codemender@{ref}",
+        "- uses:"
+        f" acme-corp/codemender-runner/codemender/cicd/.github/actions/codemender@{ref}",
         wf,
     )
     self.assertIn(
         "# - uses:"
-        f" acme-corp/codemender-runner/.github/actions/codemender-local@{ref}",
+        f" acme-corp/codemender-runner/codemender/cicd/.github/actions/codemender-local@{ref}",
         wf,
     )
     self.assertNotIn("./.github/actions/", wf)
+    self.assertNotIn("GoogleCloudPlatform/ai-security/", wf)
 
   def test_explicit_owner_and_repo_updates_workflow_action_references(self):
     res = self._run_script("acme-corp/custom-runner")
@@ -141,12 +143,13 @@ class TestSetForkOwner(unittest.TestCase):
     wf = self._workflow_text()
     ref = self._expected_ref()
     self.assertIn(
-        f"- uses: acme-corp/custom-runner/.github/actions/codemender@{ref}",
+        "- uses:"
+        f" acme-corp/custom-runner/codemender/cicd/.github/actions/codemender@{ref}",
         wf,
     )
     self.assertIn(
         "# - uses:"
-        f" acme-corp/custom-runner/.github/actions/codemender-local@{ref}",
+        f" acme-corp/custom-runner/codemender/cicd/.github/actions/codemender-local@{ref}",
         wf,
     )
 
@@ -163,7 +166,8 @@ class TestSetForkOwner(unittest.TestCase):
     self.assertEqual(res_https.returncode, 0, msg=res_https.stderr)
     ref = self._expected_ref()
     self.assertIn(
-        f"- uses: https-org/https-runner/.github/actions/codemender@{ref}",
+        "- uses:"
+        f" https-org/https-runner/codemender/cicd/.github/actions/codemender@{ref}",
         self._workflow_text(),
     )
 
@@ -178,7 +182,8 @@ class TestSetForkOwner(unittest.TestCase):
     res_ssh = self._run_script()
     self.assertEqual(res_ssh.returncode, 0, msg=res_ssh.stderr)
     self.assertIn(
-        f"- uses: ssh-org/ssh-runner/.github/actions/codemender@{ref}",
+        "- uses:"
+        f" ssh-org/ssh-runner/codemender/cicd/.github/actions/codemender@{ref}",
         self._workflow_text(),
     )
 
@@ -197,7 +202,7 @@ class TestSetForkOwner(unittest.TestCase):
     ref = self._expected_ref()
     self.assertIn(
         "- uses:"
-        f" second-org/codemender-runner/.github/actions/codemender@{ref}",
+        f" second-org/codemender-runner/codemender/cicd/.github/actions/codemender@{ref}",
         self._workflow_text(),
     )
 

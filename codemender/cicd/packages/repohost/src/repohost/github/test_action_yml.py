@@ -361,7 +361,11 @@ class TestCompositeActionsDualModeAndRunnerImage(unittest.TestCase):
   # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0001
   # Governing: docs/openspec/specs/tech/components/runner-container-packaging/spec.md#req-0005
   def test_umbrella_and_standalone_workflows_stay_in_sync(self):
-    """Ensures root .github/workflows/codemender-cicd-*.yml and codemender/cicd/.github/workflows/ stay in sync.
+    """Ensures codemender/cicd/.github/workflows/ consumer examples track the root workflows.
+
+    codemender/cicd/.github/workflows/ holds only copy-able consumer examples;
+    the toolkit's own CI (codemender-cicd-ci.yml) lives only at the repository
+    root, where GitHub actually runs it.
 
     Exception: root .github/workflows/codemender-cicd-build-image.yml is
     verify-only (this repository distributes source files only and must not
@@ -389,14 +393,20 @@ class TestCompositeActionsDualModeAndRunnerImage(unittest.TestCase):
     standalone_files = sorted(
         p.name for p in standalone_wf_dir.glob("codemender-cicd-*.yml")
     )
-    self.assertEqual(
-        root_files,
+    self.assertNotIn(
+        "codemender-cicd-ci.yml",
         standalone_files,
-        "Root .github/workflows/codemender-cicd-*.yml and "
-        "codemender/cicd/.github/workflows/ must contain the same workflow files",
+        "Toolkit CI belongs only in the root .github/workflows/; "
+        "codemender/cicd/.github/workflows/ holds consumer examples only",
+    )
+    self.assertLessEqual(
+        set(standalone_files),
+        set(root_files),
+        "Every codemender/cicd/.github/workflows/codemender-cicd-*.yml consumer "
+        "example must have a root .github/workflows/ counterpart",
     )
 
-    for filename in root_files:
+    for filename in standalone_files:
       with self.subTest(workflow=filename):
         root_text = (root_wf_dir / filename).read_text(encoding="utf-8")
         standalone_text = (standalone_wf_dir / filename).read_text(
@@ -438,30 +448,48 @@ class TestCompositeActionsDualModeAndRunnerImage(unittest.TestCase):
           )
           continue
 
-        if filename == "codemender-cicd-ci.yml":
-          normalized_root = normalized_root.replace(
-              "name: CI (codemender/cicd)", "name: CI"
+        if filename == "codemender-cicd-scan.yml":
+          # Root workflow is monorepo self-testing CI; standalone workflow is
+          # the copy-able consumer example (remote pinned SHA actions, no
+          # self-testing Python pre-install, no workflow_call, no Governing).
+          self.assertIn(
+              "uses: ./codemender/cicd/.github/actions/codemender",
+              root_text,
           )
-          normalized_root = normalized_root.replace(
-              "    paths:\n"
-              "      - '**'\n"
-              "      - '.github/workflows/codemender-cicd-ci.yml'\n"
-              "      - '.github/CODEOWNERS'\n",
-              "",
+          self.assertRegex(
+              standalone_text,
+              r"uses: GoogleCloudPlatform/ai-security/codemender/cicd/\.github/actions/codemender@main\n",
           )
-          normalized_root = normalized_root.replace(
-              "    defaults:\n"
-              "      run:\n"
-              "        working-directory: codemender/cicd\n",
-              "",
+          self.assertRegex(
+              standalone_text,
+              r"# - uses: GoogleCloudPlatform/ai-security/codemender/cicd/\.github/actions/codemender-local@main\n",
           )
-        self.assertEqual(
-            normalized_root,
-            standalone_text,
-            f"Root .github/workflows/{filename} drifted from "
-            f"codemender/cicd/.github/workflows/{filename}. "
-            "Update both files together.",
-        )
+          self.assertNotIn("./.github/actions/", standalone_text)
+          self.assertNotIn("Pre-install workspace packages", standalone_text)
+          self.assertNotIn("workflow_call", standalone_text)
+          self.assertNotIn("# Governing:", standalone_text)
+          self.assertIn("TODO:", standalone_text)
+          self.assertIn(
+              "format('ghcr.io/{0}/codemender-runner:latest', github.repository)",
+              standalone_text,
+          )
+          for required_invariant in (
+              "actions: read",
+              "contents: read",
+              "id-token: write",
+              "packages: read",
+              "pull-requests: write",
+              "statuses: write",
+              "timeout-minutes: 60",
+              "persist-credentials: false",
+              "fetch-depth: 0",
+              "github.event.pull_request.head.repo.full_name == github.repository",
+              "@codemender verify",
+              "id: check-config",
+          ):
+            self.assertIn(required_invariant, root_text)
+            self.assertIn(required_invariant, standalone_text)
+          continue
 
 
 if __name__ == "__main__":

@@ -14,10 +14,11 @@
 
 # CodeMender Local GitHub Action (composite)
 #
-# Used as a single step from a repository's own workflow:
+# Referenced remotely as a single step from a consumer repository's workflow
+# (do not copy this action directory into consumer repositories):
 #
-#   - uses: actions/checkout@v4
-#   - uses: ./codemender/cicd/.github/actions/codemender-local
+#   - uses: actions/checkout@v7
+#   - uses: GoogleCloudPlatform/ai-security/codemender/cicd/.github/actions/codemender-local@<commit-sha>
 #
 # Runs CodeMender (cm-runner) locally in Docker containers under gVisor on the
 # GitHub Actions runner VM.
@@ -171,7 +172,7 @@ runs:
           echo "::error title=Missing runner_image input::codemender-local requires a prebuilt runner_image built from docker/runner.Dockerfile and pushed to your own container registry (this repository does not publish images to GHCR)."
           printf '%s\n' >&2 \
             "Build and push your CodeMender runner image before running codemender-local:" \
-            "  1. Clone this repository and enter the codemender/cicd directory." \
+            "  1. Clone GoogleCloudPlatform/ai-security and enter the codemender/cicd directory." \
             "  2. Build docker/runner.Dockerfile:" \
             "       make build-runner RUNNER_IMAGE=<your-registry>/codemender-runner:<tag>" \
             "     (or: docker build -f docker/runner.Dockerfile -t <your-registry>/codemender-runner:<tag> .)" \
@@ -239,7 +240,7 @@ runs:
           echo "::error title=Missing runner_image input::codemender-local requires a prebuilt runner_image built from docker/runner.Dockerfile and pushed to your own container registry (this repository does not publish images to GHCR)."
           printf '%s\n' >&2 \
             "Build and push your CodeMender runner image before running codemender-local:" \
-            "  1. Clone this repository and enter the codemender/cicd directory." \
+            "  1. Clone GoogleCloudPlatform/ai-security and enter the codemender/cicd directory." \
             "  2. Build docker/runner.Dockerfile:" \
             "       make build-runner RUNNER_IMAGE=<your-registry>/codemender-runner:<tag>" \
             "     (or: docker build -f docker/runner.Dockerfile -t <your-registry>/codemender-runner:<tag> .)" \

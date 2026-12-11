@@ -900,10 +900,20 @@ class TestWorkflowConfigGuard(unittest.TestCase):
         "github.event.pull_request.head.repo.full_name == github.repository",
         content,
     )
-    self.assertIn(
-        "github.event_name == 'workflow_call'",
-        content,
+    self.assertNotIn("workflow_call", content)
+    umbrella_root = next(
+        (
+            p
+            for p in Path(_REPO_ROOT).parents
+            if (p / ".github" / "workflows" / "codemender-cicd-scan.yml").is_file()
+        ),
+        None,
     )
+    if umbrella_root is not None:
+      root_wf = (
+          umbrella_root / ".github" / "workflows" / "codemender-cicd-scan.yml"
+      ).read_text(encoding="utf-8")
+      self.assertIn("github.event_name == 'workflow_call'", root_wf)
 
     import re
     import subprocess
