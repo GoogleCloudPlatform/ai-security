@@ -141,12 +141,13 @@ suggestions (`fix`) across multiple repositories in a GitHub Organization with
 > `@codemender verify` replies require adding a thin caller workflow in the
 > target repository (see
 > [Per-Repository Caller Workflow](#per-repository-caller-workflow)). Even when
-> a caller workflow is used in the target repository, `codemender/cicd/.github/actions/*` and
-> `packages/` remain centralized in `ai-security` and are never copied.
+> a workflow is added to the target repository,
+> `codemender/cicd/.github/actions/*` and `packages/` remain centralized in
+> `GoogleCloudPlatform/ai-security` (or your fork) and are never copied.
 
 ### Per-Repository Caller Workflow
 
-Use a thin caller workflow in the target repository when:
+Add a workflow to the target repository when:
 
 - You are on a **personal GitHub account** (where Organization Rulesets are
   unavailable) or rolling out to a **single repository**, or
@@ -155,10 +156,28 @@ Use a thin caller workflow in the target repository when:
 
 Configure the secrets and variables from
 [Step 2](#step-2--provision-your-execution-environment) in your repository, then
-add `.github/workflows/codemender.yml` using either a reusable workflow call or
-a direct composite action step (pinning `@<ref>` to a release tag/commit SHA or
-referencing `<your-org>/ai-security` to isolate from live upstream `@main`
-changes):
+choose one of the three options below:
+
+#### Copy the Consumer Scan Workflow *(Recommended)*
+
+Copy [`workflows/codemender-cicd-scan.yml`](workflows/codemender-cicd-scan.yml)
+directly into `.github/workflows/codemender.yml` (or
+`.github/workflows/codemender-cicd-scan.yml`) in your repository and review its
+`TODO` comments:
+
+- Adjust `on.pull_request.branches` to match your default/release branches.
+- Pin the `GoogleCloudPlatform/ai-security` action ref (`@main`) on the `uses:`
+  line to a release tag or commit SHA if you want version isolation.
+- Ensure the required variables and secrets (`CODEMENDER_GCP_PROJECT_ID`,
+  `CODEMENDER_WORKLOAD_IDENTITY_PROVIDER`, `CODEMENDER_SERVICE_ACCOUNT`, plus
+  any optional Cloud Run overrides or `CODEMENDER_RUNNER_IMAGE` if switching to
+  Local Docker mode) are configured in your repository settings.
+
+> [!NOTE]
+> Only copy the consumer workflow templates (`workflows/codemender-cicd-scan.yml`
+> and, for Local Docker mode, `workflows/codemender-cicd-build-image.yml`). Do
+> **not** copy `codemender/cicd/.github/actions/*` or `packages/`; the workflow
+> references them remotely.
 
 #### Call the Reusable Workflow (`workflow_call`)
 
@@ -322,8 +341,8 @@ that runs the CodeMender action:
 - your fork's `.github/workflows/codemender-cicd-scan.yml`, when you use Organization
   Rulesets or call it as a reusable workflow (GitHub does not pass a caller
   workflow's `env` to a reusable workflow); or
-- your own `.github/workflows/codemender.yml`, when it invokes the composite
-  action directly.
+- your own `.github/workflows/codemender.yml` (or copied
+  `codemender-cicd-scan.yml`), when it invokes the composite action directly.
 
 This applies in both Cloud Run and Local Docker + gVisor modes:
 

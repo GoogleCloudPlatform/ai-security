@@ -14,10 +14,11 @@
 
 # CodeMender GitHub Action (composite)
 #
-# Used as a single step from a repository's own workflow:
+# Referenced remotely as a single step from a consumer repository's workflow
+# (do not copy this action directory into consumer repositories):
 #
-#   - uses: actions/checkout@v4
-#   - uses: ./codemender/cicd/.github/actions/codemender
+#   - uses: actions/checkout@v7
+#   - uses: GoogleCloudPlatform/ai-security/codemender/cicd/.github/actions/codemender@<commit-sha>
 #
 # Executes CodeMender (cm-runner) remotely in Google Cloud Run Jobs:
 # 1. Authenticates to Google Cloud via Workload Identity Federation (WIF).
