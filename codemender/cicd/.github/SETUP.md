@@ -66,7 +66,13 @@ image, and set up your GitHub Actions secrets and variables, then return to
   [Bootstrapped GitHub Repository Resources (`../terraform/README.md`)](../terraform/README.md#bootstrapped-github-repository-resources-terraformmodulesgithubgithubtf)
   (and when using `codemender/cicd/.github/actions/codemender-local`, build and
   push [`../docker/runner.Dockerfile`](../docker/runner.Dockerfile) to your own
-  registry and set the `CODEMENDER_RUNNER_IMAGE` variable).
+  registry—or copy
+  [`workflows/codemender-cicd-build-image-upstream.yml`](workflows/codemender-cicd-build-image-upstream.yml)
+  to `.github/workflows/` on your default branch to build from upstream
+  `GoogleCloudPlatform/ai-security` via scheduled polling and publish to
+  `ghcr.io/<owner>/<repo>/codemender-runner`, as documented in
+  [`../docker/README.md#3-automated-container-build--publishing`](../docker/README.md#3-automated-container-build--publishing)—and
+  set the `CODEMENDER_RUNNER_IMAGE` variable).
 - **Standalone Infrastructure & Container Reference:** See
   [`../terraform/README.md`](../terraform/README.md) and
   [`../docker/README.md`](../docker/README.md).

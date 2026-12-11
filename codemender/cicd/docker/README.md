@@ -108,21 +108,67 @@ make deploy-cloudrun CM_VERSION=0.23.0
 To automate building and publishing your runner image instead of running
 `make build-runner` and `docker push` manually:
 
-- **GitHub Actions -> GHCR (recommended for Local Docker mode):** Copy the
-  template workflow
+Two GitHub Actions -> GHCR templates are provided (recommended for Local Docker
+mode). Pick the one that matches how your repository holds the runner source:
+
+- **Your repository is a copy of `codemender/cicd/` (local source):** Copy
   [`../.github/workflows/codemender-cicd-build-image.yml`](../.github/workflows/codemender-cicd-build-image.yml)
-  into `.github/workflows/` in your fork or standalone repository (ensure
-  GitHub Actions has `packages: write` enabled for the repository). On pushes
-  to `main`, `v*` tags, or manual `workflow_dispatch` runs, it builds
-  [`runner.Dockerfile`](runner.Dockerfile), verifies the `["cm-worker"]`
-  entrypoint, `cm-runner` CLI, and Python package isolation, and publishes:
+  into `.github/workflows/` (ensure GitHub Actions has `packages: write`
+  enabled for the repository). On pushes to `main` that touch `packages/`,
+  `docker/runner.Dockerfile`, or `.dockerignore`, on `v*` tags, or on manual
+  `workflow_dispatch` runs, it builds [`runner.Dockerfile`](runner.Dockerfile)
+  from your repository, verifies the `["cm-worker"]` entrypoint, `cm-runner`
+  CLI, and Python package isolation, and publishes:
   - `ghcr.io/<owner>/codemender-runner:latest`
   - `ghcr.io/<owner>/codemender-runner:<commit-sha>`
   - An optional custom GHCR target URI when the `CODEMENDER_RUNNER_IMAGE`
     repository variable is set.
-- **Google Cloud Build -> Artifact Registry:** Configure a Cloud Build push
-  trigger against [`../cloudbuild.yaml`](../cloudbuild.yaml) (see Section 2
-  above and [`../terraform/README.md`](../terraform/README.md)).
+- **Your repository does not contain the runner source (upstream source):**
+  Copy
+  [`../.github/workflows/codemender-cicd-build-image-upstream.yml`](../.github/workflows/codemender-cicd-build-image-upstream.yml)
+  to `.github/workflows/codemender-cicd-build-image-upstream.yml` on your
+  repository's default branch (`main`). No edits are required for default
+  usage; optional `# TODO (optional):` comments mark where you can customize the
+  default branch, polling schedule, upstream fork, or pinned `UPSTREAM_REF`.
+  - **Source & Triggers:** Because GitHub Actions does not support native
+    cross-repo push triggers (and the upstream repository cannot hold dispatch
+    tokens for external consumer repositories), the workflow checks out the
+    public `GoogleCloudPlatform/ai-security` repository (`codemender/cicd/`),
+    polls upstream daily via `schedule` (`cron: '17 6 * * *'`), and skips
+    rebuilding unless upstream runner inputs (`packages/codemender`,
+    `packages/launcher`, `docker/runner.Dockerfile`, `.dockerignore`) changed
+    relative to the published image's `org.codemender.upstream-source-sha` OCI
+    label. It also runs on pushes to `main` that touch
+    `.github/workflows/codemender-cicd-build-image-upstream.yml`, on pull
+    requests that touch that file (verify-only, no push), and on manual
+    `workflow_dispatch` (with optional `upstream_ref`, `cm_version`, and
+    `cm_custom_url` inputs). Note
+    that GitHub only runs `schedule` triggers from your repository's default
+    branch, pauses schedules after 60 days of inactivity on public repositories,
+    and disables schedules by default on forks until enabled in the Actions tab.
+  - **Verification & Publishing:** The workflow builds
+    [`runner.Dockerfile`](runner.Dockerfile), verifies the `["cm-worker"]`
+    entrypoint, `cm-runner` CLI, and Python package isolation, links the GHCR
+    package to your repository via
+    `org.opencontainers.image.source=https://github.com/<owner>/<repo>`, and
+    publishes:
+    - `ghcr.io/<owner>/<repo>/codemender-runner:latest` and
+      `ghcr.io/<owner>/<repo>/codemender-runner:<upstream-commit-sha>` by
+      default (repo-scoped to avoid collisions across repositories in the same
+      organization), or
+    - exclusively the `ghcr.io/*` URI in `vars.CODEMENDER_RUNNER_IMAGE` (plus
+      `:<upstream-commit-sha>` in that package) when configured.
+  - **Permissions & Consumer Setup:** Ensure your repository or organization
+    Actions settings permit `GITHUB_TOKEN` package writes (`packages: write`).
+    Newly created GHCR packages default to private visibility and inherit your
+    repository's access permissions when linked. Set the
+    `CODEMENDER_RUNNER_IMAGE` repository variable (for example,
+    `ghcr.io/example-org/example-repo/codemender-runner:latest`) so
+    `.github/actions/codemender-local` pulls the published image.
+
+To publish to Artifact Registry instead, configure a Cloud Build push trigger
+against [`../cloudbuild.yaml`](../cloudbuild.yaml) (see Section 2 above and
+[`../terraform/README.md`](../terraform/README.md)).
 
 > **Note:** The upstream repository itself runs a verify-only workflow and does
 > not publish prebuilt images to GHCR; operators automate builds in their own

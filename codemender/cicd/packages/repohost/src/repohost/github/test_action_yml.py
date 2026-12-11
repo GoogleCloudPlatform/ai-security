@@ -33,6 +33,7 @@ _CODEMENDER_ACTION_DIR = _ACTIONS_DIR / "codemender"
 _CODEMENDER_LOCAL_ACTION_DIR = _ACTIONS_DIR / "codemender-local"
 _CODEMENDER_YML = _CODEMENDER_ACTION_DIR / "action.yml"
 _CODEMENDER_LOCAL_YML = _CODEMENDER_LOCAL_ACTION_DIR / "action.yml"
+_CONSUMER_ONLY_WORKFLOWS = frozenset({"codemender-cicd-build-image-upstream.yml"})
 
 
 def _extract_step_run_block(yaml_text: str, step_name: str) -> str:
@@ -46,6 +47,22 @@ def _extract_step_run_block(yaml_text: str, step_name: str) -> str:
     raise AssertionError(f"Step {step_name!r} not found in action.yml")
   step_body = match.group(1)
   run_match = re.search(r"      run: \|\n((?:        .*\n?)+)", step_body)
+  if not run_match:
+    raise AssertionError(f"run: | block not found in step {step_name!r}")
+  return textwrap.dedent(run_match.group(1))
+
+
+def _extract_workflow_step_run_block(yaml_text: str, step_name: str) -> str:
+  """Extracts the shell `run: |` script for a named workflow job step."""
+  pattern = re.compile(
+      rf"      - name: {re.escape(step_name)}\n(.*?)(?=\n      - |\Z)",
+      re.DOTALL,
+  )
+  match = pattern.search(yaml_text)
+  if not match:
+    raise AssertionError(f"Step {step_name!r} not found in workflow")
+  step_body = match.group(1)
+  run_match = re.search(r"        run: \|\n((?:          .*\n?)+)", step_body)
   if not run_match:
     raise AssertionError(f"run: | block not found in step {step_name!r}")
   return textwrap.dedent(run_match.group(1))
@@ -386,8 +403,12 @@ class TestCompositeActionsDualModeAndRunnerImage(unittest.TestCase):
     root_files = sorted(
         p.name for p in root_wf_dir.glob("codemender-cicd-*.yml")
     )
+    # Consumer-only templates build from the public upstream source and have no
+    # root mirror in this repository.
     standalone_files = sorted(
-        p.name for p in standalone_wf_dir.glob("codemender-cicd-*.yml")
+        p.name
+        for p in standalone_wf_dir.glob("codemender-cicd-*.yml")
+        if p.name not in _CONSUMER_ONLY_WORKFLOWS
     )
     self.assertEqual(
         root_files,
@@ -462,6 +483,280 @@ class TestCompositeActionsDualModeAndRunnerImage(unittest.TestCase):
             f"codemender/cicd/.github/workflows/{filename}. "
             "Update both files together.",
         )
+
+
+# Governing: docs/openspec/specs/tech/components/runner-container-packaging/spec.md#req-0005
+class TestUpstreamBuildImageWorkflow(unittest.TestCase):
+  """Tests codemender/cicd/.github/workflows/codemender-cicd-build-image-upstream.yml."""
+
+  _BUILD_WORKFLOW = (
+      _REPO_ROOT
+      / ".github"
+      / "workflows"
+      / "codemender-cicd-build-image-upstream.yml"
+  )
+  _LOCAL_WORKFLOW = (
+      _REPO_ROOT / ".github" / "workflows" / "codemender-cicd-build-image.yml"
+  )
+
+  def test_builds_public_upstream_source_into_repo_scoped_ghcr(self):
+    text = self._BUILD_WORKFLOW.read_text(encoding="utf-8")
+    self.assertIn("packages: write", text)
+    self.assertIn("docker/login-action", text)
+    self.assertIn("docker push", text)
+    self.assertIn("UPSTREAM_REPO: GoogleCloudPlatform/ai-security", text)
+    self.assertIn("repository: ${{ env.UPSTREAM_REPO }}", text)
+    self.assertIn("context: codemender/cicd", text)
+    self.assertIn("file: codemender/cicd/docker/runner.Dockerfile", text)
+    self.assertIn('TARGET_REPO="ghcr.io/${REPO,,}/codemender-runner"', text)
+    self.assertNotIn("ghcr.io/${OWNER,,}/codemender-runner", text)
+    self.assertIn(
+        "org.opencontainers.image.source=https://github.com/${{ github.repository }}",
+        text,
+    )
+    self.assertIn("org.codemender.upstream-source-sha=", text)
+    self.assertIn(
+        "'.github/workflows/codemender-cicd-build-image-upstream.yml'", text
+    )
+
+  def test_contract_verification_matches_local_template(self):
+    upstream_text = self._BUILD_WORKFLOW.read_text(encoding="utf-8")
+    local_text = self._LOCAL_WORKFLOW.read_text(encoding="utf-8")
+    for step_name in ("Verify Image Contract", "Verify Version Command"):
+      with self.subTest(step=step_name):
+        self.assertEqual(
+            _extract_workflow_step_run_block(local_text, step_name),
+            _extract_workflow_step_run_block(upstream_text, step_name),
+            f"Step {step_name!r} drifted between codemender-cicd-build-image.yml "
+            "and codemender-cicd-build-image-upstream.yml.",
+        )
+
+  def test_resolve_target_image_defaults_to_repo_scoped_ghcr_and_validates_overrides(self):
+    script = _extract_workflow_step_run_block(
+        self._BUILD_WORKFLOW.read_text(encoding="utf-8"),
+        "Resolve Target Image",
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+
+      # Case 1: Empty CODEMENDER_RUNNER_IMAGE uses repo-scoped ghcr.io/<owner>/<repo>/codemender-runner:latest
+      out_default = tmp_path / "out_default.txt"
+      out_default.write_text("", encoding="utf-8")
+      res_default = subprocess.run(
+          ["bash", "-c", script],
+          env={
+              "PATH": "/usr/bin:/bin",
+              "CUSTOM_IMAGE": "",
+              "REPO": "Example-Org/Example-Repo",
+              "GITHUB_OUTPUT": str(out_default),
+          },
+          capture_output=True,
+          text=True,
+          check=False,
+      )
+      self.assertEqual(res_default.returncode, 0, msg=res_default.stderr)
+      default_kv = out_default.read_text(encoding="utf-8")
+      self.assertIn(
+          "repo=ghcr.io/example-org/example-repo/codemender-runner",
+          default_kv,
+      )
+      self.assertIn(
+          "image=ghcr.io/example-org/example-repo/codemender-runner:latest",
+          default_kv,
+      )
+
+      # Case 2: Explicit GHCR override without tag normalizes to lowercase and defaults :latest
+      out_notag = tmp_path / "out_notag.txt"
+      out_notag.write_text("", encoding="utf-8")
+      res_notag = subprocess.run(
+          ["bash", "-c", script],
+          env={
+              "PATH": "/usr/bin:/bin",
+              "CUSTOM_IMAGE": "ghcr.io/Example-Org/Example-Repo/Custom-Runner",
+              "REPO": "Example-Org/Example-Repo",
+              "GITHUB_OUTPUT": str(out_notag),
+          },
+          capture_output=True,
+          text=True,
+          check=False,
+      )
+      self.assertEqual(res_notag.returncode, 0, msg=res_notag.stderr)
+      notag_kv = out_notag.read_text(encoding="utf-8")
+      self.assertIn(
+          "image=ghcr.io/example-org/example-repo/custom-runner:latest",
+          notag_kv,
+      )
+
+      # Case 3: Explicit GHCR override with tag preserves tag and lowercases repo
+      out_tagged = tmp_path / "out_tagged.txt"
+      out_tagged.write_text("", encoding="utf-8")
+      res_tagged = subprocess.run(
+          ["bash", "-c", script],
+          env={
+              "PATH": "/usr/bin:/bin",
+              "CUSTOM_IMAGE": "ghcr.io/Example-Org/Example-Repo/Custom-Runner:v1.2",
+              "REPO": "Example-Org/Example-Repo",
+              "GITHUB_OUTPUT": str(out_tagged),
+          },
+          capture_output=True,
+          text=True,
+          check=False,
+      )
+      self.assertEqual(res_tagged.returncode, 0, msg=res_tagged.stderr)
+      self.assertIn(
+          "image=ghcr.io/example-org/example-repo/custom-runner:v1.2",
+          out_tagged.read_text(encoding="utf-8"),
+      )
+
+      # Case 4: Non-GHCR or digest overrides fail fast with actionable error
+      for bad_image in (
+          "us-central1-docker.pkg.dev/proj/repo/codemender-runner:latest",
+          "ghcr.io/example-org/example-repo/codemender-runner@sha256:deadbeef",
+          "ghcr.io/only-owner",
+      ):
+        with self.subTest(bad_image=bad_image):
+          out_bad = tmp_path / "out_bad.txt"
+          out_bad.write_text("", encoding="utf-8")
+          res_bad = subprocess.run(
+              ["bash", "-c", script],
+              env={
+                  "PATH": "/usr/bin:/bin",
+                  "CUSTOM_IMAGE": bad_image,
+                  "REPO": "Example-Org/Example-Repo",
+                  "GITHUB_OUTPUT": str(out_bad),
+              },
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          self.assertNotEqual(res_bad.returncode, 0)
+          self.assertIn("::error", res_bad.stdout + res_bad.stderr)
+
+  def test_check_upstream_source_changes_skips_matching_schedule_only(self):
+    script = _extract_workflow_step_run_block(
+        self._BUILD_WORKFLOW.read_text(encoding="utf-8"),
+        "Check Upstream Source Changes",
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+      fake_bin = tmp_path / "bin"
+      fake_bin.mkdir()
+      upstream_sha = "a" * 40
+      tree_output = (
+          "100644 blob 1111111111111111111111111111111111111111\tcodemender/cicd/.dockerignore\n"
+          "100644 blob 2222222222222222222222222222222222222222\tcodemender/cicd/docker/runner.Dockerfile\n"
+          "040000 tree 3333333333333333333333333333333333333333\tcodemender/cicd/packages/codemender\n"
+          "040000 tree 4444444444444444444444444444444444444444\tcodemender/cicd/packages/launcher"
+      )
+      fake_git = fake_bin / "git"
+      fake_git.write_text(
+          "#!/usr/bin/env bash\n"
+          'if [[ "$*" == *"rev-parse FETCH_HEAD"* ]]; then\n'
+          f'  echo "{upstream_sha}"\n'
+          'elif [[ "$*" == *"ls-tree"* ]]; then\n'
+          f"  printf '%s\\n' \"{tree_output}\"\n"
+          "fi\n",
+          encoding="utf-8",
+      )
+      fake_git.chmod(0o755)
+
+      # Compute expected source_sha via sha256sum
+      expected_source_sha = subprocess.run(
+          ["bash", "-c", f"printf '%s\\n' \"{tree_output}\" | sha256sum | awk '{{print $1}}'"],
+          capture_output=True,
+          text=True,
+          check=True,
+      ).stdout.strip()
+
+      fake_docker = fake_bin / "docker"
+      fake_docker.write_text(
+          "#!/usr/bin/env bash\n"
+          'if [[ "${MOCK_MODE:-}" == "match_single" ]]; then\n'
+          f'  printf \'{{"config":{{"Labels":{{"org.codemender.upstream-source-sha":"{expected_source_sha}"}}}}}}\\n\'\n'
+          'elif [[ "${MOCK_MODE:-}" == "match_multi" ]]; then\n'
+          f'  printf \'{{"linux/amd64":{{"config":{{"Labels":{{"org.codemender.upstream-source-sha":"{expected_source_sha}"}}}}}}}}\\n\'\n'
+          'elif [[ "${MOCK_MODE:-}" == "mismatch" ]]; then\n'
+          '  printf \'{"config":{"Labels":{"org.codemender.upstream-source-sha":"stale"}}}\\n\'\n'
+          "else\n"
+          "  exit 1\n"
+          "fi\n",
+          encoding="utf-8",
+      )
+      fake_docker.chmod(0o755)
+
+      for mode, event_name, expected_build in (
+          ("match_single", "schedule", "false"),
+          ("match_multi", "schedule", "false"),
+          ("mismatch", "schedule", "true"),
+          ("missing", "schedule", "true"),
+          ("match_single", "workflow_dispatch", "true"),
+          ("match_single", "push", "true"),
+      ):
+        with self.subTest(mode=mode, event_name=event_name):
+          gh_out = tmp_path / f"out_{mode}_{event_name}.txt"
+          gh_out.write_text("", encoding="utf-8")
+          res = subprocess.run(
+              ["bash", "-c", script],
+              env={
+                  "PATH": f"{fake_bin}:/usr/bin:/bin",
+                  "UPSTREAM_REPO": "GoogleCloudPlatform/ai-security",
+                  "UPSTREAM_REF": "main",
+                  "EVENT_NAME": event_name,
+                  "TARGET_IMAGE": "ghcr.io/example-org/example-repo/codemender-runner:latest",
+                  "MOCK_MODE": mode,
+                  "GITHUB_OUTPUT": str(gh_out),
+              },
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          self.assertEqual(res.returncode, 0, msg=res.stderr)
+          out_text = gh_out.read_text(encoding="utf-8")
+          self.assertIn(f"commit_sha={upstream_sha}", out_text)
+          self.assertIn(f"source_sha={expected_source_sha}", out_text)
+          self.assertIn(f"should_build={expected_build}", out_text)
+
+  def test_push_runner_image_never_collides_with_org_level_package(self):
+    script = _extract_workflow_step_run_block(
+        self._BUILD_WORKFLOW.read_text(encoding="utf-8"),
+        "Push Runner Image",
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+      fake_bin = tmp_path / "bin"
+      fake_bin.mkdir()
+      docker_log = tmp_path / "docker.log"
+      fake_docker = fake_bin / "docker"
+      fake_docker.write_text(
+          "#!/usr/bin/env bash\n"
+          f'printf "%s\\n" "$*" >> "{docker_log}"\n',
+          encoding="utf-8",
+      )
+      fake_docker.chmod(0o755)
+
+      upstream_sha = "b" * 40
+      res = subprocess.run(
+          ["bash", "-c", script],
+          env={
+              "PATH": f"{fake_bin}:/usr/bin:/bin",
+              "TARGET_IMAGE": "ghcr.io/example-org/example-repo/custom-runner:v1",
+              "TARGET_REPO": "ghcr.io/example-org/example-repo/custom-runner",
+              "UPSTREAM_SHA": upstream_sha,
+          },
+          capture_output=True,
+          text=True,
+          check=False,
+      )
+      self.assertEqual(res.returncode, 0, msg=res.stderr)
+      pushed = docker_log.read_text(encoding="utf-8")
+      self.assertIn(
+          "push ghcr.io/example-org/example-repo/custom-runner:v1", pushed
+      )
+      self.assertIn(
+          f"push ghcr.io/example-org/example-repo/custom-runner:{upstream_sha}",
+          pushed,
+      )
+      self.assertNotIn("ghcr.io/example-org/codemender-runner", pushed)
 
 
 if __name__ == "__main__":
