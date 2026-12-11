@@ -6,7 +6,7 @@ applies to everyone who writes or reviews them: human authors, coding agents,
 and automated review agents.
 
 It overrides default template instructions where they ask for unnecessary detail
-or boilerplate coverage. Project rules (`.agents/rules/sdd_rules.md`), domain
+or boilerplate coverage. Project rules (`AGENTS.md`), domain
 templates under `docs/openspec/specs/process/templates/`, and explicit requests
 from a user, human reviewer, or repository maintainer take precedence over it.
 

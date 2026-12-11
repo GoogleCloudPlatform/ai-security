@@ -1,4 +1,10 @@
-# Spec-Driven Development (SDD) Project Rules
+# CodeMender CI/CD: Spec-Driven Development (SDD) Project Rules
+
+These rules apply to everything under `codemender/cicd/`. This toolkit lives in
+a subdirectory of the `ai-security` monorepo, so **every path in this file, in
+specs, and in `Governing:` comments is relative to `codemender/cicd/`, not the
+repository root.** Run project tooling (for example `make test`) from this
+directory.
 
 This project enforces Spec-Driven Development (SDD) using OpenSpec (`spec.md` +
 `design.md`) and Markdown Architecture Decision Records (`docs/adr/`).
@@ -19,20 +25,21 @@ This project enforces Spec-Driven Development (SDD) using OpenSpec (`spec.md` +
 3. **Refactor Invariance (`spec.md` vs. `design.md`):** `spec.md` defines
    observable behavioral contracts and MUST NOT cite private function or method
    names, internal helper constants, or source line numbers (see
-   `docs/openspec/specs/process/writing_standard.md`). Architectural realization,
-   component boundaries, and trade-offs belong in `design.md`.
+   `docs/openspec/specs/process/writing_standard.md`). Architectural
+   realization, component boundaries, and trade-offs belong in `design.md`.
 4. **Governing Traceability:** All implementation code and test files MUST
    include governing comments pointing to their specification using the
-   repository-root-relative file path and `#anchor` format:
+   project-relative file path (relative to `codemender/cicd/`) and `#anchor`
+   format:
    `# Governing: docs/openspec/specs/tech/components/<name>/spec.md#req-xxxx`.
 5. **Relative Markdown Pathing & Spec Graph Identifiers:**
    - All Markdown links inside `docs/` MUST use relative paths so they resolve
      natively on GitHub.
-   - All `spec.md` and `design.md` files MUST begin on Line 1 with a `<!-- ... -->`
-     HTML-comment YAML metadata block (`sdd_spec_id`, `sdd_implements`,
-     `sdd_extends`, `sdd_level`), and all graph identifiers MUST use
-     repository-root-relative paths (`docs/openspec/specs/.../spec.md`) without
-     `..` parent traversal segments.
+   - All `spec.md` and `design.md` files MUST begin on Line 1 with a
+     `<!-- ... -->` HTML-comment YAML metadata block (`sdd_spec_id`,
+     `sdd_implements`, `sdd_extends`, `sdd_level`), and all graph identifiers
+     MUST use project-relative paths (`docs/openspec/specs/.../spec.md`,
+     relative to `codemender/cicd/`) without `..` parent traversal segments.
 6. **Public Repository Hygiene:** This is a public repository. Never commit
    internal-only URLs, corporate shortlinks, internal issue tracker IDs,
    corporate email addresses or handles, local workstation paths
