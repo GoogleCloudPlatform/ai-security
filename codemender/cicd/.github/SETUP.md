@@ -28,7 +28,7 @@ Follow the four steps below to set up CodeMender on GitHub Actions:
 Before provisioning infrastructure for GitHub Actions, confirm that you have:
 
 - [**General CodeMender Prerequisites**](../README.md#prerequisites): Confirm
-  your Google Cloud project, Vertex AI API access, Terraform (`>= 1.5`), and
+  your Google Cloud project, Vertex AI API access, Terraform (`>= 1.9`), and
   `gcloud` authentication are set up.
 - **GitHub Repository or Organization Permissions:** Admin access to the target
   GitHub repository (or GitHub Organization) with GitHub Actions enabled so you

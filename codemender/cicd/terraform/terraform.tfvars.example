@@ -184,6 +184,37 @@ github_repositories = [
   "TODO"
 ]
 
+
+# ==============================================================================
+# SECTION 3.1: Optional GitLab CI Configuration (Cloud Run Mode Only)
+# ==============================================================================
+# Defines the GitLab identity perimeter allowed to authenticate through GCP WIF
+# and specifies target groups or projects to configure with CI/CD variables.
+# Requires execution_mode = "cloud_run", a regional gcp_region (not "global"),
+# and GITLAB_TOKEN exported in your shell (Owner on allowlisted groups,
+# Maintainer or Owner on allowlisted projects).
+# For GitLab-only setups, comment out the github_* variables in Section 3 above.
+
+# Optional: Uncomment to enable GitLab CI integration (Cloud Run mode only):
+# - url: HTTPS base URL for self-managed GitLab. Default: "https://gitlab.com".
+# - allowed_group_ids: Positive numeric GitLab group IDs (matched on namespace_id).
+# - allowed_project_ids: Positive numeric GitLab project IDs (matched on project_id).
+# - At least one group or project ID is required; set the unused list to [] or omit it.
+# - After terraform apply, follow next_step_gitlab_manual_setup to add
+#   CODEMENDER_GITLAB_TOKEN and push docker/gitlab.Dockerfile to GitLab Container Registry.
+# gitlab = {
+#   # url = "https://gitlab.example.com"
+#   allowed_group_ids = [
+#     # "42",
+#     "TODO"
+#   ]
+#   allowed_project_ids = [
+#     # "108",
+#     "TODO"
+#   ]
+# }
+
+
 # ==============================================================================
 # SECTION 4: Optional GitHub Repository Bootstrap & Provider Auth
 # ==============================================================================
