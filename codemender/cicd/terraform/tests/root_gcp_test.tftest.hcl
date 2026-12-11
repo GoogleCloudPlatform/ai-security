@@ -42,6 +42,16 @@ run "cloud_run_mode_composition" {
   }
 
   override_resource {
+    target          = module.gcp[0].google_service_account.cloudbuild_sa
+    override_during = plan
+    values = {
+      id    = "projects/test-codemender-project/serviceAccounts/codemender-cloudbuild-sa@test-codemender-project.iam.gserviceaccount.com"
+      name  = "projects/test-codemender-project/serviceAccounts/codemender-cloudbuild-sa@test-codemender-project.iam.gserviceaccount.com"
+      email = "codemender-cloudbuild-sa@test-codemender-project.iam.gserviceaccount.com"
+    }
+  }
+
+  override_resource {
     target          = module.wif.google_service_account.runner_sa
     override_during = plan
     values = {
@@ -97,8 +107,8 @@ run "cloud_run_mode_composition" {
   }
 
   assert {
-    condition     = output.next_step_cloud_build_command != null && strcontains(output.next_step_cloud_build_command, "gcloud builds submit --config=cloudbuild.yaml --project=test-codemender-project")
-    error_message = "Expected next_step_cloud_build_command output to contain the gcloud builds submit command."
+    condition     = output.next_step_cloud_build_command != null && strcontains(output.next_step_cloud_build_command, "gcloud builds submit --config=cloudbuild.yaml --project=test-codemender-project --service-account=projects/test-codemender-project/serviceAccounts/codemender-cloudbuild-sa@test-codemender-project.iam.gserviceaccount.com")
+    error_message = "Expected next_step_cloud_build_command output to contain the gcloud builds submit command targeting the dedicated cloudbuild_sa."
   }
 
   assert {
@@ -112,8 +122,8 @@ run "cloud_run_mode_composition" {
   }
 
   assert {
-    condition     = length(module.wif.google_cloud_run_v2_job_iam_member.cloud_run_job_viewer) == 1 && module.wif.google_cloud_run_v2_job_iam_member.cloud_run_job_viewer[0].role == "roles/run.viewer" && module.wif.google_cloud_run_v2_job_iam_member.cloud_run_job_viewer[0].location == "us-central1"
-    error_message = "Expected module.wif to bind job-scoped roles/run.viewer on the provisioned Cloud Run Job."
+    condition     = length(module.wif.google_project_iam_member.cloud_run_viewer) == 1 && module.wif.google_project_iam_member.cloud_run_viewer[0].role == "roles/run.viewer"
+    error_message = "Expected module.wif to bind project-level roles/run.viewer for Cloud Run operation polling."
   }
 }
 

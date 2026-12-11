@@ -70,7 +70,7 @@ output "cloud_run_image_uri" {
 
 output "next_step_cloud_build_command" {
   description = "Standalone Cloud Build command to manually rebuild, push, and update the Cloud Run Job container image."
-  value       = "gcloud builds submit --config=cloudbuild.yaml --project=${var.project_id} --substitutions=_REGION=${var.region},_REPO_NAME=${google_artifact_registry_repository.docker_repo.repository_id},_IMAGE_TAG=$(git rev-parse --short HEAD),_JOB_NAME=${google_cloud_run_v2_job.runner.name} ."
+  value       = "gcloud builds submit --config=cloudbuild.yaml --project=${var.project_id} --service-account=${google_service_account.cloudbuild_sa.id} --substitutions=_REGION=${var.region},_REPO_NAME=${google_artifact_registry_repository.docker_repo.repository_id},_IMAGE_TAG=$(git rev-parse --short HEAD),_JOB_NAME=${google_cloud_run_v2_job.runner.name} ."
 }
 
 # Governing: docs/openspec/specs/tech/components/cloud-build/spec.md#req-0002

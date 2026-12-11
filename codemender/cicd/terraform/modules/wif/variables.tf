@@ -68,7 +68,7 @@ variable "gcs_transit_bucket_name" {
 variable "cloud_run_job_name" {
   type        = string
   default     = ""
-  description = "Name of the Cloud Run v2 Job (e.g. runner_job_name from terraform/modules/gcp) that the WIF Coordinator SA is authorized to execute with overrides and view when execution_mode is 'cloud_run'."
+  description = "Name of the Cloud Run v2 Job (e.g. runner_job_name from terraform/modules/gcp) that the WIF Coordinator SA is authorized to execute with overrides when execution_mode is 'cloud_run'."
 
   validation {
     condition     = var.execution_mode != "cloud_run" || length(trimspace(var.cloud_run_job_name)) > 0

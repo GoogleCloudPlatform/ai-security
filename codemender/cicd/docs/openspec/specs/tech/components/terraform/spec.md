@@ -316,7 +316,7 @@ runners executing `cm-runner` locally (`LocalDockerLauncher`) against Vertex AI:
    - MUST grant `roles/aiplatform.user` on `var.gcp_project_id` to the WIF
      Service Account.
 1. **Absence of Cloud Run & GCS Bindings:**
-   - MUST NOT create Cloud Run Job IAM bindings (`roles/run.jobsExecutorWithOverrides`, `roles/run.viewer`).
+   - MUST NOT create Cloud Run IAM bindings (`roles/run.jobsExecutorWithOverrides`, `roles/run.viewer`).
    - MUST NOT create the GCS transit bucket IAM binding.
    - MUST NOT create `roles/iam.serviceAccountUser` (`actAs`) bindings.
 

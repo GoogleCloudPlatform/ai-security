@@ -88,8 +88,8 @@ run "default_local_mode_wif_resources" {
   }
 
   assert {
-    condition     = length(google_cloud_run_v2_job_iam_member.cloud_run_job_viewer) == 0
-    error_message = "Cloud Run job viewer role binding must not be created in local mode."
+    condition     = length(google_project_iam_member.cloud_run_viewer) == 0
+    error_message = "Project-level Cloud Run viewer role binding must not be created in local mode."
   }
 
   assert {
@@ -143,8 +143,8 @@ run "cloud_run_execution_mode_iam" {
   }
 
   assert {
-    condition     = length(google_cloud_run_v2_job_iam_member.cloud_run_job_viewer) == 1 && google_cloud_run_v2_job_iam_member.cloud_run_job_viewer[0].role == "roles/run.viewer" && google_cloud_run_v2_job_iam_member.cloud_run_job_viewer[0].name == "codemender-runner" && google_cloud_run_v2_job_iam_member.cloud_run_job_viewer[0].location == "us-central1"
-    error_message = "Job-scoped roles/run.viewer must be bound to the WIF Service Account on the target Cloud Run Job in cloud_run mode."
+    condition     = length(google_project_iam_member.cloud_run_viewer) == 1 && google_project_iam_member.cloud_run_viewer[0].role == "roles/run.viewer" && google_project_iam_member.cloud_run_viewer[0].project == "test-codemender-project"
+    error_message = "Project-level roles/run.viewer must be bound to the WIF Service Account for Cloud Run operation polling in cloud_run mode."
   }
 
   assert {
