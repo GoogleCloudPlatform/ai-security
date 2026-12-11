@@ -361,7 +361,11 @@ class TestCompositeActionsDualModeAndRunnerImage(unittest.TestCase):
   # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0001
   # Governing: docs/openspec/specs/tech/components/runner-container-packaging/spec.md#req-0005
   def test_umbrella_and_standalone_workflows_stay_in_sync(self):
-    """Ensures root .github/workflows/codemender-cicd-*.yml and codemender/cicd/.github/workflows/ stay in sync.
+    """Ensures codemender/cicd/.github/workflows/ consumer examples track the root workflows.
+
+    codemender/cicd/.github/workflows/ holds only copy-able consumer examples;
+    the toolkit's own CI (codemender-cicd-ci.yml) lives only at the repository
+    root, where GitHub actually runs it.
 
     Exception: root .github/workflows/codemender-cicd-build-image.yml is
     verify-only (this repository distributes source files only and must not
@@ -389,14 +393,20 @@ class TestCompositeActionsDualModeAndRunnerImage(unittest.TestCase):
     standalone_files = sorted(
         p.name for p in standalone_wf_dir.glob("codemender-cicd-*.yml")
     )
-    self.assertEqual(
-        root_files,
+    self.assertNotIn(
+        "codemender-cicd-ci.yml",
         standalone_files,
-        "Root .github/workflows/codemender-cicd-*.yml and "
-        "codemender/cicd/.github/workflows/ must contain the same workflow files",
+        "Toolkit CI belongs only in the root .github/workflows/; "
+        "codemender/cicd/.github/workflows/ holds consumer examples only",
+    )
+    self.assertLessEqual(
+        set(standalone_files),
+        set(root_files),
+        "Every codemender/cicd/.github/workflows/codemender-cicd-*.yml consumer "
+        "example must have a root .github/workflows/ counterpart",
     )
 
-    for filename in root_files:
+    for filename in standalone_files:
       with self.subTest(workflow=filename):
         root_text = (root_wf_dir / filename).read_text(encoding="utf-8")
         standalone_text = (standalone_wf_dir / filename).read_text(
@@ -438,23 +448,6 @@ class TestCompositeActionsDualModeAndRunnerImage(unittest.TestCase):
           )
           continue
 
-        if filename == "codemender-cicd-ci.yml":
-          normalized_root = normalized_root.replace(
-              "name: CI (codemender/cicd)", "name: CI"
-          )
-          normalized_root = normalized_root.replace(
-              "    paths:\n"
-              "      - '**'\n"
-              "      - '.github/workflows/codemender-cicd-ci.yml'\n"
-              "      - '.github/CODEOWNERS'\n",
-              "",
-          )
-          normalized_root = normalized_root.replace(
-              "    defaults:\n"
-              "      run:\n"
-              "        working-directory: codemender/cicd\n",
-              "",
-          )
         self.assertEqual(
             normalized_root,
             standalone_text,
