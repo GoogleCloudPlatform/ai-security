@@ -79,5 +79,10 @@ run "iam_resources_created_correctly" {
     condition     = google_project_iam_member.cloudbuild_sa_run_viewer.role == "roles/run.viewer" && google_project_iam_member.cloudbuild_sa_run_viewer.member == "serviceAccount:test-iam-cloudbuild-sa@test-project-123.iam.gserviceaccount.com"
     error_message = "Dedicated Cloud Build SA must be granted roles/run.viewer for LRO update polling."
   }
+
+  assert {
+    condition     = google_service_account_iam_member.cloudbuild_runner_sa_user.role == "roles/iam.serviceAccountUser" && google_service_account_iam_member.cloudbuild_runner_sa_user.member == "serviceAccount:test-iam-cloudbuild-sa@test-project-123.iam.gserviceaccount.com"
+    error_message = "Dedicated Cloud Build SA must be granted roles/iam.serviceAccountUser on the runner SA."
+  }
 }
 

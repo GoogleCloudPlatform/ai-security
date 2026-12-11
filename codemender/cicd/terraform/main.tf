@@ -16,25 +16,25 @@
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0005
 
 locals {
-  gcp_module_bucket_name       = ""
-  gcp_module_job_name          = ""
-  gcp_module_runtime_sa_emails = []
+  gcp_module_bucket_name = ""
+  gcp_module_job_name    = ""
 }
 
 module "wif" {
   source = "./modules/wif"
 
-  gcp_project_id              = var.gcp_project_id
-  gcp_service_account_id      = var.gcp_service_account_id
-  gcp_wif_pool_id             = var.gcp_wif_pool_id
-  gcp_wif_provider_id         = var.gcp_wif_provider_id
-  execution_mode              = var.execution_mode
-  gcs_transit_bucket_name     = var.gcs_transit_bucket_name != "" ? var.gcs_transit_bucket_name : local.gcp_module_bucket_name
-  cloud_run_runtime_sa_emails = length(var.cloud_run_runtime_sa_emails) > 0 ? var.cloud_run_runtime_sa_emails : local.gcp_module_runtime_sa_emails
-  oidc_issuer_uri             = module.github.oidc_issuer_uri
-  oidc_attribute_mapping      = module.github.oidc_attribute_mapping
-  oidc_attribute_condition    = module.github.oidc_attribute_condition
-  wif_principal_subpaths      = module.github.wif_principal_subpaths
+  gcp_project_id           = var.gcp_project_id
+  gcp_service_account_id   = var.gcp_service_account_id
+  gcp_wif_pool_id          = var.gcp_wif_pool_id
+  gcp_wif_provider_id      = var.gcp_wif_provider_id
+  execution_mode           = var.execution_mode
+  gcs_transit_bucket_name  = var.gcs_transit_bucket_name != "" ? var.gcs_transit_bucket_name : local.gcp_module_bucket_name
+  cloud_run_job_name       = var.cloud_run_job_name != "" ? var.cloud_run_job_name : local.gcp_module_job_name
+  cloud_run_job_location   = var.gcp_region
+  oidc_issuer_uri          = module.github.oidc_issuer_uri
+  oidc_attribute_mapping   = module.github.oidc_attribute_mapping
+  oidc_attribute_condition = module.github.oidc_attribute_condition
+  wif_principal_subpaths   = module.github.wif_principal_subpaths
 }
 
 module "github" {

@@ -27,6 +27,16 @@ variables {
 run "compute_resources_created_correctly" {
   command = plan
 
+  override_resource {
+    target          = google_service_account.cloudbuild_sa
+    override_during = plan
+    values = {
+      id    = "projects/test-project-123/serviceAccounts/test-compute-cloudbuild-sa@test-project-123.iam.gserviceaccount.com"
+      name  = "projects/test-project-123/serviceAccounts/test-compute-cloudbuild-sa@test-project-123.iam.gserviceaccount.com"
+      email = "test-compute-cloudbuild-sa@test-project-123.iam.gserviceaccount.com"
+    }
+  }
+
   assert {
     condition     = google_cloud_run_v2_job.runner.name == "test-compute-runner"
     error_message = "Cloud Run job name does not match the expected resource_prefix pattern."
@@ -94,8 +104,8 @@ run "compute_resources_created_correctly" {
   }
 
   assert {
-    condition     = strcontains(output.next_step_cloud_build_command, "gcloud builds submit --config=cloudbuild.yaml --project=test-project-123")
-    error_message = "next_step_cloud_build_command output must contain the gcloud builds submit command."
+    condition     = strcontains(output.next_step_cloud_build_command, "gcloud builds submit --config=cloudbuild.yaml --project=test-project-123 --service-account=projects/test-project-123/serviceAccounts/test-compute-cloudbuild-sa@test-project-123.iam.gserviceaccount.com")
+    error_message = "next_step_cloud_build_command output must contain the gcloud builds submit command targeting the dedicated cloudbuild_sa."
   }
 
   assert {

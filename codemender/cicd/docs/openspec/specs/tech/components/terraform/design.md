@@ -268,7 +268,7 @@ and the [Security and Trust Zones System Design](../../systems/security-and-trus
   from Zone 2, and custom IAM role tombstones.
 
 > [!NOTE]
-> Live Terraform configurations in `terraform/modules/{wif,gcp}/iam.tf` (along with `tests/{wif,iam}_test.tftest.hcl` and Section 2 comments in `terraform/terraform.tfvars.example`) currently still bind legacy `roles/run.developer` plus `roles/iam.serviceAccountUser` (`actAs` via `var.cloud_run_runtime_sa_emails`) on `CoordinatorSa` and `roles/storage.objectUser` (`runner_reports_admin`) on `WorkerSa`, tracked independently to converge onto Decision 4 and [Security and Trust Zones Decision 3](../../systems/security-and-trust-zones/design.md#decision-3-mode-switched-least-privilege-gcp-wif-local-single-sa-vs-cloud_run-coordinatorworker-dual-sa-split).
+> Live `terraform/modules/wif/iam.tf` implements job-scoped `roles/run.jobsExecutorWithOverrides` plus project-level `roles/run.viewer` (for `run.operations.get` polling) on `CoordinatorSa` without `roles/run.developer` or `actAs`. Live `terraform/modules/gcp/iam.tf` (`runner_reports_admin`) temporarily retains `roles/storage.objectUser` on `WorkerSa` until per-run unique GCS paths allow switching to write-once `roles/storage.objectCreator` + `roles/storage.objectViewer` without `403 Forbidden` on same-commit re-runs.
 
 ### Decision 5: Three-Tier GitHub Provider Authentication (`app_auth`, Token, Ambient CLI) {#decision-5}
 

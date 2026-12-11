@@ -73,12 +73,6 @@ variable "cloud_run_job_name" {
   description = "Optional override for the Cloud Run Job name. In 'cloud_run' mode, automatically defaults to runner_job_name provisioned by module.gcp."
 }
 
-variable "cloud_run_runtime_sa_emails" {
-  type        = list(string)
-  default     = []
-  description = "Optional override for Cloud Run Job runtime Service Account email addresses authorized for actAs. In 'cloud_run' mode, automatically defaults to runtime SAs provisioned by module.gcp."
-}
-
 # --- Cloud Run Module Pass-Through Variables ---
 
 variable "resource_prefix" {

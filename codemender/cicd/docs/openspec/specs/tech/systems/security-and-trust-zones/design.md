@@ -410,7 +410,7 @@ sequenceDiagram
        `roles/logging.logWriter`.
 
 > [!NOTE]
-> Live infrastructure configurations in `terraform/modules/{wif,gcp}/iam.tf` currently provision broader legacy roles (`roles/run.developer` plus `roles/iam.serviceAccountUser` `actAs` on `CoordinatorSa`, and `roles/storage.objectUser` on `WorkerSa`), tracked to converge onto Decision 3, [Terraform REQ-0004](../../components/terraform/spec.md#req-0004), and [ArtifactCache REQ-0005](../../components/artifact-cache/spec.md#req-0005)'s hardened `roles/run.jobsExecutorWithOverrides`, `roles/run.viewer`, and write-once `roles/storage.objectCreator` + `roles/storage.objectViewer` least-privilege split.
+> Live `terraform/modules/wif/iam.tf` implements job-scoped `roles/run.jobsExecutorWithOverrides` plus project-level `roles/run.viewer` (for `run.operations.get` polling) on `CoordinatorSa` without `roles/run.developer` or `actAs`. Live `terraform/modules/gcp/iam.tf` (`runner_reports_admin`) temporarily retains `roles/storage.objectUser` on `WorkerSa` until per-run unique GCS transit paths allow switching to write-once `roles/storage.objectCreator` + `roles/storage.objectViewer` in a follow-up.
 
 - **Why:**
   - **Zero Unnecessary Cloud Services in `local` Mode:** Local deployments never
