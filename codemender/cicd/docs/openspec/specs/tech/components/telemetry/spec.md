@@ -99,57 +99,20 @@ present for other operations.
 ### REQ-0002: Telemetry Record Categories and Behavioral Contract {#req-0002}
 
 Each telemetry record MUST represent one executed task attempt and cover the
-five information categories below. Exact column names, BigQuery data types,
-modes, and column descriptions are owned in code as the single source of truth;
-adding fields within these existing categories does not require updating this
-specification, and all field names and rows shown in examples below are
-illustrative only.
+five information categories below. Exact column names, BigQuery types, modes,
+and descriptions live in code as the single source of truth; adding fields in
+existing categories requires no spec update, and examples below are
+non-normative.
 
-- **Identity and correlation:** Each record MUST capture a schema contract
-  version, a unique per-attempt event ID (also used as BigQuery's best-effort
-  transport-retry deduplication key), a UTC emission timestamp (used as the
-  daily partition key), an opaque run correlation ID linking tasks within a run
-  and future V2 tables, a logical task ID within the run, and optional native CI
-  run and sandbox execution IDs. The run correlation ID MUST accept any
-  non-empty opaque string (such as a CI run ID or UUID) without enforcing a
-  fixed format, and correlation and execution IDs MUST be persisted unmodified
-  (never hashed, truncated, or rewritten).
-- **Repository and PR context:** Each record MUST capture the hosting provider,
-  top-level organization or namespace, and normalized host-relative repository
-  slug (supporting nested groups), plus optional self-hosted domain, PR/MR
-  number, and Git commit SHA. Hosting provider, domain, organization, and
-  repository identifiers MUST be trimmed, lowercased, open strings (not closed
-  enums). The repository slug MUST reject URLs, credentials, or local paths
-  (such as values containing `://` or `@`).
-- **Execution and timings:** Each record MUST capture the task type (for example
-  `find-diff`, `fix`, `verify`), runtime execution mode (for example
-  `cloud_run`, `local`), normalized task status (`SUCCESS`, `NO_FIX`, `TIMEOUT`,
-  `CANCELLED`, or `FAILURE`), end-to-end duration, and optional runner version,
-  engine version, observed numeric exit code (null when no process ran),
-  code-free failure category, and inside-sandbox duration. Task type, execution
-  mode, and failure category MUST remain open strings (with task type and
-  execution mode trimmed and lowercased). Observed exit codes MUST be recorded
-  without remapping; when `fix` finishes cleanly with no patch (exit `3` and no
-  worker error), the record MUST set status to `NO_FIX` with no failure category
-  rather than `FAILURE`. All durations MUST be non-negative finite numbers.
-- **Run outcomes:** Each record MUST support lightweight task-scoped outcome
-  scalars (such as a finding count for `find-diff`, whether a non-empty patch
-  was produced for `fix`, and a normalized verification verdict of `DISMISSED`,
-  `VERIFIED`, or `OPEN`, mapping `FALSE_POSITIVE` to `DISMISSED`, for `verify`).
-  Outcome fields for non-matching task types MUST be null, finding counts and
-  verification verdicts MUST be null on non-`SUCCESS` attempts, and
-  patch-produced status MUST be `false` on non-`SUCCESS` `fix` attempts.
-- **Engine usage:** Each record MUST support an optional structured usage
-  summary reported by the analysis engine (such as deduplicated, sorted model
-  identifiers, non-negative token, turn, and tool-call counts, and internal
-  engine duration). Missing or unparseable engine usage MUST degrade to null
-  without preventing the rest of the record from emitting.
+| Category | Information Captured (Examples) | Behavioral Invariants |
+| :--- | :--- | :--- |
+| Identity and correlation | Schema version, attempt ID, UTC emission timestamp, run ID, task ID, optional CI and sandbox execution IDs | Run ID accepts any non-empty opaque string; correlation IDs MUST be persisted unmodified (never hashed or truncated). |
+| Repository and PR context | Host provider, optional domain, org, repo slug, optional PR/MR number and commit SHA | Host, domain, org, and repo MUST be trimmed, lowercased open strings; repo slug MUST be host-relative and reject URLs, credentials, or local paths (`://`, `@`). |
+| Execution and timings | Task type (`find-diff`, `fix`, `verify`), mode (`cloud_run`, `local`), status (`SUCCESS`, `NO_FIX`, `TIMEOUT`, `CANCELLED`, `FAILURE`), exit code, optional failure category, durations, versions | Task type, mode, and failure category MUST stay open strings; observed exit codes MUST NOT be remapped; clean `fix` exit `3` with no worker error MUST map to `NO_FIX` (not `FAILURE`); durations MUST be non-negative finite numbers. |
+| Run outcomes | Task-scoped scalars (finding count, patch produced, verification verdict) | Outcomes for non-matching tasks MUST be null; counts and verdicts MUST be null on non-`SUCCESS` (`FALSE_POSITIVE` maps to `DISMISSED`); `fix` patch-produced MUST be `false` on non-`SUCCESS`. |
+| Engine usage | Optional usage summary (deduplicated sorted model IDs, token/turn/tool counts, engine duration) | Missing or unparseable usage MUST degrade to null without dropping the record. |
 
 #### Illustrative Example (Non-Normative): One PR Run
-
-Non-normative example showing an illustrative subset of fields for one PR run
-where `find-diff` finds 2 issues, `fix-0` produces a patch, and `fix-1` finishes
-cleanly with no patch:
 
 | Event ID | Run ID | Task ID | Task Type | Status | Exit Code | Failure Category | Findings | Patch Produced | Total Tokens |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -159,14 +122,12 @@ cleanly with no patch:
 
 #### Scenario: Clean fix with no patch maps to `NO_FIX` while worker errors map to `FAILURE`
 
-- **GIVEN** two `fix` attempts that exit with code `3`: one completing cleanly
-  with no worker error and no patch, and one failing due to a sandbox crash
-  (with a failure category such as `CM_CRASH`)
-- **WHEN** telemetry records are emitted for both attempts
-- **THEN** the clean attempt MUST record status `NO_FIX`, exit code `3`, a null
-  failure category, and patch-produced `false`, while the crashed attempt MUST
-  record status `FAILURE`, exit code `3`, a non-null failure category, and
-  patch-produced `false`.
+- **GIVEN** two `fix` attempts exiting with code `3`: one clean with no patch and
+  no worker error, and one failing due to a sandbox crash
+- **WHEN** telemetry records are emitted
+- **THEN** the clean attempt MUST record `NO_FIX`, exit `3`, null failure
+  category, and patch-produced `false`, while the crashed attempt MUST record
+  `FAILURE`, exit `3`, a non-null failure category, and patch-produced `false`.
 
 ---
 
