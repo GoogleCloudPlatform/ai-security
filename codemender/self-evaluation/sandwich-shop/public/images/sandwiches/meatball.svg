@@ -1,0 +1,33 @@
+<!--
+ Copyright 2026 Google LLC
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 140" width="200" height="140">
+  <!-- Ciabatta Roll Top -->
+  <path d="M 18 52 Q 100 24 182 52 L 178 64 L 22 64 Z" fill="#D99B52" stroke="#804414" stroke-width="3"/>
+  <!-- Bubbling Marinara Sauce -->
+  <path d="M 20 64 Q 60 72 100 64 Q 140 72 180 64 L 180 72 L 20 72 Z" fill="#C0392B"/>
+  <!-- Molten Melted Mozzarella Blanket -->
+  <path d="M 22 70 L 178 70 L 172 82 Q 140 90 110 78 Q 70 92 45 78 L 22 82 Z" fill="#FEF9E7" stroke="#F9E79F" stroke-width="2"/>
+  <!-- Big Beef Meatballs -->
+  <circle cx="50" cy="85" r="18" fill="#5D4037" stroke="#3E2723" stroke-width="2"/>
+  <circle cx="100" cy="85" r="18" fill="#5D4037" stroke="#3E2723" stroke-width="2"/>
+  <circle cx="150" cy="85" r="18" fill="#5D4037" stroke="#3E2723" stroke-width="2"/>
+  <!-- Basil Sprinkles -->
+  <circle cx="48" cy="74" r="2.5" fill="#27AE60"/>
+  <circle cx="102" cy="72" r="2.5" fill="#27AE60"/>
+  <circle cx="145" cy="74" r="2.5" fill="#27AE60"/>
+  <!-- Ciabatta Roll Bottom -->
+  <path d="M 20 100 L 180 100 L 176 114 Q 100 122 24 114 Z" fill="#D99B52" stroke="#804414" stroke-width="3"/>
+</svg>

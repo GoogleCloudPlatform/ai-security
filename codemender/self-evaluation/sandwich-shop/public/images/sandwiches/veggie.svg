@@ -1,0 +1,37 @@
+<!--
+ Copyright 2026 Google LLC
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 140" width="200" height="140">
+  <!-- Herb Focaccia Top -->
+  <path d="M 20 48 Q 100 24 180 48 L 175 60 L 25 60 Z" fill="#E2B176" stroke="#87531E" stroke-width="3"/>
+  <!-- Rosemary specks -->
+  <circle cx="50" cy="45" r="1.5" fill="#2E7D32"/>
+  <circle cx="90" cy="40" r="1.5" fill="#2E7D32"/>
+  <circle cx="140" cy="44" r="1.5" fill="#2E7D32"/>
+  <!-- Baby Spinach Leaves -->
+  <path d="M 22 62 Q 50 56 80 64 Q 120 54 150 64 Q 165 56 178 62" stroke="#388E3C" stroke-width="7" fill="none"/>
+  <!-- Fire-Roasted Red Peppers -->
+  <rect x="25" y="68" width="150" height="8" rx="3" fill="#D32F2F" stroke="#9A1622" stroke-width="1.5"/>
+  <!-- Grilled Portobello Mushroom -->
+  <rect x="22" y="78" width="156" height="9" rx="3" fill="#4E342E" stroke="#3E2723" stroke-width="1.5"/>
+  <!-- Garlic Hummus Layer -->
+  <rect x="24" y="88" width="152" height="7" rx="2" fill="#E0C895"/>
+  <!-- Feta crumbles -->
+  <circle cx="60" cy="91" r="2" fill="#FFFFFF"/>
+  <circle cx="100" cy="91" r="2" fill="#FFFFFF"/>
+  <circle cx="140" cy="91" r="2" fill="#FFFFFF"/>
+  <!-- Herb Focaccia Bottom -->
+  <rect x="22" y="98" width="156" height="20" rx="5" fill="#E2B176" stroke="#87531E" stroke-width="3"/>
+</svg>

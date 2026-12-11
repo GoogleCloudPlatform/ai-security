@@ -1,0 +1,11 @@
+{
+  "appName": "Vulnerable Sandwich Shop",
+  "port": 3000,
+  "host": "0.0.0.0",
+  "jwtSecret": "sandwich-secret-key-2025",
+  "dbPath": "data/sandwiches.db",
+  "backupPath": "backups/sandwich-shop.db.bak",
+  "debugMode": true,
+  "logLevel": "debug",
+  "version": "1.0.0"
+}
