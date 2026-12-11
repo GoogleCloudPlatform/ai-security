@@ -35,6 +35,7 @@ CM_BUILD_ARG = $(if $(CM_VERSION),--build-arg CM_VERSION=$(CM_VERSION),)
 IMAGE_TAG ?= $(shell git rev-parse --short HEAD)
 AR_REPO = $(RESOURCE_PREFIX)-runner
 CLOUDRUN_JOB ?= $(RESOURCE_PREFIX)-runner
+CLOUDBUILD_SA ?= projects/$(GCP_PROJECT_ID)/serviceAccounts/$(RESOURCE_PREFIX)-cloudbuild-sa@$(GCP_PROJECT_ID).iam.gserviceaccount.com
 
 empty :=
 space := $(empty) $(empty)
@@ -102,7 +103,7 @@ check-gcp-project:
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0007
 deploy-cloudrun: check-cm-version check-gcp-project
-	gcloud builds submit --config=cloudbuild.yaml --project=$(GCP_PROJECT_ID) --substitutions=_REGION=$(GCP_REGION),_REPO_NAME=$(AR_REPO),_IMAGE_TAG=$(IMAGE_TAG),_JOB_NAME=$(CLOUDRUN_JOB),_CM_VERSION=$(CM_VERSION) .
+	gcloud builds submit --config=cloudbuild.yaml --project=$(GCP_PROJECT_ID) --service-account=$(CLOUDBUILD_SA) --substitutions=_REGION=$(GCP_REGION),_REPO_NAME=$(AR_REPO),_IMAGE_TAG=$(IMAGE_TAG),_JOB_NAME=$(CLOUDRUN_JOB),_CM_VERSION=$(CM_VERSION) .
 
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0004
 init-fork:

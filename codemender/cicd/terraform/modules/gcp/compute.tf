@@ -32,8 +32,7 @@ resource "time_sleep" "wait_for_apis_and_iam" {
     google_artifact_registry_repository_iam_member.cloudbuild_ar_writer,
     google_project_iam_member.cloudbuild_storage_viewer,
     google_project_iam_member.cloudbuild_log_writer,
-    google_storage_bucket_iam_member.runner_reports_creator,
-    google_storage_bucket_iam_member.runner_reports_viewer,
+    google_storage_bucket_iam_member.runner_reports_admin,
     google_project_iam_member.service_accounts_log_writer,
     google_project_iam_member.runner_aiplatform_user,
   ]

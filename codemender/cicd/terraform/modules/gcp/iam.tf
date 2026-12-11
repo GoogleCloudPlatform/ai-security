@@ -36,16 +36,12 @@ resource "google_service_account" "cloudbuild_sa" {
 # Governing: docs/openspec/specs/tech/components/artifact-cache/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0004
 # Governing: docs/openspec/specs/tech/systems/security-and-trust-zones/spec.md#req-0005
-# Bucket-level IAM for Runner SA (write-once objectCreator + objectViewer, no overwrite/delete)
-resource "google_storage_bucket_iam_member" "runner_reports_creator" {
+# Bucket-level IAM for Runner SA (retains objectUser until per-run unique GCS
+# paths allow switching to write-once objectCreator + objectViewer without 403
+# on workflow re-runs / repeated verify on the same commit)
+resource "google_storage_bucket_iam_member" "runner_reports_admin" {
   bucket = google_storage_bucket.reports.name
-  role   = "roles/storage.objectCreator"
-  member = "serviceAccount:${google_service_account.runner_sa.email}"
-}
-
-resource "google_storage_bucket_iam_member" "runner_reports_viewer" {
-  bucket = google_storage_bucket.reports.name
-  role   = "roles/storage.objectViewer"
+  role   = "roles/storage.objectUser"
   member = "serviceAccount:${google_service_account.runner_sa.email}"
 }
 

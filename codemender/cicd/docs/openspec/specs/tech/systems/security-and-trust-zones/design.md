@@ -409,6 +409,9 @@ sequenceDiagram
        `roles/storage.objectViewer` on the short-lived transit bucket, and
        `roles/logging.logWriter`.
 
+> [!NOTE]
+> Live `terraform/modules/wif/iam.tf` implements job-scoped `roles/run.jobsExecutorWithOverrides` plus project-level `roles/run.viewer` (for `run.operations.get` polling) on `CoordinatorSa` without `roles/run.developer` or `actAs`. Live `terraform/modules/gcp/iam.tf` (`runner_reports_admin`) temporarily retains `roles/storage.objectUser` on `WorkerSa` until per-run unique GCS transit paths allow switching to write-once `roles/storage.objectCreator` + `roles/storage.objectViewer` in a follow-up.
+
 - **Why:**
   - **Zero Unnecessary Cloud Services in `local` Mode:** Local deployments never
     enable `run.googleapis.com` or `storage.googleapis.com` and grant zero

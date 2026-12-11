@@ -35,10 +35,11 @@ resource "google_project_iam_member" "vertex_ai_user" {
   member  = "serviceAccount:${google_service_account.runner_sa.email}"
 }
 
-# 2b. Cloud Run Mode: Job-Scoped Caller IAM & Transit Bucket Access (REQ-0004)
+# 2b. Cloud Run Mode: Job-Scoped Executor, Project Viewer & Transit Bucket Access (REQ-0004)
 # Needed so the CI/CD WIF Coordinator SA can trigger Cloud Run Job executions
-# with per-run container argument overrides (--cache-uri, --task-id) without
-# granting job-definition mutation (roles/run.developer) or runtime SA actAs.
+# with per-run container argument overrides (--cache-uri, --task-id) and cancel
+# timed-out or aborted executions, without granting job-definition mutation
+# (roles/run.developer) or runtime SA actAs.
 resource "google_cloud_run_v2_job_iam_member" "cloud_run_job_executor" {
   count      = var.execution_mode == "cloud_run" ? 1 : 0
   project    = var.gcp_project_id
@@ -49,13 +50,11 @@ resource "google_cloud_run_v2_job_iam_member" "cloud_run_job_executor" {
   depends_on = [google_project_service.enabled_apis]
 }
 
-# Needed so the CI/CD WIF Coordinator SA can poll execution status and cancel
-# timed-out or aborted Cloud Run Job executions on the target job.
-resource "google_cloud_run_v2_job_iam_member" "cloud_run_job_viewer" {
+# Needed so the CI/CD WIF Coordinator SA can poll Cloud Run job execution and
+# long-running operation status (run.operations.get is evaluated at project scope).
+resource "google_project_iam_member" "cloud_run_viewer" {
   count      = var.execution_mode == "cloud_run" ? 1 : 0
   project    = var.gcp_project_id
-  location   = var.cloud_run_job_location
-  name       = var.cloud_run_job_name
   role       = "roles/run.viewer"
   member     = "serviceAccount:${google_service_account.runner_sa.email}"
   depends_on = [google_project_service.enabled_apis]
