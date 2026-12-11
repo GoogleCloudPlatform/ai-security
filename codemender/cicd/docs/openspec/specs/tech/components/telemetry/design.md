@@ -116,14 +116,14 @@ integrations.
   - Opposite privacy and IAM boundary: `ArtifactStore` handles sensitive source
     code and SARIF payloads and requires read access, whereas telemetry must
     stay code-free and strictly scoped to the telemetry table and dataset in
-    Zone 1 ([REQ-0003](spec.md#req-0003), [REQ-0007](spec.md#req-0007)).
+    Zone 1 ([REQ-0003](spec.md#req-0003), [REQ-0006](spec.md#req-0006)).
   - Opposite failure semantics: `ArtifactStore` raises on auth or API errors so
     `verify` fails fast without a missing finding, whereas telemetry must always
     fail open without breaking CI ([REQ-0004](spec.md#req-0004)).
 
 ### Decision 2: Direct `tabledata.insertAll` Streaming Writes with Custom Retry Predicate
 
-**Implements:** [REQ-0004](spec.md#req-0004), [REQ-0005](spec.md#req-0005), [REQ-0006](spec.md#req-0006)
+**Implements:** [REQ-0004](spec.md#req-0004), [REQ-0005](spec.md#req-0005), [REQ-0007](spec.md#req-0007)
 
 **Choice**: Implement `BigQueryTelemetrySink` over BigQuery's
 `tabledata.insertAll` REST streaming endpoint using `google-cloud-bigquery`:
@@ -160,7 +160,7 @@ integrations.
     (requires a billing-enabled GCP project).
 - Forward-compatible schema evolution: `ignore_unknown_values=True` lets
   upgraded CI workflows send new optional columns to older customer tables
-  without requiring a prior Terraform apply ([REQ-0006](spec.md#req-0006)).
+  without requiring a prior Terraform apply ([REQ-0007](spec.md#req-0007)).
 - Deduplicating HTTP retries without hiding CI re-runs:
   - Network retry of the same write: passing `row_ids=[event_id]` (BigQuery's
     `insertId`) tells BigQuery to drop duplicate writes for ~1 minute if a timed-out
@@ -297,11 +297,11 @@ resource-scoped predefined BigQuery IAM roles:
   externally or isolate organizations into separate tables or datasets.
 - *Binding `roles/bigquery.dataEditor` at the dataset or project level*:
   Unnecessarily exposes unrelated tables or datasets in the project instead of
-  confining data writes to the single telemetry table ([REQ-0007](spec.md#req-0007)).
+  confining data writes to the single telemetry table ([REQ-0006](spec.md#req-0006)).
 
 ### Decision 5: Dual-Mode Zone 1 Credential Isolation (`cloud_run` vs. `local` Dual-WIF)
 
-**Implements:** [REQ-0007](spec.md#req-0007)
+**Implements:** [REQ-0006](spec.md#req-0006)
 
 **Choice**: Keep BigQuery credentials strictly on the trusted outer CI host
 (Zone 1) across both execution modes so no sandbox workload (Zone 2) ever holds
@@ -332,7 +332,7 @@ BigQuery IAM or credentials:
 
 - *Granting BigQuery IAM directly to `LocalWifSa`*: Leaks BigQuery write
   credentials into the untrusted Docker sandbox via `/creds/adc.json`, violating
-  [REQ-0007](spec.md#req-0007) and
+  [REQ-0006](spec.md#req-0006) and
   [Security and Trust Zones](../../systems/security-and-trust-zones/spec.md#req-0001).
 
 ### Decision 6: Additive Sandbox Usage Handoff, `NO_FIX` Discriminator, and Failure Receipt Preservation

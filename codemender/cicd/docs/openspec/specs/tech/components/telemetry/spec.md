@@ -291,31 +291,7 @@ data.
 
 ---
 
-### REQ-0006: Additive Schema Evolution (Table & Writer Version Skew) {#req-0006}
-
-Telemetry schema changes and BigQuery writes MUST tolerate asynchronous upgrades
-across customer tables and CI workflows.
-
-- **Additive-only schema changes:** Future schema updates (in both Terraform
-  table definitions and the runtime record contract) MUST add only `NULLABLE`
-  columns (or `NULLABLE` nested usage subfields) and MUST NOT rename, retype,
-  remove, or tighten existing columns to `REQUIRED`.
-- **Forward-compatible writes to older tables:** Writing a record containing
-  newly added optional columns (or nested usage subfields) not yet present in an
-  older customer table MUST succeed and persist all recognized columns without
-  requiring a prior table-schema update.
-
-#### Scenario: Upgraded CI workflow writes to an older customer table
-
-- **GIVEN** a CI workflow emitting a record with a new optional column not yet
-  added to a customer's BigQuery table
-- **WHEN** the BigQuery sink writes the record
-- **THEN** the write MUST succeed and persist all existing V1 columns without
-  requiring the customer table schema to be updated first.
-
----
-
-### REQ-0007: Outer-Host Trust Boundary and Resource-Scoped BigQuery IAM {#req-0007}
+### REQ-0006: Outer-Host Trust Boundary and Resource-Scoped BigQuery IAM {#req-0006}
 
 Telemetry emission and BigQuery IAM MUST preserve the trust boundary between the
 outer CI host and the untrusted sandbox and confine writer privileges strictly
@@ -346,3 +322,27 @@ to the target telemetry resources.
 - **THEN** the Zone 1 streaming write MUST succeed, Zone 1 BigQuery job creation
   and access to unrelated tables or datasets MUST be denied by IAM, and all
   Zone 2 sandbox BigQuery calls MUST be denied by IAM.
+
+---
+
+### REQ-0007: Additive Schema Evolution (Table & Writer Version Skew) {#req-0007}
+
+Telemetry schema changes and BigQuery writes MUST tolerate asynchronous upgrades
+across customer tables and CI workflows.
+
+- **Additive-only schema changes:** Future schema updates (in both Terraform
+  table definitions and the runtime record contract) MUST add only `NULLABLE`
+  columns (or `NULLABLE` nested usage subfields) and MUST NOT rename, retype,
+  remove, or tighten existing columns to `REQUIRED`.
+- **Forward-compatible writes to older tables:** Writing a record containing
+  newly added optional columns (or nested usage subfields) not yet present in an
+  older customer table MUST succeed and persist all recognized columns without
+  requiring a prior table-schema update.
+
+#### Scenario: Upgraded CI workflow writes to an older customer table
+
+- **GIVEN** a CI workflow emitting a record with a new optional column not yet
+  added to a customer's BigQuery table
+- **WHEN** the BigQuery sink writes the record
+- **THEN** the write MUST succeed and persist all existing V1 columns without
+  requiring the customer table schema to be updated first.
