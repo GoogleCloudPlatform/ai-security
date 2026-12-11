@@ -448,13 +448,48 @@ class TestCompositeActionsDualModeAndRunnerImage(unittest.TestCase):
           )
           continue
 
-        self.assertEqual(
-            normalized_root,
-            standalone_text,
-            f"Root .github/workflows/{filename} drifted from "
-            f"codemender/cicd/.github/workflows/{filename}. "
-            "Update both files together.",
-        )
+        if filename == "codemender-cicd-scan.yml":
+          # Root workflow is monorepo self-testing CI; standalone workflow is
+          # the copy-able consumer example (remote pinned SHA actions, no
+          # self-testing Python pre-install, no workflow_call, no Governing).
+          self.assertIn(
+              "uses: ./codemender/cicd/.github/actions/codemender",
+              root_text,
+          )
+          self.assertRegex(
+              standalone_text,
+              r"uses: GoogleCloudPlatform/ai-security/codemender/cicd/\.github/actions/codemender@main\n",
+          )
+          self.assertRegex(
+              standalone_text,
+              r"# - uses: GoogleCloudPlatform/ai-security/codemender/cicd/\.github/actions/codemender-local@main\n",
+          )
+          self.assertNotIn("./.github/actions/", standalone_text)
+          self.assertNotIn("Pre-install workspace packages", standalone_text)
+          self.assertNotIn("workflow_call", standalone_text)
+          self.assertNotIn("# Governing:", standalone_text)
+          self.assertIn("TODO:", standalone_text)
+          self.assertIn(
+              "format('ghcr.io/{0}/codemender-runner:latest', github.repository)",
+              standalone_text,
+          )
+          for required_invariant in (
+              "actions: read",
+              "contents: read",
+              "id-token: write",
+              "packages: read",
+              "pull-requests: write",
+              "statuses: write",
+              "timeout-minutes: 60",
+              "persist-credentials: false",
+              "fetch-depth: 0",
+              "github.event.pull_request.head.repo.full_name == github.repository",
+              "@codemender verify",
+              "id: check-config",
+          ):
+            self.assertIn(required_invariant, root_text)
+            self.assertIn(required_invariant, standalone_text)
+          continue
 
 
 if __name__ == "__main__":

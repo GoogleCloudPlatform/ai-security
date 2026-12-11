@@ -12,40 +12,48 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0002
-# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0003
-# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0007
-# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0008
+# Copy-able consumer example workflow for CodeMender PR scanning, fixes, and
+# on-demand verification. Copy this file to `.github/workflows/codemender.yml`
+# (or `.github/workflows/codemender-cicd-scan.yml`) in your repository and review
+# the `TODO` comments below:
+#   1. Adjust `pull_request.branches` to match your default/release branches.
+#   2. Pin the `GoogleCloudPlatform/ai-security` action ref (`@main` below) to a
+#      release tag or commit SHA.
+#   3. Configure required repository variables & secrets:
+#        - vars.CODEMENDER_GCP_PROJECT_ID
+#        - secrets.CODEMENDER_WORKLOAD_IDENTITY_PROVIDER
+#        - secrets.CODEMENDER_SERVICE_ACCOUNT
+#      (Optional Cloud Run overrides: CODEMENDER_GCS_TRANSIT_BUCKET,
+#       CODEMENDER_CLOUD_RUN_JOB_NAME, CODEMENDER_GCP_REGION.)
 #
 # M1 (differential PR scan): every pull request runs `cm-runner init` +
 # `cm-runner find-diff`, uploads `report.sarif` and `report.md` as workflow
 # artifacts, and posts/updates one CodeMender PR comment with the findings.
 #
-# M2 (fixes): when the scan finds something in local container mode, the action
-# runs `cm-runner fix` for every finding in parallel gVisor containers and
-# posts each fix on the PR next to the code it changes. Each fix takes 10
-# minutes or more. Set `fix: false` below to turn fixes off.
+# M2 (fixes): when the scan finds something, the action runs `cm-runner fix`
+# for every finding in parallel sandboxes and posts each fix on the PR next to
+# the code it changes. Each fix takes 10 minutes or more. Set `fix: false` below
+# to turn fixes off.
 #
 # M3 (on-demand verification): when a repository collaborator replies
 # `@codemender verify` in a CodeMender fix thread, the action runs
-# `cm-runner verify` for that finding in a gVisor container and posts the
-# verification outcome in the thread.
+# `cm-runner verify` for that finding in a sandbox and posts the verification
+# outcome in the thread.
 
 name: CodeMender
 
 on:
   pull_request:
     types: [opened, synchronize, reopened]
-    # Target (base) branches to scan. Adjust to your default/release branches.
+    # TODO: Adjust target (base) branches to match your default/release branches.
     branches: [main, master]
   pull_request_review_comment:
     types: [created]
-  workflow_call:
 
 # Isolate PR scans from per-thread on-demand verification runs.
 concurrency:
   group: codemender-${{ github.event.pull_request.number || github.ref }}-${{ github.event.comment.in_reply_to_id || github.event.comment.id || 'scan' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_call' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   actions: read         # Read prior PR scan artifacts when verifying a finding
@@ -60,16 +68,17 @@ jobs:
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       (github.event_name == 'pull_request' ||
-       github.event_name == 'workflow_call' ||
        (github.event.comment.in_reply_to_id != null &&
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
         contains(github.event.comment.body, '@codemender verify')))
     runs-on: ubuntu-latest
-    # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0003
     # Layer 3 workflow ceiling (WORKFLOW_TIMEOUT_MINUTES = 60, aligned with the
     # 3600s sandbox job ceiling and 1-hour GCP WIF credential lifetime).
     timeout-minutes: 60
     steps:
+      # TODO: Configure CODEMENDER_GCP_PROJECT_ID (var),
+      # CODEMENDER_WORKLOAD_IDENTITY_PROVIDER (secret), and
+      # CODEMENDER_SERVICE_ACCOUNT (secret) in your repository settings.
       - name: Check CodeMender configuration
         id: check-config
         shell: bash
@@ -90,8 +99,7 @@ jobs:
 
       # Check out the target repository. `fetch-depth: 0` ensures the PR base
       # commit is present locally for `cm-runner find-diff`, and
-      # `persist-credentials: false` keeps the GitHub token out of .git/config
-      # (ADR-0003).
+      # `persist-credentials: false` keeps the GitHub token out of .git/config.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.check-config.outputs.configured == 'true'
         with:
@@ -103,25 +111,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Set up Python
-        if: steps.check-config.outputs.configured == 'true'
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.11'
-
-      - name: Pre-install workspace packages for self-testing
-        if: steps.check-config.outputs.configured == 'true'
-        shell: bash
-        run: |
-          if [[ -d "${GITHUB_WORKSPACE:-}/packages/artifactstore" ]]; then
-            python -m pip install --quiet \
-              "${GITHUB_WORKSPACE}/packages/artifactstore"
-          fi
-
       # Mode 1: Cloud Run execution (default)
       # In Cloud Run mode, all GCP infrastructure details are managed internally
       # by the canonical Cloud Run client. No runner images or local gVisor required.
-      - uses: ./.github/actions/codemender
+      # TODO: Pin @main to the release tag or commit SHA of
+      # GoogleCloudPlatform/ai-security you want to track.
+      # TODO: Configure optional Cloud Run vars (CODEMENDER_GCS_TRANSIT_BUCKET,
+      # CODEMENDER_CLOUD_RUN_JOB_NAME, CODEMENDER_GCP_REGION) if non-default.
+      - uses: GoogleCloudPlatform/ai-security/codemender/cicd/.github/actions/codemender@main
         if: steps.check-config.outputs.configured == 'true'
         with:
           gcp_project_id: ${{ vars.CODEMENDER_GCP_PROJECT_ID }}
@@ -134,11 +131,15 @@ jobs:
           # diff_workers: '8'
 
       # Mode 2: Local Docker execution (alternative)
-      # Uncomment to run locally on the Actions runner VM under gVisor.
-      # - uses: ./.github/actions/codemender-local
+      # Uncomment (and comment out Mode 1 above) to run locally on the Actions
+      # runner VM under gVisor, using the image published by
+      # codemender-cicd-build-image.yml.
+      # TODO: If using Local Docker mode, pin @main below the same way and
+      # ensure CODEMENDER_RUNNER_IMAGE (or your repo-scoped GHCR image) exists.
+      # - uses: GoogleCloudPlatform/ai-security/codemender/cicd/.github/actions/codemender-local@main
       #   if: steps.check-config.outputs.configured == 'true'
       #   with:
-      #     runner_image: ${{ vars.CODEMENDER_RUNNER_IMAGE }}
+      #     runner_image: ${{ vars.CODEMENDER_RUNNER_IMAGE || format('ghcr.io/{0}/codemender-runner:latest', github.repository) }}
       #     gcp_project_id: ${{ vars.CODEMENDER_GCP_PROJECT_ID }}
       #     gcp_workload_identity_provider: ${{ secrets.CODEMENDER_WORKLOAD_IDENTITY_PROVIDER }}
       #     gcp_service_account: ${{ secrets.CODEMENDER_SERVICE_ACCOUNT }}
