@@ -225,79 +225,52 @@ BigQuery outage into a noticeable CI slowdown across parallel `fix` tasks.
 
 **Choice**: Provision BigQuery telemetry in an independent child module
 `terraform/modules/telemetry/` invoked from root `terraform/main.tf` only when
-`telemetry_enabled = true` (never nested inside `terraform/modules/gcp/`), using
-resource-scoped predefined BigQuery IAM roles:
+`telemetry_enabled = true` (never inside `terraform/modules/gcp/`):
 
 | Resource | Module | Configuration & Guardrails |
 | :--- | :--- | :--- |
 | BigQuery API (`bigquery.googleapis.com`) | `terraform/modules/telemetry/` | Enabled when `telemetry_enabled = true`; `disable_on_destroy = false`. |
 | Dataset (`google_bigquery_dataset`) | `terraform/modules/telemetry/` | `delete_contents_on_destroy = false`; omit inline `access` blocks. |
-| Table (`google_bigquery_table`) | `terraform/modules/telemetry/` | Partitioned (`DAY(recorded_at)`) and clustered (`organization, repository, event_type`) from `schema/task_runs_v1.json`; `deletion_protection = true` (Terraform client-side teardown guard). |
-| Table IAM (`google_bigquery_table_iam_member`) | `terraform/modules/telemetry/` | Predefined `roles/bigquery.dataEditor` bound strictly to the target `task_runs` table (zero `bigquery.jobs.create`, zero access to other tables or datasets). |
-| Dataset metadata IAM (`google_bigquery_dataset_access`) | `terraform/modules/telemetry/` | Predefined `roles/bigquery.metadataViewer` bound on the telemetry dataset for `bigquery.datasets.get` (zero row reads on sibling tables; avoids conflicts with inline `access` blocks or authorized views on pre-existing datasets). |
-| Org-wide outputs | `terraform/outputs.tf` | Exports destination values (and `LocalTelemetrySa` email in `local` mode). |
-| GitHub CI bootstrap | `terraform/modules/github/` | Bootstraps destination variables and `LocalTelemetrySa` secret when enabled. |
+| Table (`google_bigquery_table`) | `terraform/modules/telemetry/` | Partitioned (`DAY(recorded_at)`) and clustered (`organization, repository, event_type`) from `schema/task_runs_v1.json`; `deletion_protection = true` (Terraform teardown guard). |
+| Table IAM (`google_bigquery_table_iam_member`) | `terraform/modules/telemetry/` | `roles/bigquery.dataEditor` on the target table (zero `bigquery.jobs.create`, zero access to other tables or datasets). |
+| Dataset metadata IAM (`google_bigquery_dataset_access`) | `terraform/modules/telemetry/` | `roles/bigquery.metadataViewer` on the telemetry dataset for `bigquery.datasets.get` (zero row reads on sibling tables; avoids inline `access` conflicts). |
+| Outputs & GitHub CI bootstrap | `terraform/outputs.tf`, `terraform/modules/github/` | Exports destination values (and `LocalTelemetrySa` in `local` mode) and bootstraps CI variables/secrets when enabled. |
 
 - Schema source of truth in code: `terraform/modules/telemetry/schema/task_runs_v1.json`
-  (standard BigQuery JSON schema with per-column `description` strings, loaded
-  via `file("${path.module}/schema/task_runs_v1.json")`) and
-  `packages/telemetry/src/telemetry/models.py` (`TelemetryRecord` and `CmStats`)
-  own the V1 schema instead of `spec.md`. Both carry `# Governing:` anchors
-  pointing back to `REQ-0002` (on the Terraform file loading the JSON schema and
-  in Python). A co-located `pytest` test in `packages/telemetry` loads
-  `schema/task_runs_v1.json` directly during `make test-package` and asserts
-  1-to-1 field parity, `REQUIRED` invariants, and BigQuery types offline (zero
-  GCP credentials; excluded from built wheels). Once these files land in the
-  implementation PR, `design.md` and operator guides link directly to them via
-  relative Markdown links.
-- Downward IAM inheritance: GCP IAM inherits strictly downward
-  (`project -> dataset -> table`), and BigQuery's documented `tabledata.insertAll`
-  contract requires `bigquery.tables.updateData` and `bigquery.tables.get` on
-  the table plus `bigquery.datasets.get` on the dataset. Binding
-  `roles/bigquery.dataEditor` on the table and `roles/bigquery.metadataViewer`
-  on the dataset via `google_bigquery_dataset_access` satisfies all three
-  permissions without granting write or row-read access to sibling tables.
+  (standard BigQuery JSON schema with per-column `description` strings) and
+  `packages/telemetry/src/telemetry/models.py` own the V1 schema, verified
+  1-to-1 offline by a `pytest` parity test in `make test-package` (no GCP
+  credentials; excluded from wheels) and linked from `design.md` and operator
+  guides once the files land.
 
 **Rationale**:
 
-- Local-mode distribution compatibility: keeping `terraform/modules/telemetry/`
-  outside `terraform/modules/gcp/` prevents local-mode packaging (which strips
-  Cloud Run GCP assets per [Terraform Design](../terraform/design.md#decision-2))
-  from removing BigQuery telemetry.
-- Narrowest predefined roles over custom roles: `roles/bigquery.dataEditor` is
-  the smallest predefined BigQuery role that grants `bigquery.tables.updateData`
-  and `bigquery.tables.get`, and pairing a single-table binding with
-  dataset-level `roles/bigquery.metadataViewer` avoids custom-role maintenance,
-  removes the project-level `roles/iam.roleAdmin` prerequisite during
-  `terraform apply`, and eliminates GCP's 37-to-44-day post-delete custom role
-  ID lock (after the 7-day undelete window). Because telemetry credentials stay
-  strictly in deterministic, trusted Zone 1 (zero BigQuery IAM in Zone 2), the
-  narrower table-level REST surface of custom roles does not justify their
-  operational overhead. Multi-org deployments that want stronger isolation can
-  configure separate tables per org (isolating row data) or separate datasets
-  per org (isolating both row data and table/schema metadata).
-- Safe Terraform teardown: `disable_on_destroy = false`,
-  `delete_contents_on_destroy = false`, and `deletion_protection = true` ensure
-  disabling telemetry in Terraform never turns off BigQuery project-wide or
-  silently drops historical data during `terraform apply` or `terraform destroy`
-  (noting that `deletion_protection = true` is a Terraform client-side guard,
-  not a BigQuery server-side API lock).
+- Local-mode compatibility: keeping `terraform/modules/telemetry/` outside
+  `terraform/modules/gcp/` prevents local-mode packaging
+  ([Terraform Design](../terraform/design.md#decision-2)) from stripping
+  BigQuery telemetry.
+- Predefined roles over custom roles: `roles/bigquery.dataEditor` on the single
+  table plus `roles/bigquery.metadataViewer` on the dataset is the narrowest
+  predefined combination satisfying BigQuery's documented `tabledata.insertAll`
+  permissions (`tables.updateData`, `tables.get`, `datasets.get`). Because
+  writes stay strictly inside trusted, deterministic Zone 1 (zero BigQuery IAM
+  in Zone 2), predefined roles avoid custom-role maintenance, `roles/iam.roleAdmin`
+  setup, and GCP's 37-to-44-day post-delete role-ID lock (after the 7-day
+  undelete window). Multi-org setups needing stronger isolation can use separate
+  tables (row isolation) or separate datasets (row and metadata isolation).
+- Safe teardown: `disable_on_destroy = false`,
+  `delete_contents_on_destroy = false`, and `deletion_protection = true` prevent
+  accidental data or API removal during `terraform apply` or `terraform destroy`.
 
 **Alternatives considered**:
 
-- *Custom insert-only BigQuery IAM roles (`bigquery.tables.updateData` + `bigquery.tables.get` on the table, `bigquery.datasets.get` on the dataset)*:
-  Would remove REST row reads (`tabledata.list`), schema updates
-  (`tables.patch`), and table deletion (`tables.delete`) on the target table,
-  but requires `roles/iam.roleAdmin` to provision, adds custom role lifecycle
-  overhead across customer projects, and introduces GCP's 37-to-44-day role-ID
-  lock after permanent deletion (beyond the 7-day undelete window). Because
-  Zone 1 runs trusted deterministic CI code without an agent, predefined
-  resource-scoped roles are the default; operators requiring hard write-only
-  enforcement on a single shared table can bind customer-managed custom roles
-  externally or isolate organizations into separate tables or datasets.
+- *Custom insert-only BigQuery IAM roles*: Would remove REST row reads, schema
+  edits, and API table deletion on the target table, but the added
+  `roles/iam.roleAdmin` prerequisite and custom-role lifecycle overhead are not
+  justified for trusted Zone 1 writers; operators needing hard write-only
+  enforcement on one shared table can bind custom roles externally.
 - *Binding `roles/bigquery.dataEditor` at the dataset or project level*:
-  Unnecessarily exposes unrelated tables or datasets in the project instead of
-  confining data writes to the single telemetry table ([REQ-0006](spec.md#req-0006)).
+  Unnecessarily exposes unrelated tables or datasets ([REQ-0006](spec.md#req-0006)).
 
 ### Decision 5: Dual-Mode Zone 1 Credential Isolation (`cloud_run` vs. `local` Dual-WIF)
 
