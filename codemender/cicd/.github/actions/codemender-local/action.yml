@@ -129,20 +129,10 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
-        GITHUB_WORKSPACE: ${{ github.workspace }}
+        PYTHONSAFEPATH: '1'
       run: |
         set -euo pipefail
-        has_all_pkgs() {
-          local dir="$1"
-          [[ -d "${dir}/artifactstore" && -d "${dir}/codemender" && -d "${dir}/launcher" && -d "${dir}/repohost" ]]
-        }
-        if has_all_pkgs "${GITHUB_WORKSPACE:-}/codemender/cicd/packages"; then
-          PKG_DIR="${GITHUB_WORKSPACE}/codemender/cicd/packages"
-        elif has_all_pkgs "${GITHUB_WORKSPACE:-}/packages"; then
-          PKG_DIR="${GITHUB_WORKSPACE}/packages"
-        else
-          PKG_DIR="$(cd "${ACTION_PATH}/../../../packages" && pwd)"
-        fi
+        PKG_DIR="$(cd "${ACTION_PATH}/../../../packages" && pwd)"
         python -m pip install --quiet \
           "${PKG_DIR}/artifactstore" \
           "${PKG_DIR}/codemender" \
@@ -156,6 +146,7 @@ runs:
         GITHUB_TOKEN: ${{ github.token }}
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
         PYTHONDONTWRITEBYTECODE: '1'
+        PYTHONSAFEPATH: '1'
       run: cm-github --preflight
 
     # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0003
@@ -289,6 +280,7 @@ runs:
         GOOGLE_GHA_CREDS_PATH: ${{ steps.gcp_auth.outputs.credentials_file_path }}
         GITHUB_TOKEN: ${{ github.token }}
         PYTHONDONTWRITEBYTECODE: '1'
+        PYTHONSAFEPATH: '1'
       run: exec cm-github
 
     - name: Upload CodeMender report artifacts

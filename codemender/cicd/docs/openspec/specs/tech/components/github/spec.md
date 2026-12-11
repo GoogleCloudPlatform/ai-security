@@ -52,25 +52,26 @@ This specification is governed by and references:
 
 ## Requirements
 
-### REQ-0001: Dual-Mode Python Package Resolution in `codemender/cicd/.github/actions/*` {#req-0001}
+### REQ-0001: Action-Tree-Isolated Python Package Resolution in `codemender/cicd/.github/actions/*` {#req-0001}
 
-Composite actions in `codemender/cicd/.github/actions/*` MUST resolve and install the monorepo Python packages (`artifactstore`, `codemender`, `launcher`, and `repohost`) across both self-testing runs on `codemender-runner` and runs on external target repositories that do not contain `packages/`:
+Composite actions in `codemender/cicd/.github/actions/*` MUST resolve and install the monorepo Python packages (`artifactstore`, `codemender`, `launcher`, and `repohost`) exclusively from the action's own repository tree and MUST isolate Python module resolution from the checked-out target workspace:
 
-1. **Workspace Precedence When Self-Testing:**
-   - When the checked-out repository workspace contains the CodeMender `packages/` tree (such as during a pull request on `codemender-runner`), the composite action MUST install the Python packages from the checked-out repository workspace so changes in the pull request are exercised directly.
-2. **Action-Tree Fallback on External Target Repositories:**
-   - When the checked-out repository workspace does not contain the CodeMender `packages/` tree (such as when scanning an external application repository), the composite action MUST resolve and install the Python packages from the action's own repository tree so the scan succeeds without requiring `packages/` to exist in the target repository.
+1. **Exclusive Action-Tree Package Resolution:**
+   - Composite actions MUST install `artifactstore`, `codemender`, `launcher`, and `repohost` exclusively from `${ACTION_PATH}/../../../packages` and MUST NOT fall back to or prefer `GITHUB_WORKSPACE` package directories.
+   - During self-testing runs on this repository that invoke the action via a workspace-relative path (`./codemender/cicd/.github/actions/*`), `ACTION_PATH` points into the checked-out PR tree, so PR changes are still exercised directly without ever trusting untrusted target-repository directories on external runs.
+2. **Working-Directory Import Isolation (`PYTHONSAFEPATH=1`):**
+   - All composite action steps that invoke Python (`pip` or `cm-github`) MUST set `PYTHONSAFEPATH=1` so the current working directory (`GITHUB_WORKSPACE`) is never prepended to `sys.path`.
 
-#### Scenario: Pull request on `codemender-runner` installs packages from the checked-out workspace
-- **GIVEN** a workflow runs on a repository checkout that contains `packages/`
+#### Scenario: External target repository containing a spoofed `packages/` directory still installs from the action's repository tree
+- **GIVEN** a workflow runs on an external application repository (`org/app-repo`) whose checked-out workspace contains a spoofed `packages/` or `codemender/cicd/packages/` directory
 - **WHEN** a composite action in `codemender/cicd/.github/actions/*` installs Python dependencies
-- **THEN** the action MUST install `artifactstore`, `codemender`, `launcher`, and `repohost` from the checked-out repository workspace.
+- **THEN** the action MUST install `artifactstore`, `codemender`, `launcher`, and `repohost` exclusively from `${ACTION_PATH}/../../../packages`
+- **AND** MUST NOT install from `GITHUB_WORKSPACE`.
 
-#### Scenario: External target repository without `packages/` installs from the action's repository tree
-- **GIVEN** a workflow runs on an external application repository (`org/app-repo`) where `packages/` does not exist in the checked-out workspace
-- **WHEN** a composite action in `codemender/cicd/.github/actions/*` installs Python dependencies
-- **THEN** the action MUST resolve and install `artifactstore`, `codemender`, `launcher`, and `repohost` from the action's own repository tree
-- **AND** dependency installation MUST succeed without `packages/` existing in `org/app-repo`.
+#### Scenario: Python steps in composite actions set `PYTHONSAFEPATH=1`
+- **GIVEN** a composite action in `codemender/cicd/.github/actions/*` executes Python (`pip` or `cm-github`)
+- **WHEN** the step environment is configured
+- **THEN** `PYTHONSAFEPATH` MUST be set to `'1'` so untrusted files in the target repository working directory cannot shadow standard or installed Python modules.
 
 ---
 

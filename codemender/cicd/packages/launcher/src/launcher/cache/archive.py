@@ -957,6 +957,7 @@ def _resolve_archive_path(
     archive_links: dict[Path, tuple[Path, str]],
     active_links: frozenset[Path] = frozenset(),
     depth: int = 0,
+    forbid_symlinks: frozenset[Path] = frozenset(),
 ) -> Path:
   """Resolves `rel_path` from `base_dir` step-by-step across archive links.
 
@@ -967,13 +968,16 @@ def _resolve_archive_path(
     archive_links: Mapping of archive link paths to `(link_base, linkname)`.
     active_links: Set of link paths currently being resolved (for cycle checks).
     depth: Current recursion depth across chained archive links.
+    forbid_symlinks: Optional set of symlink paths that MUST NOT be targeted or
+      traversed (used to forbid hardlinks from targeting symlinks).
 
   Returns:
     Fully resolved target `Path` inside `abs_dest`.
 
   Raises:
     ValueError: If any intermediate hop escapes `abs_dest`, forms a symlink
-      cycle, or exceeds the maximum link recursion depth.
+      cycle, exceeds the maximum link recursion depth, or traverses a forbidden
+      symlink.
   """
   if depth > 32:
     raise ValueError("Excessive symlink recursion depth in tar archive.")
@@ -1002,6 +1006,12 @@ def _resolve_archive_path(
           f"Link target {rel_path!r} escapes destination directory."
       )
 
+    if current in forbid_symlinks:
+      raise ValueError(
+          f"Hardlink target {rel_path!r} targets or traverses symbolic link"
+          f" {current}."
+      )
+
     if current in archive_links:
       if current in active_links:
         raise ValueError(f"Symlink cycle detected in tar archive at {current}.")
@@ -1013,6 +1023,7 @@ def _resolve_archive_path(
           archive_links,
           active_links | {current},
           depth + 1,
+          forbid_symlinks=forbid_symlinks,
       )
 
   return current
@@ -1035,6 +1046,7 @@ def _validate_archive_members(
   """
   validated: list[tuple[tarfile.TarInfo, Path]] = []
   archive_links: dict[Path, tuple[Path, str]] = {}
+  archive_symlinks: set[Path] = set()
 
   for member in members:
     target_path = _validate_tar_member(member, abs_dest)
@@ -1045,8 +1057,11 @@ def _validate_archive_members(
         )
       link_base = target_path.parent if member.issym() else abs_dest
       archive_links[target_path] = (link_base, member.linkname)
+      if member.issym():
+        archive_symlinks.add(target_path)
     validated.append((member, target_path))
 
+  frozen_symlinks = frozenset(archive_symlinks)
   seen_non_links: set[Path] = set()
   for member, target_path in validated:
     if not (member.issym() or member.islnk()):
@@ -1079,6 +1094,7 @@ def _validate_archive_members(
           abs_dest,
           archive_links,
           frozenset({target_path}),
+          forbid_symlinks=frozen_symlinks if member.islnk() else frozenset(),
       )
 
   return validated

@@ -43,6 +43,7 @@ the allowlist below are passed into the container (ADR-0003).
 import contextlib
 import logging
 import os
+from pathlib import Path
 import re
 import shutil
 import stat
@@ -65,6 +66,11 @@ from launcher.base import (
     RunResult,
 )
 from launcher.cache import ArtifactCache
+from launcher.cache.archive import (
+    _check_symlink_and_device_boundaries,
+    _generate_git_config_allowlist,
+)
+from launcher.validators import ValidationError
 
 logger = logging.getLogger("codemender-github-actions")
 
@@ -637,12 +643,38 @@ class LocalDockerLauncher(Launcher):
       out_dir = os.path.join(folder, "out")
       log_path = os.path.join(folder, "task.log")
       try:
+        src_root = Path(src_workspace).resolve()
+        _check_symlink_and_device_boundaries(src_root)
+        base_ignore = shutil.ignore_patterns(*_COPY_IGNORE)
+        src_git_dir = src_root / ".git"
+
+        def _isolated_copy_ignore(src: str, names: List[str]) -> Set[str]:
+          ignored = set(base_ignore(src, names))
+          src_p = Path(src)
+          for name in names:
+            p = src_p / name
+            if (
+                p == src_git_dir / "hooks"
+                or p == src_git_dir / "objects" / "info" / "alternates"
+                or p == src_root / ".codemender" / "command_policy.yaml"
+            ):
+              ignored.add(name)
+          return ignored
+
         shutil.copytree(
             src_workspace,
             workspace_dir,
             symlinks=True,
-            ignore=shutil.ignore_patterns(*_COPY_IGNORE),
+            ignore=_isolated_copy_ignore,
         )
+        staged_git_config = Path(workspace_dir) / ".git" / "config"
+        if staged_git_config.is_file() and not staged_git_config.is_symlink():
+          orig_cfg = staged_git_config.read_text(
+              encoding="utf-8", errors="replace"
+          )
+          staged_git_config.write_bytes(
+              _generate_git_config_allowlist(orig_cfg)
+          )
         make_world_writable(workspace_dir)
         os.makedirs(cm_home_dir, exist_ok=True)
         os.makedirs(out_dir, exist_ok=True)
@@ -651,7 +683,7 @@ class LocalDockerLauncher(Launcher):
           os.makedirs(os.path.dirname(target), exist_ok=True)
           with open(target, "wb") as f:
             f.write(content)
-      except OSError as e:
+      except (OSError, ValidationError) as e:
         return ParallelResult(
             key=task.key, error=f"Could not stage task folder: {e}"
         )

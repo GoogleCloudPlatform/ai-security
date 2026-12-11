@@ -21,12 +21,15 @@
 # Governing: docs/openspec/specs/tech/systems/security-and-trust-zones/spec.md#req-0008
 
 # CodeMender Orchestrator - Universal Multi-Toolchain Base Container for GitHub Actions and Cloud Run
-FROM ubuntu:22.04
+FROM ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
 
 ARG GO_VERSION=1.22.6
+ARG GO_SHA256=999805bed7d9039ec3da1a53bfbcafc13e367da52aa823cb60b68ba22d44c616
 ARG CM_DEFAULT_VERSION=0.23.0
+ARG CM_DEFAULT_SHA256=aeb356cf01a59012f6167f1c5505a5d2ae94feaeb13944e563f49fd9eb4a4873
 ARG CM_VERSION=""
 ARG CM_URL=""
+ARG CM_SHA256=""
 
 ENV DEBIAN_FRONTEND=noninteractive \
     VIRTUAL_ENV=/opt/codemender/venv \
@@ -46,7 +49,11 @@ RUN apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 instal
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /root/.npm
 
 # 2. Go Toolchain
-RUN curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" | tar -C /usr/local -xz
+RUN set -eu && \
+    curl -fsSL -o /tmp/go.tar.gz "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" && \
+    echo "${GO_SHA256}  /tmp/go.tar.gz" | sha256sum -c - && \
+    tar -C /usr/local -xzf /tmp/go.tar.gz && \
+    rm -f /tmp/go.tar.gz
 
 # 3. CodeMender CLI binary
 RUN set -eu && \
@@ -54,6 +61,13 @@ RUN set -eu && \
     URL="${CM_URL:-https://artifactregistry.googleapis.com/download/v1/projects/cmoc-prod/locations/us/repositories/codemender-cli-production/files/cm%3A${CM_VER}%3Acm-linux-amd64.zip:download?alt=media}" && \
     echo "Downloading CodeMender CLI from ${URL}..." && \
     curl -fsSL -o /tmp/cm.bin "${URL}" && \
+    EXPECTED_SHA="${CM_SHA256}" && \
+    if [ -z "${EXPECTED_SHA}" ] && [ -z "${CM_VERSION}" ] && [ -z "${CM_URL}" ]; then \
+        EXPECTED_SHA="${CM_DEFAULT_SHA256}"; \
+    fi && \
+    if [ -n "${EXPECTED_SHA}" ]; then \
+        echo "${EXPECTED_SHA}  /tmp/cm.bin" | sha256sum -c -; \
+    fi && \
     if unzip -q -o /tmp/cm.bin cm -d /usr/local/bin/ 2>/dev/null; then \
         echo "Extracted cm from zip archive."; \
     else \

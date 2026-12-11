@@ -559,7 +559,11 @@ class TestStickyCommentAndDedup(unittest.TestCase):
     listing = MagicMock()
     listing.json.return_value = [
         {"id": 1, "body": "unrelated"},
-        {"id": 2, "body": f"{STICKY_SUMMARY_MARKER}\nold summary"},
+        {
+            "id": 2,
+            "body": f"{STICKY_SUMMARY_MARKER}\nold summary",
+            "user": {"type": "Bot", "login": "github-actions[bot]"},
+        },
     ]
     listing.links = {}
     mock_session.return_value.__enter__.return_value.get.return_value = listing
@@ -573,6 +577,33 @@ class TestStickyCommentAndDedup(unittest.TestCase):
     self.assertEqual(url, "https://example.com/c/2")
     mock_post.assert_not_called()
     self.assertIn("/issues/comments/2", mock_patch.call_args.args[0])
+
+  @patch("requests.post")
+  @patch("requests.patch")
+  @patch("requests.Session")
+  def test_ignores_spoofed_non_bot_sticky_comment(
+      self, mock_session, mock_patch, mock_post
+  ):
+    listing = MagicMock()
+    listing.json.return_value = [
+        {
+            "id": 2,
+            "body": f"{STICKY_SUMMARY_MARKER}\nspoofed by user",
+            "user": {"type": "User", "login": "attacker"},
+        },
+    ]
+    listing.links = {}
+    mock_session.return_value.__enter__.return_value.get.return_value = listing
+
+    created = MagicMock()
+    created.status_code = 201
+    created.json.return_value = {"html_url": "https://example.com/c/99"}
+    mock_post.return_value = created
+
+    url = post_or_update_sticky_comment("t", "org", "repo", 7, "new summary")
+    self.assertEqual(url, "https://example.com/c/99")
+    mock_patch.assert_not_called()
+    mock_post.assert_called_once()
 
   @patch("requests.post")
   @patch("requests.Session")
@@ -596,12 +627,22 @@ class TestStickyCommentAndDedup(unittest.TestCase):
     )
 
   @patch("requests.Session")
-  def test_extracts_finding_ids_from_markers(self, mock_session):
+  def test_extracts_finding_ids_from_bot_markers_only(self, mock_session):
     listing = MagicMock()
     listing.json.return_value = [
-        {"body": f"{FINDING_MARKER_PREFIX}CM-1 -->\nsuggestion"},
+        {
+            "body": f"{FINDING_MARKER_PREFIX}CM-1 -->\nsuggestion",
+            "user": {"type": "Bot", "login": "github-actions[bot]"},
+        },
+        {
+            "body": f"{FINDING_MARKER_PREFIX}CM-SPOOFED -->",
+            "user": {"type": "User", "login": "attacker"},
+        },
         {"body": "a human review comment"},
-        {"body": finding_marker("CM-2")},
+        {
+            "body": finding_marker("CM-2"),
+            "user": {"type": "Bot", "login": "github-actions[bot]"},
+        },
     ]
     listing.links = {}
     mock_session.return_value.__enter__.return_value.get.return_value = listing
@@ -609,6 +650,49 @@ class TestStickyCommentAndDedup(unittest.TestCase):
     self.assertEqual(
         list_reviewed_finding_ids("t", "org", "repo", 7), {"CM-1", "CM-2"}
     )
+
+  def test_rejects_unsafe_branch_names_and_non_https_urls(self):
+    with self.assertRaises(ValueError):
+      check_remote_branch_exists(
+          "https://github.com/org/repo.git", "t", "feat/../../main"
+      )
+    with self.assertRaises(ValueError):
+      check_remote_branch_exists(
+          "https://github.com/org/repo.git", "t", "--upload-pack=evil"
+      )
+    with self.assertRaises(ValueError):
+      check_remote_branch_exists(
+          "http://github.com/org/repo.git", "t", "main"
+      )
+    with self.assertRaises(ValueError):
+      check_remote_branch_exists("file:///tmp/repo", "t", "main")
+    self.assertFalse(
+        delete_remote_branch(
+            "https://github.com/org/repo.git", "t", "codemender/../../main"
+        )
+    )
+    self.assertFalse(
+        delete_remote_branch(
+            "http://github.com/org/repo.git", "t", "codemender/fix-1"
+        )
+    )
+
+  @patch("repohost.github.branches.run_command")
+  @patch("repohost.github.branches._get_branch_via_api", return_value=None)
+  def test_ls_remote_fallback_passes_safe_config_and_end_of_options(
+      self, mock_api, mock_run
+  ):
+    del mock_api
+    mock_run.return_value = MagicMock(stdout="abc refs/heads/feat/ok\n")
+    self.assertTrue(
+        check_remote_branch_exists(
+            "https://github.com/org/repo.git", "t", "feat/ok"
+        )
+    )
+    cmd = mock_run.call_args.args[0]
+    self.assertIn("core.hooksPath=/dev/null", cmd)
+    self.assertIn("core.fsmonitor=false", cmd)
+    self.assertIn("--end-of-options", cmd)
 
 
 if __name__ == "__main__":

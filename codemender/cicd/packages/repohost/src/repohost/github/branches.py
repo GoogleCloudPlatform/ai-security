@@ -24,9 +24,35 @@ import time
 from typing import Dict, List, Optional, Set
 
 import requests
-from codemender.vcs.git import get_git_auth_header, parse_repo_owner_and_name, sanitize_git_url
+from codemender.vcs.git import (
+    get_git_auth_header,
+    parse_repo_owner_and_name,
+    validate_https_git_url,
+)
+from repohost.github.client import is_bot_comment
 
 logger = logging.getLogger("codemender-orchestrator")
+
+_SAFE_GIT_CONFIG_ARGS = (
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+)
+
+
+def _validate_branch_name(branch_name: str) -> str:
+  """Validates a Git branch name against option injection and traversal."""
+  if (
+      not branch_name
+      or branch_name.startswith("-")
+      or ".." in branch_name
+      or "@{" in branch_name
+      or "\\" in branch_name
+      or any(ch.isspace() or ord(ch) < 0x20 for ch in branch_name)
+  ):
+    raise ValueError(f"Invalid Git branch name: {branch_name!r}")
+  return branch_name
 
 
 def retry_on_exception(max_tries=3, initial_delay=1, backoff_factor=2):
@@ -108,7 +134,8 @@ def check_remote_branch_exists(
     repo_url: str, token: str, branch_name: str, cwd: Optional[str] = None
 ) -> bool:
   """Checks if a branch already exists on the remote repository."""
-  sanitized_url = sanitize_git_url(repo_url)
+  _validate_branch_name(branch_name)
+  sanitized_url = validate_https_git_url(repo_url)
   # 1. Attempt O(1) branch existence check via GitHub REST API
   try:
     owner, repo = parse_repo_owner_and_name(sanitized_url)
@@ -125,10 +152,12 @@ def check_remote_branch_exists(
   # 2. Fallback to git ls-remote CLI command if API is inaccessible or rate-limited
   cmd = [
       "git",
+      *_SAFE_GIT_CONFIG_ARGS,
       "-c",
       get_git_auth_header(token),
       "ls-remote",
       "--heads",
+      "--end-of-options",
       sanitized_url,
       f"refs/heads/{branch_name}",
   ]
@@ -195,8 +224,12 @@ def delete_remote_branch(
         "Refusing to delete non-CodeMender branch '%s' for safety.", branch_name
     )
     return False
-
-  sanitized_url = sanitize_git_url(repo_url)
+  try:
+    _validate_branch_name(branch_name)
+    sanitized_url = validate_https_git_url(repo_url)
+  except ValueError as e:
+    logger.error("Refusing to delete branch due to validation error: %s", e)
+    return False
 
   # 1. Attempt branch deletion via GitHub REST API
   try:
@@ -213,11 +246,13 @@ def delete_remote_branch(
   try:
     cmd = [
         "git",
+        *_SAFE_GIT_CONFIG_ARGS,
         "-c",
         get_git_auth_header(token),
         "push",
         "origin",
         "--delete",
+        "--end-of-options",
         branch_name,
     ]
     res = run_command(cmd, cwd=cwd, check=False)
@@ -283,7 +318,7 @@ def _check_duplicate_pr_api(
   """Checks GitHub API for existing duplicate PRs traversing pagination headers."""
   if token == "fake-token":
     return False
-  sanitized_url = sanitize_git_url(repo_url)
+  sanitized_url = validate_https_git_url(repo_url)
   owner, repo = parse_repo_owner_and_name(sanitized_url)
   headers = {
       "Authorization": f"Bearer {token}",
@@ -893,7 +928,9 @@ def _post_or_update_sticky_comment_api(
       if not isinstance(comments, list):
         break
       for comment in comments:
-        if STICKY_SUMMARY_MARKER in (comment.get("body") or ""):
+        if is_bot_comment(comment) and STICKY_SUMMARY_MARKER in (
+            comment.get("body") or ""
+        ):
           existing_id = comment.get("id")
           break
       url = resp.links.get("next", {}).get("url")
@@ -974,6 +1011,8 @@ def list_reviewed_finding_ids(
         if not isinstance(comments, list):
           break
         for comment in comments:
+          if not is_bot_comment(comment):
+            continue
           for match in marker_re.finditer(comment.get("body") or ""):
             finding_ids.add(match.group(1))
         url = resp.links.get("next", {}).get("url")
