@@ -6,7 +6,7 @@ Umbrella repository hosting Google Cloud AI Security reference toolkits and CI/C
 
 | Toolkit | Description |
 | --- | --- |
-| [`codemender/cicd/`](codemender/cicd/README.md) | CodeMender CI/CD runner, GitHub Actions / GitLab CI integrations, Cloud Run Jobs launcher, and Terraform infrastructure. |
+| [`codemender/cicd/`](codemender/cicd/) | CodeMender CI/CD runner, GitHub Actions / GitLab CI integrations, Cloud Run Jobs launcher, and Terraform infrastructure. |
 
 ## Repository Policies
 
