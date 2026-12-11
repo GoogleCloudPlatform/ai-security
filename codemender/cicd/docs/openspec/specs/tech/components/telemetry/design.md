@@ -43,9 +43,10 @@ customer-managed Terraform provisioning:
   installs or the sandbox image (`docker/runner.Dockerfile`).
 - Enforce outer-host-only telemetry emission across both `cloud_run` and `local`
   execution modes so BigQuery credentials never enter the sandbox.
-- Enforce resource-scoped insert-only IAM so multiple organizations sharing one
-  BigQuery table cannot read each other's rows, run queries, mutate schemas, or
-  delete history.
+- Confine Zone 1 writer access to the narrowest resource-scoped predefined
+  BigQuery roles on the target table and dataset (zero project-wide BigQuery
+  roles, zero `bigquery.jobs.create` query permissions, and zero BigQuery IAM in
+  Zone 2), with configurable tables and datasets for multi-org isolation.
 - Preserve fail-open CI execution within a bounded per-write timeout budget,
   while still capturing outcomes and usage on crashes, timeouts, and
   cancellations.
@@ -76,9 +77,11 @@ customer-managed Terraform provisioning:
 - Have `packages/repohost` depend on base `codemender-telemetry` (for the
   `TelemetrySink` interface with thread-safe `emit()` and idempotent fail-open
   `close()`, `NoOpTelemetrySink`, `TelemetryRecord`, `CmStats`, and the sink
-  factory), with `TelemetryRecord` and `CmStats` enforcing the zero-code
-  allowlist and untrusted sandbox input validation in Zone 1 before any sink
-  serializes a row.
+  factory), with `packages/telemetry/src/telemetry/models.py` paired with
+  `terraform/modules/telemetry/schema/task_runs_v1.json` acting as the
+  authoritative schema contract in code and enforcing the zero-code allowlist
+  and untrusted sandbox input validation in Zone 1 before any sink serializes a
+  row.
 - Keep `packages/launcher`, `packages/codemender`, and `docker/runner.Dockerfile`
   completely free of `codemender-telemetry` and BigQuery dependencies.
 - Install `packages/telemetry[bigquery]` in CI actions only when a telemetry
@@ -112,8 +115,8 @@ integrations.
     findings slot and only fail at runtime during `@codemender verify`).
   - Opposite privacy and IAM boundary: `ArtifactStore` handles sensitive source
     code and SARIF payloads and requires read access, whereas telemetry must
-    stay code-free and write-only across shared multi-org tables
-    ([REQ-0003](spec.md#req-0003), [REQ-0005](spec.md#req-0005)).
+    stay code-free and strictly scoped to the telemetry table and dataset in
+    Zone 1 ([REQ-0003](spec.md#req-0003), [REQ-0007](spec.md#req-0007)).
   - Opposite failure semantics: `ArtifactStore` raises on auth or API errors so
     `verify` fails fast without a missing finding, whereas telemetry must always
     fail open without breaking CI ([REQ-0004](spec.md#req-0004)).
@@ -216,37 +219,44 @@ BigQuery outage into a noticeable CI slowdown across parallel `fix` tasks.
   queries short for security teams that report quarterly across a fiscal year;
   operators with stricter retention policies can lower the Terraform variable.
 
-### Decision 4: Independent Terraform Telemetry Module and Resource-Scoped Insert-Only IAM
+### Decision 4: Independent Terraform Telemetry Module and Resource-Scoped Predefined BigQuery IAM
 
-**Implements:** [REQ-0002](spec.md#req-0002), [REQ-0005](spec.md#req-0005), [REQ-0006](spec.md#req-0006)
+**Implements:** [REQ-0002](spec.md#req-0002), [REQ-0005](spec.md#req-0005), [REQ-0006](spec.md#req-0006), [REQ-0007](spec.md#req-0007)
 
 **Choice**: Provision BigQuery telemetry in an independent child module
 `terraform/modules/telemetry/` invoked from root `terraform/main.tf` only when
-`telemetry_enabled = true` (never nested inside `terraform/modules/gcp/`):
+`telemetry_enabled = true` (never nested inside `terraform/modules/gcp/`), using
+resource-scoped predefined BigQuery IAM roles:
 
 | Resource | Module | Configuration & Guardrails |
 | :--- | :--- | :--- |
 | BigQuery API (`bigquery.googleapis.com`) | `terraform/modules/telemetry/` | Enabled when `telemetry_enabled = true`; `disable_on_destroy = false`. |
 | Dataset (`google_bigquery_dataset`) | `terraform/modules/telemetry/` | `delete_contents_on_destroy = false`; omit inline `access` blocks. |
-| Table (`google_bigquery_table`) | `terraform/modules/telemetry/` | Partitioned/clustered from `schema/task_runs_v1.json`; `deletion_protection = true`. |
-| Table IAM custom role | `terraform/modules/telemetry/` | `bigquery.tables.updateData` and `bigquery.tables.get`, bound at table level. |
-| Dataset IAM custom role (if enforced) | `terraform/modules/telemetry/` | `bigquery.datasets.get` only, bound at dataset level (zero row reads). |
+| Table (`google_bigquery_table`) | `terraform/modules/telemetry/` | Partitioned (`DAY(recorded_at)`) and clustered (`organization, repository, event_type`) from `schema/task_runs_v1.json`; `deletion_protection = true` (Terraform client-side teardown guard). |
+| Table IAM (`google_bigquery_table_iam_member`) | `terraform/modules/telemetry/` | Predefined `roles/bigquery.dataEditor` bound strictly to the target `task_runs` table (zero `bigquery.jobs.create`, zero access to other tables or datasets). |
+| Dataset metadata IAM (`google_bigquery_dataset_access`) | `terraform/modules/telemetry/` | Predefined `roles/bigquery.metadataViewer` bound on the telemetry dataset for `bigquery.datasets.get` (zero row reads on sibling tables; avoids conflicts with inline `access` blocks or authorized views on pre-existing datasets). |
 | Org-wide outputs | `terraform/outputs.tf` | Exports destination values (and `LocalTelemetrySa` email in `local` mode). |
 | GitHub CI bootstrap | `terraform/modules/github/` | Bootstraps destination variables and `LocalTelemetrySa` secret when enabled. |
 
-Because GCP IAM inherits strictly downward (`project -> dataset -> table`),
-table and dataset permissions are split by resource level rather than bundled
-into one table-only binding. The dataset metadata role is included only if live
-GCP testing confirms BigQuery enforces `bigquery.datasets.get` on direct
-`insertAll` writes, and operators reusing a pre-existing dataset with inline
-`access` blocks must not attach `google_bigquery_dataset_iam_member` to it.
-
-- Hermetic schema-drift contract test: a co-located `pytest` test in
-  `packages/telemetry` loads
-  `terraform/modules/telemetry/schema/task_runs_v1.json` directly during
-  `make test-package` and asserts 1-to-1 field parity, `REQUIRED` invariants,
-  and BigQuery types against serialized `TelemetryRecord` and `CmStats` payloads
-  offline (zero GCP credentials; excluded from built wheels).
+- Schema source of truth in code: `terraform/modules/telemetry/schema/task_runs_v1.json`
+  (standard BigQuery JSON schema with per-column `description` strings, loaded
+  via `file("${path.module}/schema/task_runs_v1.json")`) and
+  `packages/telemetry/src/telemetry/models.py` (`TelemetryRecord` and `CmStats`)
+  own the V1 schema instead of `spec.md`. Both carry `# Governing:` anchors
+  pointing back to `REQ-0002` (on the Terraform file loading the JSON schema and
+  in Python). A co-located `pytest` test in `packages/telemetry` loads
+  `schema/task_runs_v1.json` directly during `make test-package` and asserts
+  1-to-1 field parity, `REQUIRED` invariants, and BigQuery types offline (zero
+  GCP credentials; excluded from built wheels). Once these files land in the
+  implementation PR, `design.md` and operator guides link directly to them via
+  relative Markdown links.
+- Downward IAM inheritance: GCP IAM inherits strictly downward
+  (`project -> dataset -> table`), and BigQuery's documented `tabledata.insertAll`
+  contract requires `bigquery.tables.updateData` and `bigquery.tables.get` on
+  the table plus `bigquery.datasets.get` on the dataset. Binding
+  `roles/bigquery.dataEditor` on the table and `roles/bigquery.metadataViewer`
+  on the dataset via `google_bigquery_dataset_access` satisfies all three
+  permissions without granting write or row-read access to sibling tables.
 
 **Rationale**:
 
@@ -254,29 +264,44 @@ GCP testing confirms BigQuery enforces `bigquery.datasets.get` on direct
   outside `terraform/modules/gcp/` prevents local-mode packaging (which strips
   Cloud Run GCP assets per [Terraform Design](../terraform/design.md#decision-2))
   from removing BigQuery telemetry.
-- Cross-org write-only isolation: GCP has no predefined insert-only BigQuery
-  role (`roles/bigquery.dataEditor` grants row reads `bigquery.tables.getData`
-  and table deletion `bigquery.tables.delete`), so narrow custom roles scoped to
-  table writes and dataset metadata are required when multiple organizations
-  share one table.
-- Safe teardown: `disable_on_destroy = false`, `delete_contents_on_destroy = false`,
-  and `deletion_protection = true` ensure disabling telemetry never turns off
-  BigQuery project-wide or silently drops historical data.
+- Narrowest predefined roles over custom roles: `roles/bigquery.dataEditor` is
+  the smallest predefined BigQuery role that grants `bigquery.tables.updateData`
+  and `bigquery.tables.get`, and pairing a single-table binding with
+  dataset-level `roles/bigquery.metadataViewer` avoids custom-role maintenance,
+  removes the project-level `roles/iam.roleAdmin` prerequisite during
+  `terraform apply`, and eliminates GCP's 37-to-44-day post-delete custom role
+  ID lock (after the 7-day undelete window). Because telemetry credentials stay
+  strictly in deterministic, trusted Zone 1 (zero BigQuery IAM in Zone 2), the
+  narrower table-level REST surface of custom roles does not justify their
+  operational overhead. Multi-org deployments that want stronger isolation can
+  configure separate tables per org (isolating row data) or separate datasets
+  per org (isolating both row data and table/schema metadata).
+- Safe Terraform teardown: `disable_on_destroy = false`,
+  `delete_contents_on_destroy = false`, and `deletion_protection = true` ensure
+  disabling telemetry in Terraform never turns off BigQuery project-wide or
+  silently drops historical data during `terraform apply` or `terraform destroy`
+  (noting that `deletion_protection = true` is a Terraform client-side guard,
+  not a BigQuery server-side API lock).
 
 **Alternatives considered**:
 
-- *Binding `roles/bigquery.dataEditor` to avoid custom roles*: Allows any
-  compromised CI job in one organization to read or delete telemetry rows
-  written by other organizations sharing the table, violating
-  [REQ-0005](spec.md#req-0005).
-- *Putting `bigquery.datasets.get` in a single table-bound custom role*: Because
-  GCP IAM never inherits upward from table to dataset, `bigquery.datasets.get`
-  on a table policy is a silent no-op and fails with `403 PERMISSION_DENIED`
-  wherever BigQuery enforces dataset metadata checks.
+- *Custom insert-only BigQuery IAM roles (`bigquery.tables.updateData` + `bigquery.tables.get` on the table, `bigquery.datasets.get` on the dataset)*:
+  Would remove REST row reads (`tabledata.list`), schema updates
+  (`tables.patch`), and table deletion (`tables.delete`) on the target table,
+  but requires `roles/iam.roleAdmin` to provision, adds custom role lifecycle
+  overhead across customer projects, and introduces GCP's 37-to-44-day role-ID
+  lock after permanent deletion (beyond the 7-day undelete window). Because
+  Zone 1 runs trusted deterministic CI code without an agent, predefined
+  resource-scoped roles are the default; operators requiring hard write-only
+  enforcement on a single shared table can bind customer-managed custom roles
+  externally or isolate organizations into separate tables or datasets.
+- *Binding `roles/bigquery.dataEditor` at the dataset or project level*:
+  Unnecessarily exposes unrelated tables or datasets in the project instead of
+  confining data writes to the single telemetry table ([REQ-0007](spec.md#req-0007)).
 
 ### Decision 5: Dual-Mode Zone 1 Credential Isolation (`cloud_run` vs. `local` Dual-WIF)
 
-**Implements:** [REQ-0005](spec.md#req-0005)
+**Implements:** [REQ-0007](spec.md#req-0007)
 
 **Choice**: Keep BigQuery credentials strictly on the trusted outer CI host
 (Zone 1) across both execution modes so no sandbox workload (Zone 2) ever holds
@@ -307,7 +332,7 @@ BigQuery IAM or credentials:
 
 - *Granting BigQuery IAM directly to `LocalWifSa`*: Leaks BigQuery write
   credentials into the untrusted Docker sandbox via `/creds/adc.json`, violating
-  [REQ-0005](spec.md#req-0005) and
+  [REQ-0007](spec.md#req-0007) and
   [Security and Trust Zones](../../systems/security-and-trust-zones/spec.md#req-0001).
 
 ### Decision 6: Additive Sandbox Usage Handoff, `NO_FIX` Discriminator, and Failure Receipt Preservation
@@ -325,6 +350,32 @@ BigQuery IAM or credentials:
 | `Worker` (`cm-worker`) | Zone 2 | Capture `cm --version` and `cm stats --json` (best-effort on failure/preemption); set `error_code` on all failures and timeouts (leaving `error_code = None` on `SUCCESS` and clean `NO_FIX`). |
 | `Launcher` | Zone 1 | Expose `execution_mode` and `sandbox_execution_id` (Cloud Run execution name or Docker container name) on outcomes and all post-dispatch `LauncherError`s; recover post-stop receipts on cancel. |
 | `RepoHost` & `Workflow` | Zone 1 | Expose host/org/CI metadata (retaining `ChangeContext` in `verify`); gate `NO_FIX` on `error_code is None`; emit once per task via thread-safe `TelemetrySink` (default No-Op) without PR warnings. |
+
+End-to-end storage and transit back to Zone 1:
+
+- **Inside Zone 2 (`cm-worker`):**
+  - Retains the `cm --version` string it already checks on startup.
+  - Runs `cm stats --json` in memory after `dispatch()` completes (best-effort on
+    failures and preemption, normalizing single-`model` and multi-`models` output).
+  - Attaches `cm_version`, `cm_stats`, and `error_code` as optional fields on
+    `ExecutionReceipt`.
+- **Transit storage (`ArtifactCache`):**
+  - Writes `ExecutionReceipt` via existing `cache.put_receipt(task_id, receipt)`
+    to `tasks/<task_id>/output/receipt.json` with no separate cache file.
+  - Stored in the bind-mounted `file://` cache directory in `local` mode or the
+    `gs://` transit bucket in `cloud_run` mode.
+- **Back to Zone 1 (`Launcher` -> `Workflow` -> `TelemetrySink`):**
+  - After the container or Cloud Run Job exits (or stops on timeout/cancel),
+    `Launcher` fetches `tasks/<task_id>/output/receipt.json` via
+    `cache.get_receipt(task_id)` (or synthesizes a fallback receipt with
+    `cm_stats = None` if the sandbox dies before writing one).
+  - `Launcher` surfaces those fields on `FindOutcome`/`FixOutcome`/`VerifyOutcome`
+    and post-dispatch `LauncherError`s.
+  - `Workflow` merges them with Zone 1 org, repo, PR, and CI metadata and passes
+    the record to `packages/telemetry` for untrusted-input validation and
+    BigQuery emission.
+
+Teardown and rollout ordering:
 
 - Local Docker timeout teardown: `LocalDockerLauncher` uses graceful container
   stop before forced kill on Layer 2 timeouts so `Worker` can flush `cm_stats`
@@ -364,7 +415,7 @@ flowchart TB
         WF["Workflow (packages/repohost)<br/>Adds org, repo, PR context"]
         TS["Telemetry Models & Sink (packages/telemetry)<br/>Allowlist + sandbox validation + fail-open"]
         L["Launcher (packages/launcher)<br/>CloudRunLauncher | LocalDockerLauncher"]
-        Z1_IAM["Zone 1 Telemetry Identity (BQ insert-only)<br/>cloud_run: CoordinatorSa (default WIF login)<br/>local: LocalTelemetrySa (separate WIF creds file, outer host only)"]
+        Z1_IAM["Zone 1 Telemetry Identity (table dataEditor + dataset metadataViewer)<br/>cloud_run: CoordinatorSa (default WIF login)<br/>local: LocalTelemetrySa (separate WIF creds file, outer host only)"]
 
         WF -->|"emit(TelemetryRecord)"| TS
         WF -->|"find / fix / verify"| L
@@ -384,7 +435,7 @@ flowchart TB
         VERTEX["Vertex AI"]
     end
 
-    L <-->|"ArtifactCache<br/>(inputs / ExecutionReceipt + cm_stats)"| W
+    L <-->|"ArtifactCache (file:// or gs://)<br/>receipt.json (cm_version, cm_stats, error_code)"| W
     Z1_IAM -->|"tabledata.insertAll<br/>(ignore_unknown_values=true)"| BQ
     Z2_IAM -->|"LLM calls"| VERTEX
     BQ -.->|"Reconcile rows & tokens"| MON
@@ -408,14 +459,20 @@ flowchart TB
     own counts (Cloud Run Job `completed_execution_count` in `cloud_run` mode,
     and Vertex AI `token_count` or Cloud Billing export across both modes) to
     spot misconfigured organizations.
-- **Custom IAM role name lock after destroy/recreate** -> Active custom roles
-  never expire, but if an operator deletes the role (`terraform destroy` or
-  `telemetry_enabled = false`) and later tries to recreate it with the same
-  name, GCP allows undelete for 7 days and then locks that role ID for 30 more
-  days (37+ days total before the same ID can be reused). Mitigated by
-  documenting undelete (within 7 days) and exposing a configurable role ID
-  suffix in `terraform/modules/telemetry/` so operators can recreate under a
-  fresh ID immediately.
+- **Broader table permissions under predefined `roles/bigquery.dataEditor` and
+  dataset metadata visibility under `roles/bigquery.metadataViewer`** ->
+  Table-level `roles/bigquery.dataEditor` grants zero `bigquery.jobs.create` and
+  zero access to other tables or datasets, but still allows REST row reads
+  (`tabledata.list`), schema/metadata updates (`tables.patch`), and table
+  deletion (`tables.delete`) on that single table (`deletion_protection = true`
+  is a Terraform client-side guard only and does not block API deletion).
+  Dataset-level `roles/bigquery.metadataViewer` grants zero row reads on sibling
+  tables, but allows listing and inspecting sibling table names and schemas in
+  the same dataset. Mitigated by confining telemetry credentials strictly to
+  deterministic, trusted Zone 1 (zero BigQuery IAM in Zone 2), relying on
+  BigQuery Time Travel for API deletion recovery, and supporting separate tables
+  (row isolation) or separate datasets (row and metadata isolation) per
+  organization.
 - **Bounded sequential CI delay during a full BigQuery outage** -> Because
   `Workflow` emits synchronously on the orchestrator thread as each task
   finishes, a total BigQuery outage adds up to the `10.0s` per-write timeout
@@ -433,7 +490,7 @@ flowchart TB
    on unknown keys.
 2. **Provision BigQuery before enabling CI writes:** Operators run
    `terraform apply` with `telemetry_enabled = true` to create the dataset,
-   table, insert-only IAM, and (`local` mode) `LocalTelemetrySa`.
+   table, resource-scoped BigQuery IAM, and (`local` mode) `LocalTelemetrySa`.
 3. **Enable CI emission and verify:** Configure the telemetry destination in CI
    and confirm rows land in BigQuery with zero `stderr` warnings.
 4. **Turn on GCP monitoring:** Configure the write-error alerts and
@@ -443,9 +500,8 @@ flowchart TB
 
 - **Disable runtime emission immediately:** Clear or unset the CI telemetry
   destination variable in repository or organization settings. Workflows revert
-  to `NoOpTelemetrySink` immediately without touching Terraform, existing
-  BigQuery data, or custom IAM roles (avoiding the post-delete role name lock
-  during temporary pauses).
+  to `NoOpTelemetrySink` immediately without touching Terraform or existing
+  BigQuery data.
 - **Reverse release order if reverting images/workflows:** If rolling back a
   release, revert the sandbox image before reverting outer CI workflows to a
   pre-lenient version, so older strict `ExecutionReceipt` parsers never read
@@ -454,8 +510,9 @@ flowchart TB
   `deletion_protection = true`, the dataset sets `delete_contents_on_destroy = false`,
   and `bigquery.googleapis.com` sets `disable_on_destroy = false`, setting
   `telemetry_enabled = false` in Terraform will not silently drop historical
-  data or disable BigQuery project-wide until an operator explicitly lifts
-  deletion protection.
+  data or disable BigQuery project-wide during `terraform apply` or
+  `terraform destroy` until an operator explicitly lifts Terraform deletion
+  protection.
 
 ## Open Questions
 
