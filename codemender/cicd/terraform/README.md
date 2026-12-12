@@ -2,10 +2,10 @@
 
 ## Overview
 
-The root `terraform/` configuration provisions keyless Google Cloud Workload
-Identity Federation (WIF), least-privilege IAM service accounts, optional Google
-Cloud Run Jobs and GCS transit storage, and optional GitHub Actions repository
-secrets, variables, and labels.
+This Terraform setup connects your CI/CD pipelines to Google Cloud without
+long-lived service account keys (using Workload Identity Federation). It creates
+scoped Google Cloud service accounts, optionally sets up the Cloud Run scanner
+and temporary storage bucket, and configures GitHub or GitLab CI settings.
 
 - **Specifications:**
   [Terraform Component Specification](../docs/openspec/specs/tech/components/terraform/spec.md) and
@@ -39,24 +39,26 @@ apply the root module:
 
 ### Module Architecture
 
-The root configuration ([`main.tf`](main.tf), [`gcp.tf`](gcp.tf),
-[`gcp_override.tf`](gcp_override.tf), and [`provider.tf`](provider.tf)) composes
-three child modules:
+The root config ([`main.tf`](main.tf), [`gcp.tf`](gcp.tf),
+[`gcp_override.tf`](gcp_override.tf), and [`provider.tf`](provider.tf)) turns on
+GitHub, GitLab, or both based on the inputs you provide and wires up four child
+modules:
 
-1. **`module.wif` (`./modules/wif`) - Always Provisioned:**
-   Repo-host-agnostic Google Cloud WIF module (`hashicorp/google` provider
-   only). Creates the Google Cloud Workload Identity Pool (`gcp_wif_pool_id`),
-   the OIDC Provider (`gcp_wif_provider_id`), and the caller service account
-   (`gcp_service_account_id`, default `codemender-wif-sa`) with mode-specific
-   Google Cloud IAM bindings.
-2. **`module.github` (`./modules/github`) - Always Provisioned:**
-   GitHub OIDC scoping and repository bootstrap module (`integrations/github`
-   provider only). Normalizes `github_owner` and `github_repositories`, exports
-   GitHub OIDC trust parameters into `module.wif`, and (when
-   `github_repositories` is non-empty) bootstraps target GitHub repositories
-   with Actions secrets, variables, and the `codemender-scan` issue label
-   ([`modules/github/github.tf`](modules/github/github.tf)).
-3. **`module.gcp` (`./modules/gcp`) - Provisioned When `execution_mode == "cloud_run"`:**
+1. **Google Cloud sign-in per host (`./modules/wif`):**
+   Creates a separate Workload Identity Pool, OIDC provider, and service
+   account for each enabled host (`codemender-wif-sa` for GitHub,
+   `codemender-gitlab-wif-sa` for GitLab) with permissions matched to your
+   execution mode.
+2. **GitHub setup (`./modules/github`, enabled when GitHub inputs are set):**
+   Formats your GitHub owner and repo names, passes GitHub's trust rules into
+   the WIF module, and optionally adds Actions secrets, variables, and the
+   `codemender-scan` label to your repos ([`modules/github/github.tf`](modules/github/github.tf)).
+3. **GitLab setup (`./modules/gitlab`, enabled when `gitlab` is set):**
+   Requires Cloud Run mode and a real GCP region (not `"global"`). Restricts
+   sign-in to Merge Request pipelines from your allowlisted numeric group or
+   project IDs, and adds the six non-secret CI/CD variables to those groups and
+   projects ([`modules/gitlab/gitlab.tf`](modules/gitlab/gitlab.tf)).
+4. **Cloud Run scanner (`./modules/gcp`, enabled in `"cloud_run"` mode):**
    Enables required Google Cloud APIs, creates the GCS reports/transit bucket
    with lifecycle TTL deletion (`reports_bucket_ttl_days`), provisions the
    Artifact Registry repository (`<resource_prefix>-runner`), builds and pushes
@@ -64,11 +66,10 @@ three child modules:
    ([`../cloudbuild.yaml`](../cloudbuild.yaml)) when `auto_build_image = true`,
    and deploys the `codemender-runner` Cloud Run Job with a dedicated runtime
    service account (`codemender-runner-sa`).
-   - **Automatic Cross-Module Wiring ([`gcp_override.tf`](gcp_override.tf)):**
-     When `execution_mode = "cloud_run"`, the root module automatically passes
-     `module.gcp[0].reports_bucket_name`, `module.gcp[0].runner_job_name`, and
-     `[module.gcp[0].runner_service_account_email]` into `module.wif` and
-     `module.github` unless explicitly overridden via `gcs_transit_bucket_name`,
+   - **Automatic wiring ([`gcp_override.tf`](gcp_override.tf)):**
+     In `"cloud_run"` mode, Terraform automatically passes the transit bucket,
+     Cloud Run job name, and runtime service account into each active host's WIF
+     and platform modules unless you override `gcs_transit_bucket_name`,
      `cloud_run_job_name`, or `cloud_run_runtime_sa_emails`.
 
 ### Execution Modes
@@ -78,7 +79,7 @@ are provisioned:
 
 | Feature / Resource | `execution_mode = "cloud_run"` (Recommended in `terraform.tfvars.example`) | `execution_mode = "local"` (Default in `variables.tf`) |
 | :--- | :--- | :--- |
-| **Child Modules Provisioned** | `module.wif` + `module.github` + `module.gcp` | `module.wif` + `module.github` |
+| **Child Modules Provisioned** | WIF + GitHub and/or GitLab + Cloud Run (`gcp`) | WIF + GitHub only |
 | **Service Account Model** | **Dual-SA Least-Privilege Split ([Security and Trust Zones Decision 3](../docs/openspec/specs/tech/systems/security-and-trust-zones/design.md#decision-3-mode-switched-least-privilege-gcp-wif-local-single-sa-vs-cloud_run-coordinatorworker-dual-sa-split)):**<br>1. **WIF Caller SA (`codemender-wif-sa`):** Impersonated by CI OIDC; granted `roles/run.developer`, `roles/storage.objectUser` on the transit bucket, and `roles/iam.serviceAccountUser` (`iam.serviceAccounts.actAs`) on the Cloud Run runtime SA (`codemender-runner-sa`).<br>2. **Cloud Run Runtime SA (`codemender-runner-sa`):** Attached to the `codemender-runner` Cloud Run Job container; granted `roles/aiplatform.user`, `roles/logging.logWriter`, and object access on the transit bucket. Holds zero repository host tokens. | **Single-SA Direct Model:**<br>1. **WIF Caller SA (`codemender-wif-sa`):** Impersonated by CI OIDC on the runner VM; granted `roles/aiplatform.user` directly to call Vertex AI from the local `cm-runner` container. |
 | **Artifact & Source Staging** | GCS transit bucket (`gs://<prefix>-reports-<suffix>`) with automatic object deletion after `reports_bucket_ttl_days` (default `7` days). | Local filesystem cache (`file://`) on the CI runner host. |
 | **Container Build & Registry** | Artifact Registry (`<prefix>-runner`) + automatic Cloud Build submission ([`../cloudbuild.yaml`](../cloudbuild.yaml)) during apply when `auto_build_image = true`, plus optional Cloud Build v2 push trigger (`cloudbuild_connection` / `cloudbuild_repository_id`) running as `<prefix>-cloudbuild-sa` to automatically rebuild and update the Cloud Run Job on `main` pushes. | Uses an operator-built image pushed to your own registry (configured via `runner_image` / `CODEMENDER_RUNNER_IMAGE`; see [`../docker/README.md`](../docker/README.md)) or a locally built `codemender-runner:local` image. |
@@ -125,6 +126,26 @@ two authentication methods for the `integrations/github` provider:
    (Actions, Administration/Issues, Variables, and Secrets read/write
    permissions on target repositories) to override ambient CLI credentials.
 
+### GitLab CI Integration
+
+GitLab CI runs CodeMender on Cloud Run Jobs only, so setting `gitlab` requires
+`execution_mode = "cloud_run"` and a `gcp_region` (not `"global"`).
+
+1. **Before running Terraform:** Export `GITLAB_TOKEN` in your shell with
+   Owner access on allowlisted groups and Maintainer or Owner access on
+   allowlisted projects. Terraform uses that token against `<url>/api/v4/`
+   (`https://gitlab.com` by default).
+2. **What Terraform sets up:** Google Cloud WIF trust restricted to Merge
+   Request pipelines from your numeric `allowed_group_ids` or
+   `allowed_project_ids`, plus six unprotected raw CI/CD variables on those
+   groups and projects (`GCP_PROJECT_ID`, `GCP_WIF_PROVIDER`,
+   `GCP_SERVICE_ACCOUNT`, `CODEMENDER_GCS_TRANSIT_BUCKET`,
+   `CODEMENDER_CLOUD_RUN_JOB_NAME`, and `CODEMENDER_GCP_REGION`).
+3. **After `terraform apply`:** Follow the printed `next_step_gitlab_manual_setup`
+   output to add `CODEMENDER_GITLAB_TOKEN` (a masked, hidden, unprotected, raw
+   Reporter `api` token) and push a digest-pinned `docker/gitlab.Dockerfile`
+   image to your GitLab Container Registry.
+
 ### Cloud Build Push Trigger (Optional)
 
 When `execution_mode = "cloud_run"`, `module.gcp` always provisions a dedicated
@@ -149,7 +170,7 @@ and update the Cloud Run Job on branch pushes.
 | Name | Type | Default | Required | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `gcp_project_id` | `string` | (none) | Yes | The GCP Project ID where resources will be deployed and Vertex AI / Cloud Run Jobs reside. |
-| `gcp_region` | `string` | `"us-central1"` | No | The GCP region for resource deployment. |
+| `gcp_region` | `string` | `"us-central1"` | No | The GCP region for resource deployment (must be a non-empty regional location, not `"global"`, when `execution_mode` is `"cloud_run"`). |
 | `gcp_service_account_id` | `string` | `"codemender-wif-sa"` | No | ID of the dedicated Service Account to create for CodeMender WIF authentication in GCP. |
 | `gcp_wif_pool_id` | `string` | `"codemender-wif-pool"` | No | ID of the Workload Identity Pool to create in GCP. |
 | `gcp_wif_provider_id` | `string` | `"codemender-wif-provider"` | No | ID of the Workload Identity Provider to create in GCP. |
@@ -179,14 +200,19 @@ and update the Cloud Run Job on branch pushes.
 | `github_scope_type` | `string` | `"org"` | No | Scoping type for WIF authentication: `"org"` (all repos in org), `"user"` (all repos under user), or `"repositories"` (specific repo allowlist). |
 | `github_repositories` | `list(string)` | `[]` | Conditional | List of target GitHub repositories in `"repo"`, `"owner/repo"`, or `"https://github.com/owner/repo"` format. At least one required when `github_scope_type = "repositories"`. |
 | `github_mgmt_token` | `string` (sensitive) | `null` | No | Personal access token (classic or fine-grained) for GitHub provider authentication when overriding ambient CLI/environment auth. |
+| `gitlab` | `object({ url, allowed_group_ids, allowed_project_ids })` | `null` | No | GitLab WIF and CI variable setup (Cloud Run mode, regional GCP location, numeric IDs). |
 
 #### Outputs (`terraform/outputs.tf` & `terraform/gcp.tf`)
 
 | Output Name | Defined In | Description |
 | :--- | :--- | :--- |
-| `gcp_workload_identity_provider` | [`outputs.tf`](outputs.tf) | Full resource name of the Workload Identity Provider for GitHub Actions secret `CODEMENDER_WORKLOAD_IDENTITY_PROVIDER`. |
-| `gcp_service_account` | [`outputs.tf`](outputs.tf) | Service Account email for GitHub Actions secret `CODEMENDER_SERVICE_ACCOUNT`. |
-| `execution_mode` | [`outputs.tf`](outputs.tf) | Configured CodeMender execution mode (`"local"` or `"cloud_run"`). |
+| `execution_mode` | [`outputs.tf`](outputs.tf) | Configured execution mode (`"local"` or `"cloud_run"`). |
+| `wif_hosts` | [`outputs.tf`](outputs.tf) | WIF provider and service account email per enabled host (`"github"`, `"gitlab"`). |
+| `gcp_workload_identity_provider` | [`outputs.tf`](outputs.tf) | GitHub Workload Identity Provider resource name (`null` when GitHub is off). |
+| `gcp_service_account` | [`outputs.tf`](outputs.tf) | GitHub WIF service account email (`null` when GitHub is off). |
+| `next_step_private_key_injection` | [`outputs.tf`](outputs.tf) | Command to set `GH_APP_PRIVATE_KEY` (`null` when GitHub is off). |
+| `gitlab_ci_variables` | [`outputs.tf`](outputs.tf) | Map of the six non-secret GitLab CI/CD variables (`null` when GitLab is off). |
+| `next_step_gitlab_manual_setup` | [`outputs.tf`](outputs.tf) | Post-apply steps for `CODEMENDER_GITLAB_TOKEN` and the GitLab runner image (`null` when GitLab is off). |
 | `cloud_run_reports_bucket_name` | [`gcp.tf`](gcp.tf) | GCS bucket name for scan reports and transit archives when `execution_mode` is `"cloud_run"` (`null` in `"local"` mode). |
 | `cloud_run_job_name` | [`gcp.tf`](gcp.tf) | Cloud Run Job name (`<resource_prefix>-runner`) when `execution_mode` is `"cloud_run"` (`null` in `"local"` mode). |
 | `cloud_run_artifact_registry_repository` | [`gcp.tf`](gcp.tf) | Artifact Registry Docker repository path when `execution_mode` is `"cloud_run"` (`null` in `"local"` mode). |

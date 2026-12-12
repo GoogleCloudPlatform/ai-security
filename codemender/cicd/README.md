@@ -123,7 +123,7 @@ Before provisioning CodeMender CI/CD, confirm that you have:
 
 - **Google Cloud Project:** A Google Cloud project with billing enabled and
   Vertex AI API access for CodeMender.
-- **Terraform & Google Cloud SDK:** Terraform (`>= 1.5`) and the Google Cloud
+- **Terraform & Google Cloud SDK:** Terraform (`>= 1.9`) and the Google Cloud
   SDK (`gcloud`) authenticated (`gcloud auth application-default login`) for
   one-time infrastructure provisioning.
 - **Repository Host Authentication *(Optional — for automated Terraform

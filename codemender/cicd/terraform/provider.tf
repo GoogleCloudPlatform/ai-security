@@ -16,7 +16,7 @@
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0002
 
 terraform {
-  required_version = ">= 1.5.0"
+  required_version = ">= 1.9.0"
   required_providers {
     google = {
       source  = "hashicorp/google"
@@ -30,11 +30,20 @@ terraform {
       source  = "integrations/github"
       version = ">= 6.0.0"
     }
+    gitlab = {
+      source  = "gitlabhq/gitlab"
+      version = ">= 17.0.0"
+    }
   }
 }
 
 locals {
-  use_github_app_auth = (var.github_app_id != "" && var.github_app_installation_id != "" && var.github_app_pem_file != "")
+  use_github_app_auth = (
+    local.github_enabled &&
+    var.github_app_id != "" &&
+    var.github_app_installation_id != "" &&
+    var.github_app_pem_file != ""
+  )
   normalized_github_owner = trimsuffix(
     replace(replace(trimspace(var.github_owner), "https://github.com/", ""), "http://github.com/", ""),
     "/"
@@ -51,9 +60,18 @@ provider "google-beta" {
   region  = var.gcp_region
 }
 
+# Gate GitHub provider inputs on GitHub activation so non-GitHub runs ignore unused
+# GitHub variables (including app_auth) and suppress direct GITHUB_TOKEN env fallback.
+# Note: integrations/github v6 still probes `gh auth token` when `gh` is on PATH (which
+# reads GITHUB_TOKEN or a saved login) and checks ambient GITHUB_OWNER/GITHUB_APP_* env
+# vars during provider startup; revisit once `auth_mode = "none"` ships.
 provider "github" {
-  owner = local.normalized_github_owner != "" ? local.normalized_github_owner : null
-  token = !local.use_github_app_auth && var.github_mgmt_token != null && var.github_mgmt_token != "" ? var.github_mgmt_token : null
+  owner = local.github_enabled && local.normalized_github_owner != "" ? local.normalized_github_owner : null
+  token = (
+    !local.github_enabled
+    ? ""
+    : (!local.use_github_app_auth && var.github_mgmt_token != null && var.github_mgmt_token != "" ? var.github_mgmt_token : null)
+  )
 
   dynamic "app_auth" {
     for_each = local.use_github_app_auth ? [1] : []
@@ -63,4 +81,18 @@ provider "github" {
       pem_file        = fileexists(pathexpand(trimspace(var.github_app_pem_file))) ? file(pathexpand(trimspace(var.github_app_pem_file))) : var.github_app_pem_file
     }
   }
+}
+
+# Point the GitLab provider API endpoint at the configured HTTPS URL.
+# gitlabhq/gitlab rejects an empty token during Configure() even when zero GitLab
+# resources exist, so pass an inert sentinel when GitLab is inactive. Keep
+# early_auth_check = false so inactive runs make zero API calls and active runs
+# support least-privilege fine-grained PATs scoped strictly to CI/CD variables
+# (without requiring User: Read or Metadata: Read).
+# Governing: docs/openspec/specs/tech/components/terraform-gitlab/spec.md#req-0001
+# Governing: docs/openspec/specs/tech/components/terraform-gitlab/spec.md#req-0002
+provider "gitlab" {
+  base_url         = local.gitlab_enabled ? "${local.gitlab_normalized_url}/api/v4/" : null
+  token            = local.gitlab_enabled ? null : "unused-when-gitlab-inactive"
+  early_auth_check = false
 }

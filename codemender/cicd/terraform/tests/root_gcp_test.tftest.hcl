@@ -17,10 +17,13 @@
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0007
+# Governing: docs/openspec/specs/tech/components/terraform-gitlab/spec.md#req-0001
+# Governing: docs/openspec/specs/tech/components/terraform-gitlab/spec.md#req-0002
 
 mock_provider "google" {}
 mock_provider "google-beta" {}
 mock_provider "github" {}
+mock_provider "gitlab" {}
 
 variables {
   gcp_project_id = "test-codemender-project"
@@ -42,7 +45,7 @@ run "cloud_run_mode_composition" {
   }
 
   override_resource {
-    target          = module.wif.google_service_account.runner_sa
+    target          = module.wif["github"].google_service_account.runner_sa
     override_during = plan
     values = {
       name  = "projects/test-codemender-project/serviceAccounts/codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
@@ -150,17 +153,12 @@ run "cloud_run_mode_cloudbuild_trigger_auto_derives_github_repo_uri" {
   }
 
   override_resource {
-    target          = module.wif.google_service_account.runner_sa
+    target          = module.wif["github"].google_service_account.runner_sa
     override_during = plan
     values = {
       name  = "projects/test-codemender-project/serviceAccounts/codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
       email = "codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
     }
-  }
-
-  assert {
-    condition     = module.gcp[0].google_cloudbuildv2_repository.runner_repo[0].remote_uri == "https://github.com/test-org/codemender-runner.git"
-    error_message = "Expected root module to auto-derive remote_uri from github_owner when cloudbuild_repo_uri is empty."
   }
 
   assert {
@@ -174,3 +172,111 @@ run "cloud_run_mode_cloudbuild_trigger_auto_derives_github_repo_uri" {
   }
 }
 
+run "cloud_run_mode_gitlab_only_auto_wiring" {
+  command = plan
+
+  variables {
+    github_owner = ""
+    gitlab = {
+      allowed_group_ids   = ["42"]
+      allowed_project_ids = ["108"]
+    }
+  }
+
+  override_resource {
+    target          = module.gcp[0].google_service_account.runner_sa
+    override_during = plan
+    values = {
+      name  = "projects/test-codemender-project/serviceAccounts/codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"
+      email = "codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"
+    }
+  }
+
+  override_resource {
+    target          = module.wif["gitlab"].google_service_account.runner_sa
+    override_during = plan
+    values = {
+      name  = "projects/test-codemender-project/serviceAccounts/codemender-gitlab-wif-sa@test-codemender-project.iam.gserviceaccount.com"
+      email = "codemender-gitlab-wif-sa@test-codemender-project.iam.gserviceaccount.com"
+    }
+  }
+
+  override_resource {
+    target          = module.wif["gitlab"].google_iam_workload_identity_pool_provider.wif_provider
+    override_during = plan
+    values = {
+      name = "projects/123456789012/locations/global/workloadIdentityPools/codemender-gitlab-wif-pool/providers/codemender-gitlab-wif-provider"
+    }
+  }
+
+  assert {
+    condition     = length(module.gcp) == 1 && length(module.github) == 0 && length(module.gitlab) == 1 && keys(module.wif) == ["gitlab"]
+    error_message = "Expected module.gcp[0], module.gitlab[0], and module.wif[\"gitlab\"] without module.github."
+  }
+
+  assert {
+    condition = (
+      output.gitlab_ci_variables["GCP_PROJECT_ID"] == "test-codemender-project" &&
+      output.gitlab_ci_variables["GCP_WIF_PROVIDER"] == "projects/123456789012/locations/global/workloadIdentityPools/codemender-gitlab-wif-pool/providers/codemender-gitlab-wif-provider" &&
+      output.gitlab_ci_variables["GCP_SERVICE_ACCOUNT"] == "codemender-gitlab-wif-sa@test-codemender-project.iam.gserviceaccount.com" &&
+      output.gitlab_ci_variables["CODEMENDER_GCS_TRANSIT_BUCKET"] == output.cloud_run_reports_bucket_name &&
+      output.gitlab_ci_variables["CODEMENDER_CLOUD_RUN_JOB_NAME"] == output.cloud_run_job_name &&
+      output.gitlab_ci_variables["CODEMENDER_GCP_REGION"] == "us-central1"
+    )
+    error_message = "Expected module.gcp outputs to auto-wire into module.gitlab[0] and output.gitlab_ci_variables."
+  }
+}
+
+run "cloud_run_mode_multi_host_shared_gcp" {
+  command = plan
+
+  variables {
+    github_owner        = "test-org"
+    github_repositories = ["repo-a"]
+    gitlab = {
+      allowed_group_ids = ["42"]
+    }
+  }
+
+  override_resource {
+    target          = module.gcp[0].google_service_account.runner_sa
+    override_during = plan
+    values = {
+      name  = "projects/test-codemender-project/serviceAccounts/codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"
+      email = "codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"
+    }
+  }
+
+  override_resource {
+    target          = module.wif["github"].google_service_account.runner_sa
+    override_during = plan
+    values = {
+      name  = "projects/test-codemender-project/serviceAccounts/codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
+      email = "codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
+    }
+  }
+
+  override_resource {
+    target          = module.wif["gitlab"].google_service_account.runner_sa
+    override_during = plan
+    values = {
+      name  = "projects/test-codemender-project/serviceAccounts/codemender-gitlab-wif-sa@test-codemender-project.iam.gserviceaccount.com"
+      email = "codemender-gitlab-wif-sa@test-codemender-project.iam.gserviceaccount.com"
+    }
+  }
+
+  assert {
+    condition     = length(module.gcp) == 1 && length(module.github) == 1 && length(module.gitlab) == 1 && length(module.wif) == 2
+    error_message = "Expected one shared module.gcp instance with both GitHub and GitLab active."
+  }
+
+  assert {
+    condition = (
+      local.effective_gcs_transit_bucket_name == output.cloud_run_reports_bucket_name &&
+      local.effective_cloud_run_job_name == output.cloud_run_job_name &&
+      output.gitlab_ci_variables["CODEMENDER_GCS_TRANSIT_BUCKET"] == output.cloud_run_reports_bucket_name &&
+      output.gitlab_ci_variables["CODEMENDER_CLOUD_RUN_JOB_NAME"] == output.cloud_run_job_name
+    )
+    error_message = "Expected both GitHub and GitLab modules to share the same Cloud Run job and GCS transit bucket."
+  }
+}

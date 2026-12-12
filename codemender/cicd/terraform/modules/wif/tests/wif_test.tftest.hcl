@@ -63,6 +63,11 @@ run "default_local_mode_wif_resources" {
   }
 
   assert {
+    condition     = contains(keys(google_project_service.enabled_apis), "sts.googleapis.com")
+    error_message = "Local execution mode must enable sts.googleapis.com."
+  }
+
+  assert {
     condition     = contains(keys(google_project_service.enabled_apis), "aiplatform.googleapis.com")
     error_message = "Local execution mode must enable aiplatform.googleapis.com."
   }
@@ -121,6 +126,11 @@ run "cloud_run_execution_mode_iam" {
   assert {
     condition     = output.execution_mode == "cloud_run"
     error_message = "execution_mode output must reflect 'cloud_run'."
+  }
+
+  assert {
+    condition     = contains(keys(google_project_service.enabled_apis), "sts.googleapis.com")
+    error_message = "Cloud Run execution mode must enable sts.googleapis.com."
   }
 
   assert {

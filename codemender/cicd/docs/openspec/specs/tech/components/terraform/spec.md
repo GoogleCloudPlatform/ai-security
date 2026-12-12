@@ -84,11 +84,9 @@ This specification is governed by and references:
 
 ### REQ-0001: Root `terraform/` Entrypoint, Repo-Host-Agnostic `terraform/modules/wif/`, and Dedicated `terraform/modules/github/` & `terraform/modules/gcp/` Child Hierarchy {#req-0001}
 
-The repository MUST organize its Terraform configurations into a single root
-entrypoint at `terraform/` and reusable child modules under
-`terraform/modules/wif/`, `terraform/modules/github/`, and
-`terraform/modules/gcp/`, keeping `terraform/modules/wif/` completely
-independent of the repository hosting platform:
+`terraform/` MUST stay the single root entrypoint. It composes shared Google
+Cloud modules (`terraform/modules/wif/` and `terraform/modules/gcp/`) with
+per-platform modules under `terraform/modules/<platform>/`:
 
 1. **Root & Child Module Directory Hierarchy:**
    - `terraform/` MUST be the single root Terraform module containing
@@ -99,7 +97,7 @@ independent of the repository hosting platform:
      - `terraform/modules/wif/` (`apis.tf`, `iam.tf`, `outputs.tf`,
        `provider.tf`, `variables.tf`, `tests/wif_test.tftest.hcl`), declaring
        only `hashicorp/google` in `required_providers` and containing zero
-       GitHub resources or GitHub-specific variables (omitting `gcp_region`).
+       platform-specific resources or variables (omitting `gcp_region`).
      - `terraform/modules/github/` (`github.tf`, `outputs.tf`, `provider.tf`,
        `variables.tf`, `tests/github_test.tftest.hcl`), declaring only
        `integrations/github` in `required_providers` and owning GitHub
@@ -108,19 +106,27 @@ independent of the repository hosting platform:
      - `terraform/modules/gcp/` (`apis.tf`, `compute.tf`, `iam.tf`,
        `outputs.tf`, `provider.tf`, `storage.tf`, `variables.tf`, `vpc.tf`,
        `tests/*.tftest.hcl`).
-   - Legacy top-level `terraform/gha_wif/`, `terraform/wif/`, and
-     `terraform/gcp/` directories MUST NOT exist, and declarative `moved`
-     mappings in `terraform/main.tf` and `terraform/modules/wif/iam.tf` MUST
-     preserve existing WIF pool/provider and GitHub repository state addresses
-     without destroying or recreating live resources on upgrade.
-   - Child modules (`terraform/modules/wif/`, `terraform/modules/github/`, and
-     `terraform/modules/gcp/`) MUST NOT contain concrete `provider "..." {}`
-     blocks; they MUST only declare
-     `terraform { required_version = ">= 1.5.0" required_providers { ... } }`
-     so the root module can compose them using `count` and `for_each`. Concrete
-     `provider "google"`, `provider "google-beta"`, and `provider "github"`
-     configuration blocks MUST reside exclusively in root
-     `terraform/provider.tf`.
+     - Optional additional platform child modules under
+       `terraform/modules/<platform>/`.
+   - Child modules under `terraform/modules/*` MUST NOT declare concrete
+     `provider` blocks; they MUST declare only `required_version` (`>= 1.9.0`)
+     and `required_providers`. Concrete `provider` blocks MUST live only in
+     root `terraform/provider.tf`.
+1. **Automatic Host Activation:**
+   - Root `terraform/` MUST activate each repository host strictly from its
+     configured input variables:
+     - When only GitHub inputs are set, Terraform MUST provision only GitHub.
+       Existing GitHub `terraform.tfvars` files MUST keep working unchanged.
+     - When another platform's inputs are set without GitHub inputs, Terraform
+       MUST provision only that platform and MUST NOT require GitHub inputs or
+       GitHub credentials (making zero GitHub API calls when no ambient `gh`
+       CLI session or `GITHUB_*` environment variables are present).
+     - When inputs for multiple platforms are set, Terraform MUST provision all
+       configured platforms, sharing one Cloud Run job and transit bucket when
+       in `"cloud_run"` mode. Each active platform MUST receive its own Workload
+       Identity Pool, OIDC Provider, and coordinator service account.
+     - When zero repository platforms are configured, `terraform plan` MUST
+       fail with a clear error stating that at least one host is required.
 1. **Default Resource IDs in `terraform/modules/wif`:**
    - `var.gcp_service_account_id` MUST default to `"codemender-wif-sa"`.
    - `var.gcp_wif_pool_id` MUST default to `"codemender-wif-pool"`.
@@ -200,6 +206,17 @@ independent of the repository hosting platform:
 - **AND** GitHub repository resources in `module.github` are keyed by the short
   names `"repo-a"`, `"repo-b"`, and `"repo-c"`.
 
+#### Scenario: Automatic Host Activation and Zero-Host Plan Failure
+
+- **GIVEN** an operator configures `gcp_project_id = "test-project"` in root
+  `terraform/`
+- **WHEN** `terraform plan` runs with only GitHub inputs, with both GitHub and
+  GitLab inputs in `"cloud_run"` mode, or with zero host inputs
+- **THEN** GitHub-only plans only GitHub resources
+- **AND** both hosts together plan separate sign-in pools, OIDC providers, and
+  coordinator accounts sharing one Cloud Run job and transit bucket
+- **AND** zero host inputs fail at plan time.
+
 ______________________________________________________________________
 
 ### REQ-0002: Execution Mode Selection, Single-List Validation & GitHub Provider Authentication {#req-0002}
@@ -217,19 +234,30 @@ GitHub provider authentication variables:
      MUST fail Terraform validation with a descriptive error message.
 1. **`var.github_repositories` & `var.github_owner` Validation:**
    - Type: `list(string)`, default: `[]`.
-   - Validation rule (in both `terraform/variables.tf` and
-     `terraform/modules/github/variables.tf`): When
-     `var.github_scope_type == "repositories"`, `var.github_repositories` MUST
-     contain at least one repository.
-     When `var.github_scope_type` is `"org"` or `"user"`,
-     `var.github_repositories` MAY be empty (`[]`).
+   - GitHub is active whenever any non-sensitive GitHub identity or repository
+     input is non-default: `var.github_owner`, `var.github_repositories`, or
+     `var.github_scope_type` (excluding sensitive GitHub auth variables so host
+     activation keys are never tainted at plan time).
+   - When GitHub is active, `var.github_repositories` MUST contain at least one
+     repository if `var.github_scope_type == "repositories"`. When
+     `var.github_scope_type` is `"org"` or `"user"`, `var.github_repositories`
+     MAY be empty (`[]`).
    - In `terraform/modules/github/variables.tf`, `var.github_owner` MUST be
      non-empty (after trimming whitespace) whenever `var.github_scope_type` is
      `"org"` or `"user"`, or whenever `var.github_repositories` contains short
      repository names without an explicit `"owner/"` prefix.
+1. **Additional Platform Inputs & Mode Rules:**
+   - Each repository platform added beyond GitHub MUST use one nullable object
+     variable that defaults to `null` (such as `var.gitlab`).
+   - When multiple platforms are active, `var.execution_mode` MUST satisfy the
+     strictest active platform. For example, activating any Cloud Run-only
+     platform requires `execution_mode = "cloud_run"`.
 1. **Cloud Run Integration Variables & Child Validation:**
    - In root `terraform/variables.tf`:
-     - `var.gcp_region` MUST default to `"us-central1"`.
+     - `var.gcp_region` MUST default to `"us-central1"`. When
+       `var.execution_mode == "cloud_run"`, `var.gcp_region` MUST NOT be empty,
+       whitespace-only, or `"global"` at plan time regardless of which
+       repository host is active.
      - `var.gcs_transit_bucket_name` (`string`, `default = ""`),
        `var.cloud_run_job_name` (`string`, `default = ""`), and
        `var.cloud_run_runtime_sa_emails` (`list(string)`, `default = []`) MUST
@@ -256,10 +284,16 @@ GitHub provider authentication variables:
      - `var.github_app_installation_id` (`string`, `default = ""`)
      - `var.github_app_pem_file` (`string`, `default = ""`, `sensitive = true`)
      - `var.github_mgmt_token` (`string`, `default = null`, `sensitive = true`)
-   - Root `terraform/provider.tf` MUST normalize `var.github_owner` (stripping
-     optional `http(s)://github.com/` prefixes and trailing `/`, setting
-     `owner = null` when empty) and accept either an existing PEM file path (`~`
-     expanded) or inline PEM content in `var.github_app_pem_file`.
+   - Root `terraform/provider.tf` MUST normalize `var.github_owner` by
+     stripping `http(s)://github.com/` prefixes and trailing slashes, setting
+     `owner = null` when empty.
+   - Root `terraform/provider.tf` MUST accept either a file path (`~` expanded)
+     or inline PEM text in `var.github_app_pem_file`.
+   - When GitHub is inactive, root Terraform MUST ignore unused GitHub inputs
+     (including `var.github_owner`, `var.github_mgmt_token`, and
+     `var.github_app_*`) so non-GitHub runs require no GitHub credentials and
+     make zero GitHub API calls when no ambient `gh` CLI session or `GITHUB_*`
+     environment variables are present.
    - Authentication precedence MUST be:
      1. GitHub App `app_auth` (`token = null`) when `github_app_id`,
         `github_app_installation_id`, and `github_app_pem_file` are all
@@ -274,6 +308,13 @@ GitHub provider authentication variables:
 - **GIVEN** `var.execution_mode = "gke"`
 - **WHEN** `terraform plan` or `terraform test` is executed
 - **THEN** Terraform fails input validation on `var.execution_mode`.
+
+#### Scenario: Rejecting `"global"` or Empty `gcp_region` in `cloud_run` Mode
+
+- **GIVEN** `var.execution_mode = "cloud_run"` and `var.gcp_region = "global"`
+  (or `""`) in root `terraform/` with any active host
+- **WHEN** `terraform plan` or `terraform test` is executed
+- **THEN** Terraform fails input validation on `var.gcp_region`.
 
 #### Scenario: Rejecting Empty `github_repositories` When `github_scope_type = "repositories"`
 
@@ -311,7 +352,8 @@ runners executing `cm-runner` locally (`LocalDockerLauncher`) against Vertex AI:
 
 1. **Enabled GCP APIs:**
    - MUST enable `cloudresourcemanager.googleapis.com`, `iam.googleapis.com`,
-     `iamcredentials.googleapis.com`, and `aiplatform.googleapis.com`.
+     `iamcredentials.googleapis.com`, `sts.googleapis.com`, and
+     `aiplatform.googleapis.com`.
    - MUST NOT enable `run.googleapis.com` or `storage.googleapis.com`.
 1. **Vertex AI IAM Binding (`LocalWifSa`, default `codemender-wif-sa`):**
    - MUST grant `roles/aiplatform.user` on `var.gcp_project_id` to the WIF
@@ -340,8 +382,9 @@ ______________________________________________________________________
 
 When `var.execution_mode == "cloud_run"`, `terraform/modules/wif` and
 `terraform/modules/gcp` MUST
-provision the exact APIs and predefined IAM bindings required for GitHub
-Actions to stage repository snapshots to GCS, trigger and poll Cloud Run Job
+provision the exact APIs and predefined IAM bindings required for active CI
+orchestrators (such as GitHub Actions or GitLab CI) to stage repository
+snapshots to GCS, trigger and poll Cloud Run Job
 executions, and read back receipts—enforcing strict Zone 1 (`CoordinatorSa`)
 versus Zone 2 (`WorkerSa`) identity separation without creating custom roles or granting
 direct Vertex AI or `actAs` access to the WIF caller identity, per
@@ -350,8 +393,8 @@ and [REQ-0005](../../systems/security-and-trust-zones/spec.md#req-0005):
 
 1. **Enabled Coordinator GCP APIs (`terraform/modules/wif`):**
    - MUST enable `cloudresourcemanager.googleapis.com`, `iam.googleapis.com`,
-     `iamcredentials.googleapis.com`, `run.googleapis.com`, and
-     `storage.googleapis.com`.
+     `iamcredentials.googleapis.com`, `sts.googleapis.com`,
+     `run.googleapis.com`, and `storage.googleapis.com`.
    - MUST NOT enable `aiplatform.googleapis.com` in `terraform/modules/wif`
      (`terraform/modules/gcp` enables Cloud Run, Artifact Registry, Cloud
      Build, Cloud Storage, and `aiplatform.googleapis.com`).
@@ -421,29 +464,25 @@ Cloud Run files cleanly without leaving dangling references:
      `cloud_run_image_uri`, and `next_step_cloud_build_command`.
 1. **Automatic Root Composition & Native Override Wiring (`terraform/main.tf`,
    `terraform/outputs.tf`, `terraform/gcp.tf`, & `terraform/gcp_override.tf`):**
-   - `terraform/main.tf` MUST declare default empty Cloud Run hook values,
-     instantiate `module "wif"` (`source = "./modules/wif"`) passing operator
-     overrides (`var.gcs_transit_bucket_name`, `var.cloud_run_runtime_sa_emails`)
-     or those hook values plus `oidc_issuer_uri`, `oidc_attribute_mapping`,
-     `oidc_attribute_condition`, and `wif_principal_subpaths` from `module.github`,
-     and instantiate `module "github"` (`source = "./modules/github"`) passing
-     `gcp_workload_identity_provider` and `gcp_service_account` from `module.wif`
-     plus `var.gcs_transit_bucket_name` and `var.cloud_run_job_name` (or those
-     hook values).
-   - `terraform/outputs.tf` MUST export `gcp_workload_identity_provider`,
-     `gcp_service_account`, and `execution_mode` from `module.wif` alongside
-     `next_step_private_key_injection` from `module.github`, without
-     referencing `module.gcp`.
-   - `terraform/gcp.tf` MUST instantiate `module "gcp"`
-     (`source = "./modules/gcp"`, provisioned only when `var.execution_mode == "cloud_run"`)
-     and export the
-     conditional Cloud Run outputs (`cloud_run_reports_bucket_name`,
-     `cloud_run_job_name`, `cloud_run_artifact_registry_repository`,
-     `cloud_run_image_uri`, `next_step_cloud_build_command`), while
-     `terraform/gcp_override.tf` MUST use
-     Terraform's native `_override.tf` merging to override the root Cloud Run
-     hook values with `module.gcp`'s outputs when
-     `var.execution_mode == "cloud_run"`.
+   - **Automatic host wiring:** Root `terraform/` MUST connect each active
+     platform's OIDC trust settings to its WIF identity, and pass the resulting
+     WIF provider, service account, transit bucket, and Cloud Run job back to
+     that platform.
+   - **Root outputs (`terraform/outputs.tf`):** MUST export `execution_mode`,
+     a per-host `wif_hosts` map, and the legacy GitHub outputs (returning
+     `null` when GitHub is inactive):
+     - `gcp_workload_identity_provider`
+     - `gcp_service_account`
+     - `next_step_private_key_injection`
+   - **Conditional Cloud Run provisioning (`terraform/gcp.tf`):** MUST
+     provision `module "gcp"` whenever `var.execution_mode == "cloud_run"`,
+     wiring its outputs into active hosts automatically. When provisioned, it
+     MUST export:
+     - `cloud_run_reports_bucket_name`
+     - `cloud_run_job_name`
+     - `cloud_run_artifact_registry_repository`
+     - `cloud_run_image_uri`
+     - `next_step_cloud_build_command`
    - When `terraform/modules/gcp/`, `terraform/gcp.tf`,
      `terraform/gcp_override.tf`, and
      `terraform/tests/root_gcp_test.tftest.hcl` are removed (for local-mode
@@ -477,7 +516,8 @@ MUST bootstrap the repository labels, secrets, and mode-specific configuration
 required by the CodeMender GitHub Action across each normalized short `"repo"` name
 (and export `next_step_private_key_injection`), and
 root `terraform/terraform.tfvars.example` MUST document all configuration
-options across four structured sections:
+options across three structured sections (with per-host subsections under
+Section 3):
 
 1. **Zero GitHub API Calls When `var.github_repositories = []`:**
    - When `var.github_scope_type` is `"org"` or `"user"` and
@@ -508,27 +548,27 @@ options across four structured sections:
      `var.execution_mode == "cloud_run"` and `var.gcp_region != ""` and
      `var.gcp_region != "global"`.
 1. **Self-Documenting Root `terraform/terraform.tfvars.example`:**
-   - `terraform/terraform.tfvars.example` MUST be organized into 4 clearly
-     commented sections:
+   - `terraform/terraform.tfvars.example` MUST be organized into 3 clearly
+     commented sections with per-host subsections under Section 3:
      1. **Section 1: GCP Project & Identity Naming** (`gcp_project_id`,
         `gcp_region`, `gcp_service_account_id`, `gcp_wif_pool_id`,
         `gcp_wif_provider_id`).
      1. **Section 2: Execution Mode & Cloud Run Infrastructure**
-        (`execution_mode = "cloud_run"` sample with `"local"` alternative, explaining that
-        `"cloud_run"` automatically provisions `terraform/modules/gcp` and wires
-        its outputs into `terraform/modules/wif` and
-        `terraform/modules/github`, plus optional overrides and Cloud Run
-        sizing/image settings).
-     1. **Section 3: GCP WIF OIDC Trust Perimeter & Target Repositories**
-        (`github_owner`, `github_scope_type = "org" | "user" | "repositories"`,
-        explaining how `github_repositories = []` skips GitHub API calls in `"org"`/`"user"` mode,
-        and the single `github_repositories` list accepting `"repo"` or
-        `"owner/repo"`).
-     1. **Section 4: Optional GitHub Repository Bootstrap & Provider Auth**
-        (summarizing bootstrapped repository secrets, labels, and variables, and
-        documenting ambient `gh auth login` / `GITHUB_TOKEN` default auth and
-        explicit `github_mgmt_token` override alongside root `github_app_*`
-        support in `REQ-0002`).
+        (`execution_mode = "cloud_run"` sample with `"local"` alternative,
+        explaining that `"cloud_run"` automatically provisions
+        `terraform/modules/gcp` and wires its outputs into active hosts, plus
+        optional overrides and Cloud Run sizing/image settings).
+     1. **Section 3: Configure Repo Host** (introductory header instructing
+        operators to configure the subsection(s) for their repository host):
+        - **Section 3.1: GitHub Configuration:** `github_scope_type`,
+          `github_owner`, the single `github_repositories` list, a summary of
+          bootstrapped repository secrets, variables, and labels, ambient
+          `gh auth login` or `GITHUB_TOKEN` default auth, and the explicit
+          `github_mgmt_token` override alongside root `github_app_*` support
+          in [REQ-0002](#req-0002).
+        - **Section 3.2: GitLab Configuration** (optional `gitlab` object with
+          `url`, `allowed_group_ids`, and `allowed_project_ids`, plus
+          `GITLAB_TOKEN` and post-apply manual setup notes).
 
 #### Scenario: Bootstrapping Cloud Run Variables in Target Repositories
 
@@ -555,7 +595,8 @@ hermetic `terraform test` suites:
    `terraform/tests/root_gcp_test.tftest.hcl`):**
    - `terraform/tests/root_test.tftest.hcl` (retained in distributed repos)
      MUST pass `terraform test` offline using `mock_provider "google"`,
-     `mock_provider "google-beta"`, and `mock_provider "github"` without
+     `mock_provider "google-beta"`, `mock_provider "github"`, and
+     `mock_provider "gitlab"` without
      referencing `module.gcp`, covering:
      1. Default `execution_mode = "local"` (`module.wif` provisions
         `roles/aiplatform.user`, `module.github` wires OIDC scoping into
@@ -563,6 +604,10 @@ hermetic `terraform test` suites:
      1. GitHub App provider authentication activation
         when `github_app_id`, `github_app_installation_id`, and
         `github_app_pem_file` are provided.
+     1. Zero-host plan failure when no repository platform is configured,
+        rejection of `"global"` or empty `gcp_region` in `cloud_run` mode for
+        any active host, and multi-host root composition with GitHub and GitLab
+        active together.
    - `terraform/tests/root_gcp_test.tftest.hcl` (excluded in local-mode
      distribution stripping alongside `terraform/modules/gcp/`,
      `terraform/gcp.tf`, and `terraform/gcp_override.tf`) MUST pass
