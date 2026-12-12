@@ -7,8 +7,8 @@ as in CI/CD pipelines. This orchestration provides:
 
 1. **Predefined, customizable Workflows:** Turnkey integration for common use
    cases.
-   - Provides default workflows for common use cases such as scanning pull
-     requests.
+   - Provides default workflows for common use cases such as scanning pull and
+     merge requests.
    - Easy setup via provided terraform configurations.
    - See [Supported Workflows](#supported-workflows) for this list of currently
      provided workflows.
@@ -79,6 +79,9 @@ sandboxed execution environment:
 - **Orchestration Platforms (CI/CD):**
   - **[GitHub Actions](.github/SETUP.md):** Turnkey reusable workflows and
     composite actions for pull request scanning, patching, and verification.
+  - **[GitLab CI](docs/user-guides/gitlab-setup.md):** Turnkey pipeline
+    template for merge request scanning, inline fix suggestions, and SARIF
+    reporting on Google Cloud Run Jobs.
   - **[Custom CI & CLI](packages/codemender/README.md):** Modular CLI and
     library building blocks
     ([`packages/launcher/`](packages/launcher/README.md),
@@ -91,7 +94,8 @@ sandboxed execution environment:
     [Terraform](terraform/README.md).
   - **[Local Docker + gVisor](docs/user-guides/local-gvisor.md):** Runs the
     sandbox container directly on a dedicated CI runner VM using the gVisor
-    (`runsc`) kernel and a local file cache (`file://`).
+    (`runsc`) kernel and a local file cache (`file://`). Currently GitHub
+    Actions only.
   - **[Custom Container Runtimes](docker/README.md):** Standard worker image
     portable to GKE or other container platforms.
 
@@ -100,11 +104,11 @@ sandboxed execution environment:
 CodeMender CI/CD provides two turnkey Pull/Merge Request workflows out of the
 box, along with modular building blocks for custom workflows:
 
-- **Pull Request Scan & Fix (`find --diff` + `fix`):** On a pull request, scans
-  the changed code against the base branch (`find --diff`), updates the PR
-  summary comment and commit status check, and (when enabled) launches parallel
-  sandbox jobs (`fix`)—one per finding—to generate a candidate patch and post a
-  1-click PR review suggestion.
+- **Pull / Merge Request Scan & Fix (`find --diff` + `fix`):** On a pull or
+  merge request, scans the changed code against the base branch (`find --diff`).
+  It updates the summary comment and reports the result (commit status on GitHub,
+  job exit code on GitLab). When enabled, it launches parallel sandbox jobs
+  (`fix`) to generate candidate patches and 1-click suggestions.
 - **On-Demand Verification (`@codemender verify`):** Triggered asynchronously
   when a reviewer comments `@codemender verify` on a finding—even hours or days
   after the initial scan. Runs an exploitability check against the cached
@@ -158,6 +162,7 @@ follow the correct links for your particular environment. The setup steps are:
 Select your CI/CD platform or CLI workflow below to begin:
 
 - [**GitHub Actions**](.github/SETUP.md)
+- [**GitLab CI**](docs/user-guides/gitlab-setup.md)
 - [**Custom CI**](packages/codemender/README.md)
 
 ## Component Reference
@@ -191,9 +196,9 @@ example, `CM_TEAM_ID=""`) removes it entirely. A `team_id` that is set only in
 a repository's `.codemender/config.yaml` does not override it yet; use
 `CM_TEAM_ID` instead. See the
 [CodeMender documentation](https://docs.cloud.google.com/gemini-enterprise-agent-platform/agents/codemender/set-up-environment)
-on how to configure `team_id`, and the
-[GitHub Actions setup guide](.github/SETUP.md#telemetry) for a workflow
-example.
+on how to configure `team_id`. For platform-specific instructions, see the
+[GitHub Actions setup guide](.github/SETUP.md#telemetry) or the
+[GitLab CI setup guide](docs/user-guides/gitlab-setup.md#telemetry).
 
 ## Security & Terms of Service
 
