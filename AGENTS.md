@@ -1,7 +1,9 @@
-# Agent Instructions: `ai-security` Monorepo
+# Agent Instructions: `ai-security`
 
-This repository is a monorepo of independent toolkits. Read this file first,
-then the `AGENTS.md` of the toolkit you are working in.
+This repository hosts the Google Cloud AI Security suite of toolkits. Although
+the toolkits are distributed together in one repository, each toolkit is
+developed and maintained independently in its own subdirectory. Read this file
+first, then the `AGENTS.md` of the toolkit you are working in.
 
 ## Layout
 
@@ -26,10 +28,9 @@ then the `AGENTS.md` of the toolkit you are working in.
 ## GitHub Actions
 
 - GitHub only runs workflows from the root `.github/workflows/`. A toolkit's
-  root workflows (for example `codemender-cicd-*.yml`) are monorepo-adapted
-  copies of the toolkit's own `.github/workflows/`, adding `paths:` filters and
-  a `working-directory:`. When you change the logic in one copy, update the
-  other.
+  root workflows (for example `codemender-cicd-*.yml`) are root-adapted copies
+  of the toolkit's own `.github/workflows/`, adding `paths:` filters and a
+  `working-directory:`. When you change the logic in one copy, update the other.
 - Composite actions stay inside the toolkit (for example
   `codemender/cicd/.github/actions/`) and are referenced by path.
 
