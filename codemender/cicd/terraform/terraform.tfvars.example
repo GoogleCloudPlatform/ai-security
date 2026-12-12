@@ -145,10 +145,19 @@ execution_mode = "cloud_run" # or "local"
 
 
 # ==============================================================================
-# SECTION 3: GCP WIF OIDC Trust Perimeter & Target Repositories
+# SECTION 3: Configure Repo Host
 # ==============================================================================
+# Choose the subsection(s) matching your repository hosting platform:
+# - Configure Section 3.1 for GitHub
+# - Uncomment and configure Section 3.2 for GitLab.
+# - Configure both subsections together to manage GitHub and GitLab from one apply.
+
+
+# ------------------------------------------------------------------------------
+# SECTION 3.1: GitHub Configuration
+# ------------------------------------------------------------------------------
 # Defines the GitHub identity perimeter allowed to authenticate through GCP WIF,
-# and specifies target repositories to configure.
+# target repositories to configure, and GitHub provider authentication.
 
 # Required: Scoping model for WIF authentication:
 # - "org": WIF trusts the entire organization (assertion.repository_owner == github_owner).
@@ -184,16 +193,35 @@ github_repositories = [
   "TODO"
 ]
 
+# Optional GitHub Repository Bootstrap & Provider Auth:
+# When github_repositories is non-empty, CodeMender bootstraps target repositories
+# with required GitHub Actions Secrets (CODEMENDER_WORKLOAD_IDENTITY_PROVIDER,
+# CODEMENDER_SERVICE_ACCOUNT), Labels (codemender-scan), and Variables
+# (CODEMENDER_GCP_PROJECT_ID, plus CODEMENDER_GCS_TRANSIT_BUCKET,
+# CODEMENDER_CLOUD_RUN_JOB_NAME, and CODEMENDER_GCP_REGION in cloud_run mode).
+#
+# To manage these GitHub resources, we support 2 authentication methods:
+#
+# 1. Ambient CLI / Environment (Default):
+#    Leave the variables below empty/null. The GitHub provider will automatically use:
+#    - `gh auth login` credentials from your local machine, or
+#    - GITHUB_TOKEN environment variable in CI pipelines.
+#
+# 2. Explicit Token:
+#    Provide a GitHub Personal Access Token (classic with 'repo' scope or fine-grained PAT).
+#    Overrides ambient CLI credentials when specified.
+# github_mgmt_token = null
 
-# ==============================================================================
-# SECTION 3.1: Optional GitLab CI Configuration (Cloud Run Mode Only)
-# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# SECTION 3.2: GitLab Configuration (Cloud Run Mode Only)
+# ------------------------------------------------------------------------------
 # Defines the GitLab identity perimeter allowed to authenticate through GCP WIF
 # and specifies target groups or projects to configure with CI/CD variables.
 # Requires execution_mode = "cloud_run", a regional gcp_region (not "global"),
 # and GITLAB_TOKEN exported in your shell (Owner on allowlisted groups,
 # Maintainer or Owner on allowlisted projects).
-# For GitLab-only setups, comment out the github_* variables in Section 3 above.
+# For GitLab-only setups, comment out the github_* variables in Section 3.1 above.
 
 # Optional: Uncomment to enable GitLab CI integration (Cloud Run mode only):
 # - url: HTTPS base URL for self-managed GitLab. Default: "https://gitlab.com".
@@ -213,26 +241,4 @@ github_repositories = [
 #     "TODO"
 #   ]
 # }
-
-
-# ==============================================================================
-# SECTION 4: Optional GitHub Repository Bootstrap & Provider Auth
-# ==============================================================================
-# When github_repositories is non-empty, CodeMender bootstraps target repositories
-# with required GitHub Actions Secrets (CODEMENDER_WORKLOAD_IDENTITY_PROVIDER,
-# CODEMENDER_SERVICE_ACCOUNT), Labels (codemender-scan), and Variables
-# (CODEMENDER_GCP_PROJECT_ID, plus CODEMENDER_GCS_TRANSIT_BUCKET,
-# CODEMENDER_CLOUD_RUN_JOB_NAME, and CODEMENDER_GCP_REGION in cloud_run mode).
-#
-# To manage these GitHub resources, we support 2 authentication methods:
-#
-# 1. Ambient CLI / Environment (Default):
-#    Leave the variables below empty/null. The GitHub provider will automatically use:
-#    - `gh auth login` credentials from your local machine, or
-#    - GITHUB_TOKEN environment variable in CI pipelines.
-#
-# 2. Explicit Token:
-#    Provide a GitHub Personal Access Token (classic with 'repo' scope or fine-grained PAT).
-#    Overrides ambient CLI credentials when specified.
-# github_mgmt_token = null
 

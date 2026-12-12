@@ -29,10 +29,10 @@ variable "gcp_region" {
   default     = "us-central1"
   description = "The GCP region for resource deployment."
 
-  # Governing: docs/openspec/specs/tech/components/terraform-gitlab/spec.md#req-0001
+  # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0002
   validation {
-    condition     = var.gitlab == null || (length(trimspace(var.gcp_region)) > 0 && lower(trimspace(var.gcp_region)) != "global")
-    error_message = "gcp_region must be a regional Google Cloud location (for example, 'us-central1') when gitlab is configured; 'global' and empty values are not valid."
+    condition     = var.execution_mode != "cloud_run" || (length(trimspace(var.gcp_region)) > 0 && lower(trimspace(var.gcp_region)) != "global")
+    error_message = "gcp_region must be a regional Google Cloud location (for example, 'us-central1') when execution_mode is 'cloud_run'; 'global' and empty values are not valid."
   }
 }
 

@@ -108,10 +108,6 @@ per-platform modules under `terraform/modules/<platform>/`:
        `tests/*.tftest.hcl`).
      - Optional additional platform child modules under
        `terraform/modules/<platform>/`.
-   - Legacy top-level `terraform/gha_wif/`, `terraform/wif/`, and
-     `terraform/gcp/` directories MUST NOT exist. Upgrading existing GitHub
-     deployments MUST preserve live WIF and GitHub resources in-place without
-     destroying or recreating them.
    - Child modules under `terraform/modules/*` MUST NOT declare concrete
      `provider` blocks; they MUST declare only `required_version` (`>= 1.9.0`)
      and `required_providers`. Concrete `provider` blocks MUST live only in
@@ -258,7 +254,10 @@ GitHub provider authentication variables:
      platform requires `execution_mode = "cloud_run"`.
 1. **Cloud Run Integration Variables & Child Validation:**
    - In root `terraform/variables.tf`:
-     - `var.gcp_region` MUST default to `"us-central1"`.
+     - `var.gcp_region` MUST default to `"us-central1"`. When
+       `var.execution_mode == "cloud_run"`, `var.gcp_region` MUST NOT be empty,
+       whitespace-only, or `"global"` at plan time regardless of which
+       repository host is active.
      - `var.gcs_transit_bucket_name` (`string`, `default = ""`),
        `var.cloud_run_job_name` (`string`, `default = ""`), and
        `var.cloud_run_runtime_sa_emails` (`list(string)`, `default = []`) MUST
@@ -309,6 +308,13 @@ GitHub provider authentication variables:
 - **GIVEN** `var.execution_mode = "gke"`
 - **WHEN** `terraform plan` or `terraform test` is executed
 - **THEN** Terraform fails input validation on `var.execution_mode`.
+
+#### Scenario: Rejecting `"global"` or Empty `gcp_region` in `cloud_run` Mode
+
+- **GIVEN** `var.execution_mode = "cloud_run"` and `var.gcp_region = "global"`
+  (or `""`) in root `terraform/` with any active host
+- **WHEN** `terraform plan` or `terraform test` is executed
+- **THEN** Terraform fails input validation on `var.gcp_region`.
 
 #### Scenario: Rejecting Empty `github_repositories` When `github_scope_type = "repositories"`
 
@@ -510,7 +516,8 @@ MUST bootstrap the repository labels, secrets, and mode-specific configuration
 required by the CodeMender GitHub Action across each normalized short `"repo"` name
 (and export `next_step_private_key_injection`), and
 root `terraform/terraform.tfvars.example` MUST document all configuration
-options across four structured sections:
+options across three structured sections (with per-host subsections under
+Section 3):
 
 1. **Zero GitHub API Calls When `var.github_repositories = []`:**
    - When `var.github_scope_type` is `"org"` or `"user"` and
@@ -541,28 +548,27 @@ options across four structured sections:
      `var.execution_mode == "cloud_run"` and `var.gcp_region != ""` and
      `var.gcp_region != "global"`.
 1. **Self-Documenting Root `terraform/terraform.tfvars.example`:**
-   - `terraform/terraform.tfvars.example` MUST be organized into 4 clearly
-     commented core sections (and MAY include additional platform sections
-     such as GitLab):
+   - `terraform/terraform.tfvars.example` MUST be organized into 3 clearly
+     commented sections with per-host subsections under Section 3:
      1. **Section 1: GCP Project & Identity Naming** (`gcp_project_id`,
         `gcp_region`, `gcp_service_account_id`, `gcp_wif_pool_id`,
         `gcp_wif_provider_id`).
      1. **Section 2: Execution Mode & Cloud Run Infrastructure**
-        (`execution_mode = "cloud_run"` sample with `"local"` alternative, explaining that
-        `"cloud_run"` automatically provisions `terraform/modules/gcp` and wires
-        its outputs into `terraform/modules/wif` and
-        `terraform/modules/github`, plus optional overrides and Cloud Run
-        sizing/image settings).
-     1. **Section 3: GCP WIF OIDC Trust Perimeter & Target Repositories**
-        (`github_owner`, `github_scope_type = "org" | "user" | "repositories"`,
-        explaining how `github_repositories = []` skips GitHub API calls in `"org"`/`"user"` mode,
-        and the single `github_repositories` list accepting `"repo"` or
-        `"owner/repo"`).
-     1. **Section 4: Optional GitHub Repository Bootstrap & Provider Auth**
-        (summarizing bootstrapped repository secrets, labels, and variables, and
-        documenting ambient `gh auth login` / `GITHUB_TOKEN` default auth and
-        explicit `github_mgmt_token` override alongside root `github_app_*`
-        support in `REQ-0002`).
+        (`execution_mode = "cloud_run"` sample with `"local"` alternative,
+        explaining that `"cloud_run"` automatically provisions
+        `terraform/modules/gcp` and wires its outputs into active hosts, plus
+        optional overrides and Cloud Run sizing/image settings).
+     1. **Section 3: Configure Repo Host** (introductory header instructing
+        operators to configure the subsection(s) for their repository host):
+        - **Section 3.1: GitHub Configuration:** `github_scope_type`,
+          `github_owner`, the single `github_repositories` list, a summary of
+          bootstrapped repository secrets, variables, and labels, ambient
+          `gh auth login` or `GITHUB_TOKEN` default auth, and the explicit
+          `github_mgmt_token` override alongside root `github_app_*` support
+          in [REQ-0002](#req-0002).
+        - **Section 3.2: GitLab Configuration** (optional `gitlab` object with
+          `url`, `allowed_group_ids`, and `allowed_project_ids`, plus
+          `GITLAB_TOKEN` and post-apply manual setup notes).
 
 #### Scenario: Bootstrapping Cloud Run Variables in Target Repositories
 
@@ -598,8 +604,10 @@ hermetic `terraform test` suites:
      1. GitHub App provider authentication activation
         when `github_app_id`, `github_app_installation_id`, and
         `github_app_pem_file` are provided.
-     1. Zero-host plan failure when no repository platform is configured, and
-        multi-host root composition with GitHub and GitLab active together.
+     1. Zero-host plan failure when no repository platform is configured,
+        rejection of `"global"` or empty `gcp_region` in `cloud_run` mode for
+        any active host, and multi-host root composition with GitHub and GitLab
+        active together.
    - `terraform/tests/root_gcp_test.tftest.hcl` (excluded in local-mode
      distribution stripping alongside `terraform/modules/gcp/`,
      `terraform/gcp.tf`, and `terraform/gcp_override.tf`) MUST pass

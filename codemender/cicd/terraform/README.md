@@ -8,8 +8,7 @@ scoped Google Cloud service accounts, optionally sets up the Cloud Run scanner
 and temporary storage bucket, and configures GitHub or GitLab CI settings.
 
 - **Specifications:**
-  [Terraform Component Specification](../docs/openspec/specs/tech/components/terraform/spec.md),
-  [Terraform (GitLab) Component Specification](../docs/openspec/specs/tech/components/terraform-gitlab/spec.md), and
+  [Terraform Component Specification](../docs/openspec/specs/tech/components/terraform/spec.md) and
   [Security and Trust Zones](../docs/openspec/specs/tech/systems/security-and-trust-zones/design.md).
 - **Execution Environment Guides:**
   - [Google Cloud Run Jobs + GCS Cache (`gs://`)](../docs/user-guides/cloud-run.md)
@@ -171,7 +170,7 @@ and update the Cloud Run Job on branch pushes.
 | Name | Type | Default | Required | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `gcp_project_id` | `string` | (none) | Yes | The GCP Project ID where resources will be deployed and Vertex AI / Cloud Run Jobs reside. |
-| `gcp_region` | `string` | `"us-central1"` | No | The GCP region for resource deployment. |
+| `gcp_region` | `string` | `"us-central1"` | No | The GCP region for resource deployment (must be a non-empty regional location, not `"global"`, when `execution_mode` is `"cloud_run"`). |
 | `gcp_service_account_id` | `string` | `"codemender-wif-sa"` | No | ID of the dedicated Service Account to create for CodeMender WIF authentication in GCP. |
 | `gcp_wif_pool_id` | `string` | `"codemender-wif-pool"` | No | ID of the Workload Identity Pool to create in GCP. |
 | `gcp_wif_provider_id` | `string` | `"codemender-wif-provider"` | No | ID of the Workload Identity Provider to create in GCP. |

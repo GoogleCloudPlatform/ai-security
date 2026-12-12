@@ -57,7 +57,7 @@ non-Merge-Request pipelines, and per-project Cloud Run multi-tenancy in V1.
     ([Terraform Decision 6](../terraform/design.md#decision-6)) with zero
     duplicated root plumbing.
   - **Self-contained validation:** Keeping GitLab inputs inside `var.gitlab`
-    isolates validation in one block on Terraform `>= 1.9.0`, while fixed
+    keeps GitLab input validation in one place, while fixed
     `codemender-gitlab-wif-*` prefixes avoid collisions with other hosts.
   - **Safe provider wiring:** Setting `base_url` keeps self-managed tokens off
     `gitlab.com`, and `early_auth_check = false` alongside an inactive-only

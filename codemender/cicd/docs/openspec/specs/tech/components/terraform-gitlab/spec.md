@@ -41,8 +41,10 @@ Extending [Terraform Cloud Run mode](../terraform/spec.md#req-0004) for
    [Terraform REQ-0001](../terraform/spec.md#req-0001) and
    [REQ-0002](../terraform/spec.md#req-0002)). Whenever `gitlab` is
    configured (standalone or alongside another host), `local` execution mode
-   and `'global'` region MUST be rejected at plan time, and GitLab input
-   validation MUST run.
+   MUST be rejected at plan time, GitLab input validation MUST run, and the
+   regional `gcp_region` check from
+   [Terraform REQ-0002](../terraform/spec.md#req-0002) applies (rejecting
+   empty values and `'global'`).
 1. **GitLab-specific default names:** Default names for GitLab's sign-in
    pool, provider, and coordinator account MUST use a GitLab-specific prefix
    (`codemender-gitlab-wif-*`) so they never collide with other enabled hosts.

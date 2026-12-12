@@ -293,7 +293,7 @@ and the [Security and Trust Zones System Design](../../systems/security-and-trus
   authenticate via a GitHub App installation (`app_auth`), token-based
   automation (`github_mgmt_token`), and local interactive developer workflows
   (`gh auth login` or `GITHUB_TOKEN` environment variable, documented alongside
-  `github_mgmt_token` in Section 4 of `terraform/terraform.tfvars.example`)
+  `github_mgmt_token` in Section 3.1 of `terraform/terraform.tfvars.example`)
   without requiring code edits to `provider.tf`. When GitHub is not
   configured, `provider "github"` sets `owner = null`, `token = ""`
   (suppressing direct `GITHUB_TOKEN` fallback), and omits `app_auth` so
@@ -316,9 +316,10 @@ and the [Security and Trust Zones System Design](../../systems/security-and-trus
     `local.enabled_hosts`), and configure every new platform via
     one nullable object variable defaulting to `null` (such as `gitlab`).
   - Build a var-only `local.enabled_hosts` set (`["github"]`, `["gitlab"]`,
-    both, or `[]`). Use stateless root variable `validation` blocks
-    (`>= 1.9.0`) to reject zero enabled hosts and enforce the strictest active
-    `var.execution_mode`.
+    both, or `[]`). Use stateless root variable `validation` blocks to reject
+    zero enabled hosts, enforce the strictest active `var.execution_mode`, and
+    require a regional `var.gcp_region` whenever
+    `var.execution_mode == "cloud_run"`.
   - Gate each platform child module under `terraform/modules/<platform>/` with
     `count`, and run `module "wif"` with `for_each = local.enabled_hosts`.
     Resolve per-host OIDC outputs inside module arguments (never in

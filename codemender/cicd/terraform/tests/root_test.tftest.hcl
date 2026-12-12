@@ -179,6 +179,55 @@ run "gitlab_rejects_global_region" {
   ]
 }
 
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0002
+run "cloud_run_github_rejects_global_region" {
+  command = plan
+
+  variables {
+    execution_mode              = "cloud_run"
+    gcp_region                  = "global"
+    gcs_transit_bucket_name     = "cm-transit-bucket"
+    cloud_run_job_name          = "codemender-runner"
+    cloud_run_runtime_sa_emails = ["codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"]
+  }
+
+  expect_failures = [
+    var.gcp_region,
+  ]
+}
+
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0002
+run "cloud_run_github_rejects_empty_region" {
+  command = plan
+
+  variables {
+    execution_mode              = "cloud_run"
+    gcp_region                  = "   "
+    gcs_transit_bucket_name     = "cm-transit-bucket"
+    cloud_run_job_name          = "codemender-runner"
+    cloud_run_runtime_sa_emails = ["codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"]
+  }
+
+  expect_failures = [
+    var.gcp_region,
+  ]
+}
+
+# Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0002
+run "local_mode_github_allows_global_region" {
+  command = plan
+
+  variables {
+    execution_mode = "local"
+    gcp_region     = "global"
+  }
+
+  assert {
+    condition     = output.execution_mode == "local"
+    error_message = "Expected local mode to allow gcp_region = 'global'."
+  }
+}
+
 run "gitlab_rejects_non_https_url" {
   command = plan
 
