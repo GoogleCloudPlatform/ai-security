@@ -26,10 +26,13 @@ For architecture specifications, see
 3. **Dual-SA Isolation Boundary
    ([Security and Trust Zones Decision 3](../openspec/specs/tech/systems/security-and-trust-zones/design.md#decision-3-mode-switched-least-privilege-gcp-wif-local-single-sa-vs-cloud_run-coordinatorworker-dual-sa-split)):**
    - **WIF Caller SA (`codemender-wif-sa` for GitHub,
-     `codemender-gitlab-wif-sa` for GitLab):** Granted only
-     `roles/run.developer`, `roles/storage.objectUser` on the transit bucket,
-     and `roles/iam.serviceAccountUser` (`actAs`) on the Cloud Run runtime
-     service account (`codemender-runner-sa`).
+     `codemender-gitlab-wif-sa` for GitLab):** Granted job-scoped
+     `roles/run.jobsExecutorWithOverrides` on the target Cloud Run Job,
+     project-level `roles/run.viewer` (for execution/operation polling),
+     `roles/storage.objectUser` on the transit bucket, and
+     `roles/iam.serviceAccountUser` (`actAs`) scoped strictly to the Cloud Run
+     runtime service account (`codemender-runner-sa`) for container overrides
+     (zero `roles/run.developer`).
    - **Cloud Run Runtime SA (`codemender-runner-sa`):**
      Attached to the isolated Cloud Run Job container (`codemender-runner`);
      granted `roles/aiplatform.user`, `roles/logging.logWriter`, and
@@ -114,10 +117,14 @@ or `packages/launcher/`) change on `main`, complete the following two steps:
   Identity Pool and OIDC Provider trusting your CI platform's OIDC issuer, bind
   `roles/iam.workloadIdentityUser` to the WIF caller service account, and grant
   it:
-  - `roles/run.developer` (to trigger and monitor Cloud Run Job executions),
+  - job-scoped `roles/run.jobsExecutorWithOverrides` on the target Cloud Run Job
+    (to trigger executions with container overrides and cancel executions),
+  - project-level `roles/run.viewer` (to poll Cloud Run execution and
+    long-running operation status),
   - `roles/storage.objectUser` on the GCS transit bucket, and
-  - `roles/iam.serviceAccountUser` (`iam.serviceAccounts.actAs`) on the Cloud
-    Run runtime service account (`codemender-runner-sa`).
+  - `roles/iam.serviceAccountUser` (`iam.serviceAccounts.actAs`) scoped strictly
+    to the Cloud Run runtime service account (`codemender-runner-sa`) for
+    per-run container overrides.
 - **Cloud Run Runtime Service Account (`codemender-runner-sa`):** Create a
   dedicated runtime service account for the `codemender-runner` Cloud Run Job
   and grant it `roles/aiplatform.user`, `roles/logging.logWriter`, and

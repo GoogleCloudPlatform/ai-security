@@ -62,9 +62,11 @@ Governed by `var.execution_mode` (`"local"` or `"cloud_run"`):
    (via the Cloud Run v2 Jobs API with `--cache-uri` and `--task-id` container overrides), and downloads the resulting
    execution receipt and SARIF/patch artifacts. In this mode, the Zone 1 WIF
    `CoordinatorSa` (`codemender-wif-sa`) receives bucket-scoped
-   `roles/storage.objectUser` plus job-scoped `roles/run.jobsExecutorWithOverrides`
-   and `roles/run.viewer`—with zero `roles/aiplatform.user`, zero
-   `roles/run.developer`, and zero `roles/iam.serviceAccountUser` (`actAs`)—while
+   `roles/storage.objectUser`, job-scoped `roles/run.jobsExecutorWithOverrides`,
+   project-level `roles/run.viewer` (for operation polling), and
+   `roles/iam.serviceAccountUser` (`actAs`) scoped strictly to `WorkerSa` for
+   per-run container overrides—with zero `roles/aiplatform.user` and zero
+   `roles/run.developer`—while
    the dedicated Zone 2 Cloud Run `WorkerSa` receives `roles/aiplatform.user`,
    `roles/logging.logWriter`, and write-once `roles/storage.objectCreator` plus
    `roles/storage.objectViewer` in accordance with
@@ -389,7 +391,7 @@ orchestrators (such as GitHub Actions or GitLab CI) to stage repository
 snapshots to GCS, trigger and poll Cloud Run Job
 executions, and read back receipts—enforcing strict Zone 1 (`CoordinatorSa`)
 versus Zone 2 (`WorkerSa`) identity separation without creating custom roles or granting
-direct Vertex AI or `actAs` access to the WIF caller identity, per
+direct Vertex AI or `roles/run.developer` access to the WIF caller identity, per
 [Security and Trust Zones REQ-0004](../../systems/security-and-trust-zones/spec.md#req-0004)
 and [REQ-0005](../../systems/security-and-trust-zones/spec.md#req-0005):
 
@@ -402,12 +404,14 @@ and [REQ-0005](../../systems/security-and-trust-zones/spec.md#req-0005):
      Build, Cloud Storage, and `aiplatform.googleapis.com`).
 1. **Zone 1 `CoordinatorSa` Least-Privilege IAM (`terraform/modules/wif`, default `codemender-wif-sa`):**
    - MUST NOT grant `roles/aiplatform.user` to the WIF coordinator Service Account.
-   - MUST grant `roles/run.jobsExecutorWithOverrides` (to execute the job with
-     `--cache-uri` and `--task-id` container argument overrides) and
-     `roles/run.viewer` (to poll execution status and cancel timed-out or
-     aborted executions) scoped to the target Cloud Run Job, and MUST NOT
-     grant `roles/run.developer` or `roles/iam.serviceAccountUser`
-     (`iam.serviceAccounts.actAs`) on `WorkerSa`.
+   - MUST grant `roles/run.jobsExecutorWithOverrides` scoped to the target Cloud
+     Run Job (to execute the job with `--cache-uri` and `--task-id` container
+     overrides and cancel timed-out or aborted executions), project-level
+     `roles/run.viewer` (to poll execution and long-running operation status,
+     since `run.operations.get` is evaluated at project scope), and
+     `roles/iam.serviceAccountUser` (`iam.serviceAccounts.actAs`) scoped
+     strictly to `var.cloud_run_runtime_sa_emails` (`WorkerSa`) for per-run
+     container overrides, and MUST NOT grant `roles/run.developer`.
    - MUST grant `roles/storage.objectUser` scoped strictly to the GCS transit
      bucket (`var.gcs_transit_bucket_name`).
 1. **Zone 2 `WorkerSa` Runtime Isolation (`terraform/modules/gcp`, default `<resource_prefix>-runner-sa`):**
@@ -421,17 +425,20 @@ and [REQ-0005](../../systems/security-and-trust-zones/spec.md#req-0005):
      (omitting `roles/storage.objectUser` overwrite/delete privileges; see
      [ArtifactCache REQ-0005](../artifact-cache/spec.md#req-0005)).
 
-#### Scenario: Cloud Run Mode Isolates CoordinatorSa From WorkerSa Without `actAs` or `run.developer`
+#### Scenario: Cloud Run Mode Isolates CoordinatorSa From WorkerSa Without `run.developer`
 
-- **GIVEN** `var.execution_mode = "cloud_run"` and
-  `var.gcs_transit_bucket_name = "cm-transit-bucket"`
+- **GIVEN** `var.execution_mode = "cloud_run"`,
+  `var.gcs_transit_bucket_name = "cm-transit-bucket"`,
+  `var.cloud_run_job_name = "codemender-runner"`, and
+  `var.cloud_run_job_location = "us-central1"`
 - **WHEN** `terraform plan` is executed across `module.wif` and `module.gcp`
 - **THEN** `module.wif` enables `run.googleapis.com` and
   `storage.googleapis.com` without `aiplatform.googleapis.com`, grants
-  `CoordinatorSa` (`codemender-wif-sa`) `roles/run.jobsExecutorWithOverrides`,
-  `roles/run.viewer`, and transit-bucket `roles/storage.objectUser`, and plans
-  zero `roles/aiplatform.user`, zero `roles/run.developer`, and zero
-  `roles/iam.serviceAccountUser` (`actAs`) bindings on `CoordinatorSa`
+  `CoordinatorSa` (`codemender-wif-sa`) job-scoped
+  `roles/run.jobsExecutorWithOverrides`, project-level `roles/run.viewer`,
+  transit-bucket `roles/storage.objectUser`, and `WorkerSa`-scoped
+  `roles/iam.serviceAccountUser`, and plans zero `roles/aiplatform.user` and
+  zero `roles/run.developer` bindings on `CoordinatorSa`
 - **AND** `module.gcp` binds the Cloud Run v2 Job to the dedicated `WorkerSa`
   with `roles/aiplatform.user`, `roles/logging.logWriter`, and transit-bucket
   `roles/storage.objectCreator` + `roles/storage.objectViewer`.
@@ -628,10 +635,11 @@ hermetic `terraform test` suites:
         principal subpath binding, and zero Cloud Run/GCS bindings).
      1. `execution_mode = "cloud_run"` (verifying `run.googleapis.com` and
         `storage.googleapis.com` enabled, `roles/aiplatform.user` omitted on
-        `CoordinatorSa`, job-scoped `roles/run.jobsExecutorWithOverrides` +
-        `roles/run.viewer` and GCS transit bucket `roles/storage.objectUser`
-        bindings with zero `roles/run.developer` or `actAs` bindings per
-        [REQ-0004](#req-0004)).
+        `CoordinatorSa`, job-scoped `roles/run.jobsExecutorWithOverrides`,
+        project-level `roles/run.viewer`, GCS transit bucket
+        `roles/storage.objectUser`, and `WorkerSa`-scoped
+        `roles/iam.serviceAccountUser` bindings with zero `roles/run.developer`
+        per [REQ-0004](#req-0004)).
      1. Multiple principal subpaths (`wif_principal_subpaths` creating one
         `roles/iam.workloadIdentityUser` binding per subpath).
      1. Validation failures (`expect_failures = [var.gcs_transit_bucket_name]`
