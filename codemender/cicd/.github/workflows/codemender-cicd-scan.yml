@@ -133,7 +133,10 @@ jobs:
       # Mode 2: Local Docker execution (alternative)
       # Uncomment (and comment out Mode 1 above) to run locally on the Actions
       # runner VM under gVisor, using the image published by
-      # codemender-cicd-build-image.yml.
+      # codemender-cicd-build-image-upstream.yml. Copy that workflow next to this
+      # one; it builds from upstream source and publishes
+      # ghcr.io/<owner>/<repo>/codemender-runner:latest, the default
+      # runner_image below.
       # TODO: If using Local Docker mode, pin @main below the same way and
       # ensure CODEMENDER_RUNNER_IMAGE (or your repo-scoped GHCR image) exists.
       # - uses: GoogleCloudPlatform/ai-security/codemender/cicd/.github/actions/codemender-local@main

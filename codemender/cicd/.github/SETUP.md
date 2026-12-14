@@ -181,7 +181,11 @@ directly into `.github/workflows/codemender.yml` (or
 
 > [!NOTE]
 > Only copy the consumer workflow templates (`workflows/codemender-cicd-scan.yml`
-> and, for Local Docker mode, `workflows/codemender-cicd-build-image.yml`). Do
+> and, for Local Docker mode,
+> [`workflows/codemender-cicd-build-image-upstream.yml`](workflows/codemender-cicd-build-image-upstream.yml),
+> which builds the runner image from upstream source and publishes the
+> `ghcr.io/<owner>/<repo>/codemender-runner` image that the scan workflow uses
+> by default). Do
 > **not** copy `codemender/cicd/.github/actions/*` or `packages/`; the workflow
 > references them remotely.
 
