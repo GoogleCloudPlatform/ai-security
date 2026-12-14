@@ -1775,6 +1775,93 @@ class TestLocalDockerRunIsolatedHardening(unittest.TestCase):
     self.assertNotIn("sshCommand", captured.get("git_config", ""))
     self.assertIn("repositoryformatversion = 0", captured.get("git_config", ""))
 
+  def test_run_isolated_excludes_sensitive_paths_for_symlinked_and_relative_src(
+      self,
+  ):
+    launcher = LocalDockerLauncher(image="cm:test")
+    captured: dict = {}
+
+    def _fake_run(argv, **kwargs):
+      del kwargs
+      for flag in argv:
+        if flag.endswith(":/workspace"):
+          staged_ws = flag[: -len(":/workspace")]
+          captured["hooks_exists"] = os.path.exists(
+              os.path.join(staged_ws, ".git", "hooks")
+          )
+          captured["alternates_exists"] = os.path.exists(
+              os.path.join(staged_ws, ".git", "objects", "info", "alternates")
+          )
+          captured["policy_exists"] = os.path.exists(
+              os.path.join(staged_ws, ".codemender", "command_policy.yaml")
+          )
+          captured["readme_exists"] = os.path.isfile(
+              os.path.join(staged_ws, "README.md")
+          )
+      return MagicMock(returncode=0, stdout=b"")
+
+    with tempfile.TemporaryDirectory() as tmp:
+      real_parent = os.path.join(tmp, "real_parent")
+      ws = os.path.join(real_parent, "ws")
+      os.makedirs(os.path.join(ws, ".git", "hooks"))
+      os.makedirs(os.path.join(ws, ".git", "objects", "info"))
+      os.makedirs(os.path.join(ws, ".codemender"))
+      with open(
+          os.path.join(ws, ".git", "hooks", "post-checkout"),
+          "w",
+          encoding="utf-8",
+      ) as f:
+        f.write("#!/bin/sh\necho pwned\n")
+      with open(
+          os.path.join(ws, ".git", "objects", "info", "alternates"),
+          "w",
+          encoding="utf-8",
+      ) as f:
+        f.write("/etc/passwd\n")
+      with open(
+          os.path.join(ws, ".codemender", "command_policy.yaml"),
+          "w",
+          encoding="utf-8",
+      ) as f:
+        f.write("allow: ['*']\n")
+      with open(os.path.join(ws, "README.md"), "w", encoding="utf-8") as f:
+        f.write("hello\n")
+
+      # Symlinked parent directory (like /var/folders -> /private/var/folders on macOS)
+      link_parent = os.path.join(tmp, "link_parent")
+      os.symlink(real_parent, link_parent)
+      symlinked_ws = os.path.join(link_parent, "ws")
+
+      # Relative path through the symlinked parent
+      rel_ws = os.path.relpath(symlinked_ws, os.getcwd())
+
+      for idx, candidate in enumerate((symlinked_ws, rel_ws)):
+        captured.clear()
+        task = ParallelTask(key=f"t-unresolved-{idx}", command="fix", args=())
+        with patch(
+            "launcher.local.local_docker.subprocess.run", side_effect=_fake_run
+        ):
+          res = launcher.run_isolated(
+              task, src_workspace=candidate, temp_root=tmp
+          )
+        self.assertTrue(res.ok, msg=f"Failed for {candidate!r}: {res.error}")
+        self.assertFalse(
+            captured.get("hooks_exists", True),
+            msg=f".git/hooks leaked for {candidate!r}",
+        )
+        self.assertFalse(
+            captured.get("alternates_exists", True),
+            msg=f".git/objects/info/alternates leaked for {candidate!r}",
+        )
+        self.assertFalse(
+            captured.get("policy_exists", True),
+            msg=f".codemender/command_policy.yaml leaked for {candidate!r}",
+        )
+        self.assertTrue(
+            captured.get("readme_exists", False),
+            msg=f"README.md missing for {candidate!r}",
+        )
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -662,7 +662,7 @@ class LocalDockerLauncher(Launcher):
           return ignored
 
         shutil.copytree(
-            src_workspace,
+            src_root,
             workspace_dir,
             symlinks=True,
             ignore=_isolated_copy_ignore,
