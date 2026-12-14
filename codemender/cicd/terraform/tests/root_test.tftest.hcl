@@ -162,12 +162,13 @@ run "gitlab_rejects_global_region" {
   command = plan
 
   variables {
-    github_owner            = ""
-    github_repositories     = []
-    execution_mode          = "cloud_run"
-    gcp_region              = "global"
-    gcs_transit_bucket_name = "cm-transit-bucket"
-    cloud_run_job_name      = "codemender-runner"
+    github_owner                = ""
+    github_repositories         = []
+    execution_mode              = "cloud_run"
+    gcp_region                  = "global"
+    gcs_transit_bucket_name     = "cm-transit-bucket"
+    cloud_run_job_name          = "codemender-runner"
+    cloud_run_runtime_sa_emails = ["codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"]
     gitlab = {
       allowed_group_ids = ["42"]
     }
@@ -183,10 +184,11 @@ run "cloud_run_github_rejects_global_region" {
   command = plan
 
   variables {
-    execution_mode          = "cloud_run"
-    gcp_region              = "global"
-    gcs_transit_bucket_name = "cm-transit-bucket"
-    cloud_run_job_name      = "codemender-runner"
+    execution_mode              = "cloud_run"
+    gcp_region                  = "global"
+    gcs_transit_bucket_name     = "cm-transit-bucket"
+    cloud_run_job_name          = "codemender-runner"
+    cloud_run_runtime_sa_emails = ["codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"]
   }
 
   expect_failures = [
@@ -199,10 +201,11 @@ run "cloud_run_github_rejects_empty_region" {
   command = plan
 
   variables {
-    execution_mode          = "cloud_run"
-    gcp_region              = "   "
-    gcs_transit_bucket_name = "cm-transit-bucket"
-    cloud_run_job_name      = "codemender-runner"
+    execution_mode              = "cloud_run"
+    gcp_region                  = "   "
+    gcs_transit_bucket_name     = "cm-transit-bucket"
+    cloud_run_job_name          = "codemender-runner"
+    cloud_run_runtime_sa_emails = ["codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"]
   }
 
   expect_failures = [
@@ -229,11 +232,12 @@ run "gitlab_rejects_non_https_url" {
   command = plan
 
   variables {
-    github_owner            = ""
-    github_repositories     = []
-    execution_mode          = "cloud_run"
-    gcs_transit_bucket_name = "cm-transit-bucket"
-    cloud_run_job_name      = "codemender-runner"
+    github_owner                = ""
+    github_repositories         = []
+    execution_mode              = "cloud_run"
+    gcs_transit_bucket_name     = "cm-transit-bucket"
+    cloud_run_job_name          = "codemender-runner"
+    cloud_run_runtime_sa_emails = ["codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"]
     gitlab = {
       url               = "http://gitlab.example.com"
       allowed_group_ids = ["42"]
@@ -249,12 +253,13 @@ run "gitlab_rejects_empty_allowlists" {
   command = plan
 
   variables {
-    github_owner            = ""
-    github_repositories     = []
-    execution_mode          = "cloud_run"
-    gcs_transit_bucket_name = "cm-transit-bucket"
-    cloud_run_job_name      = "codemender-runner"
-    gitlab                  = {}
+    github_owner                = ""
+    github_repositories         = []
+    execution_mode              = "cloud_run"
+    gcs_transit_bucket_name     = "cm-transit-bucket"
+    cloud_run_job_name          = "codemender-runner"
+    cloud_run_runtime_sa_emails = ["codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"]
+    gitlab                      = {}
   }
 
   expect_failures = [
@@ -266,11 +271,12 @@ run "gitlab_rejects_non_numeric_id" {
   command = plan
 
   variables {
-    github_owner            = ""
-    github_repositories     = []
-    execution_mode          = "cloud_run"
-    gcs_transit_bucket_name = "cm-transit-bucket"
-    cloud_run_job_name      = "codemender-runner"
+    github_owner                = ""
+    github_repositories         = []
+    execution_mode              = "cloud_run"
+    gcs_transit_bucket_name     = "cm-transit-bucket"
+    cloud_run_job_name          = "codemender-runner"
+    cloud_run_runtime_sa_emails = ["codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"]
     gitlab = {
       allowed_project_ids = ["group/project"]
     }
@@ -285,14 +291,15 @@ run "gitlab_only_cloud_run_mode" {
   command = plan
 
   variables {
-    github_owner               = ""
-    github_repositories        = []
-    execution_mode             = "cloud_run"
-    gcs_transit_bucket_name    = "cm-transit-bucket"
-    cloud_run_job_name         = "codemender-runner"
-    github_app_id              = "123"
-    github_app_installation_id = "456"
-    github_app_pem_file        = "UNUSED_PEM"
+    github_owner                = ""
+    github_repositories         = []
+    execution_mode              = "cloud_run"
+    gcs_transit_bucket_name     = "cm-transit-bucket"
+    cloud_run_job_name          = "codemender-runner"
+    cloud_run_runtime_sa_emails = ["codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"]
+    github_app_id               = "123"
+    github_app_installation_id  = "456"
+    github_app_pem_file         = "UNUSED_PEM"
     gitlab = {
       url                 = "https://gitlab.example.com/"
       allowed_group_ids   = ["42"]
@@ -356,11 +363,12 @@ run "multi_host_github_and_gitlab_cloud_run_mode" {
   command = plan
 
   variables {
-    github_owner            = "test-org"
-    github_repositories     = ["repo-a"]
-    execution_mode          = "cloud_run"
-    gcs_transit_bucket_name = "cm-transit-bucket"
-    cloud_run_job_name      = "codemender-runner"
+    github_owner                = "test-org"
+    github_repositories         = ["repo-a"]
+    execution_mode              = "cloud_run"
+    gcs_transit_bucket_name     = "cm-transit-bucket"
+    cloud_run_job_name          = "codemender-runner"
+    cloud_run_runtime_sa_emails = ["codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"]
     gitlab = {
       allowed_group_ids   = ["42"]
       allowed_project_ids = ["108"]

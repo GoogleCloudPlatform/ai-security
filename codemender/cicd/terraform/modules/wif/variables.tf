@@ -87,6 +87,12 @@ variable "cloud_run_job_location" {
   }
 }
 
+variable "cloud_run_runtime_sa_emails" {
+  type        = list(string)
+  default     = []
+  description = "List of Cloud Run Job runtime Service Account email addresses (e.g. runner_service_account_email from terraform/modules/gcp) that the WIF Service Account is authorized to actAs (roles/iam.serviceAccountUser) when invoking jobs with container overrides in 'cloud_run' mode."
+}
+
 # --- Repo-Host-Agnostic Workload Identity Federation (WIF) Inputs ---
 
 variable "oidc_issuer_uri" {

@@ -128,6 +128,11 @@ run "cloud_run_mode_composition" {
     condition     = length(module.wif["github"].google_project_iam_member.cloud_run_viewer) == 1 && module.wif["github"].google_project_iam_member.cloud_run_viewer[0].role == "roles/run.viewer"
     error_message = "Expected module.wif[\"github\"] to bind project-level roles/run.viewer for Cloud Run operation polling."
   }
+
+  assert {
+    condition     = length(module.wif["github"].google_service_account_iam_member.cloud_run_runtime_sa_act_as) == 1 && alltrue([for b in module.wif["github"].google_service_account_iam_member.cloud_run_runtime_sa_act_as : b.role == "roles/iam.serviceAccountUser"])
+    error_message = "Expected module.wif[\"github\"] to bind roles/iam.serviceAccountUser on the provisioned Cloud Run runtime SA."
+  }
 }
 
 run "cloud_run_mode_cloudbuild_trigger_auto_derives_github_repo_uri" {

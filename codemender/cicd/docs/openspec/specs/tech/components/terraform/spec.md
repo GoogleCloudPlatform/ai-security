@@ -258,8 +258,9 @@ GitHub provider authentication variables:
        `var.execution_mode == "cloud_run"`, `var.gcp_region` MUST NOT be empty,
        whitespace-only, or `"global"` at plan time regardless of which
        repository host is active.
-     - `var.gcs_transit_bucket_name` (`string`, `default = ""`) and
-       `var.cloud_run_job_name` (`string`, `default = ""`) MUST
+     - `var.gcs_transit_bucket_name` (`string`, `default = ""`),
+       `var.cloud_run_job_name` (`string`, `default = ""`), and
+       `var.cloud_run_runtime_sa_emails` (`list(string)`, `default = []`) MUST
        be optional overrides so operators running `execution_mode = "cloud_run"`
        from root `terraform/` do not have to set them manually in
        `terraform.tfvars` when `module.gcp` is present.
@@ -269,6 +270,8 @@ GitHub provider authentication variables:
        `var.cloud_run_job_location` (`string`, `default = ""`) MUST each
        validate that when `var.execution_mode == "cloud_run"`, the value is
        non-empty (after trimming whitespace).
+     - `var.cloud_run_runtime_sa_emails` (`list(string)`, `default = []`) MUST
+       be defined for Cloud Run runtime SA `actAs` authorization.
    - In child `terraform/modules/github/variables.tf`:
      - `var.gcs_transit_bucket_name` (`string`, `default = ""`) MUST validate
        that when `var.execution_mode == "cloud_run"`,
@@ -360,7 +363,8 @@ runners executing `cm-runner` locally (`LocalDockerLauncher`) against Vertex AI:
 1. **Absence of Cloud Run & GCS Bindings:**
    - MUST NOT create Cloud Run IAM bindings (`roles/run.jobsExecutorWithOverrides`, `roles/run.viewer`).
    - MUST NOT create the GCS transit bucket IAM binding.
-   - MUST NOT create `roles/iam.serviceAccountUser` (`actAs`) bindings.
+   - MUST NOT create `roles/iam.serviceAccountUser` (`actAs`) bindings on
+     `var.cloud_run_runtime_sa_emails`.
 
 #### Scenario: Local Mode Enables Vertex AI and Omits Cloud Run / GCS Permissions
 
@@ -496,10 +500,12 @@ Cloud Run files cleanly without leaving dangling references:
 - **GIVEN** an operator configures root `terraform/` with
   `gcp_project_id = "test-project"`, `github_owner = "test-org"`, and
   `execution_mode = "cloud_run"` (without manually specifying
-  `gcs_transit_bucket_name` or `cloud_run_job_name`)
+  `gcs_transit_bucket_name`, `cloud_run_job_name`, or
+  `cloud_run_runtime_sa_emails`)
 - **WHEN** `terraform plan` is executed in `terraform/`
 - **THEN** `module.gcp` is planned and its outputs
-  (`reports_bucket_name` and `runner_job_name`) are automatically wired into `module.wif`
+  (`reports_bucket_name`, `runner_job_name`, and
+  `[runner_service_account_email]`) are automatically wired into `module.wif`
   and `module.github`, while `module.github` OIDC scoping outputs are wired
   into `module.wif` and `module.wif` identity outputs are wired into
   `module.github` with zero circular dependencies.

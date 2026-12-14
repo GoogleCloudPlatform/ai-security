@@ -101,6 +101,11 @@ run "default_local_mode_wif_resources" {
     condition     = length(google_storage_bucket_iam_member.transit_bucket_access) == 0
     error_message = "Transit bucket IAM binding must not be created in local mode."
   }
+
+  assert {
+    condition     = length(google_service_account_iam_member.cloud_run_runtime_sa_act_as) == 0
+    error_message = "Cloud Run runtime SA actAs bindings must not be created in local mode."
+  }
 }
 
 run "cloud_run_execution_mode_iam" {
@@ -116,10 +121,11 @@ run "cloud_run_execution_mode_iam" {
   }
 
   variables {
-    execution_mode          = "cloud_run"
-    gcs_transit_bucket_name = "cm-transit-bucket"
-    cloud_run_job_name      = "codemender-runner"
-    cloud_run_job_location  = "us-central1"
+    execution_mode              = "cloud_run"
+    gcs_transit_bucket_name     = "cm-transit-bucket"
+    cloud_run_job_name          = "codemender-runner"
+    cloud_run_job_location      = "us-central1"
+    cloud_run_runtime_sa_emails = ["codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"]
   }
 
   assert {
@@ -160,6 +166,11 @@ run "cloud_run_execution_mode_iam" {
   assert {
     condition     = length(google_storage_bucket_iam_member.transit_bucket_access) == 1 && google_storage_bucket_iam_member.transit_bucket_access[0].bucket == "cm-transit-bucket" && google_storage_bucket_iam_member.transit_bucket_access[0].role == "roles/storage.objectUser"
     error_message = "WIF Service Account must be granted roles/storage.objectUser on the GCS transit bucket."
+  }
+
+  assert {
+    condition     = length(google_service_account_iam_member.cloud_run_runtime_sa_act_as) == 1 && alltrue([for b in google_service_account_iam_member.cloud_run_runtime_sa_act_as : b.role == "roles/iam.serviceAccountUser"])
+    error_message = "WIF Service Account must be granted roles/iam.serviceAccountUser on the Cloud Run runtime Service Account."
   }
 }
 

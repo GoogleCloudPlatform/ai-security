@@ -67,9 +67,10 @@ modules:
    and deploys the `codemender-runner` Cloud Run Job with a dedicated runtime
    service account (`codemender-runner-sa`).
    - **Automatic wiring ([`gcp_override.tf`](gcp_override.tf)):**
-     In `"cloud_run"` mode, Terraform automatically passes the transit bucket
-     and Cloud Run job name into each active host's WIF and platform modules
-     unless you override `gcs_transit_bucket_name` or `cloud_run_job_name`.
+     In `"cloud_run"` mode, Terraform automatically passes the transit bucket,
+     Cloud Run job name, and runtime service account into each active host's WIF
+     and platform modules unless you override `gcs_transit_bucket_name`,
+     `cloud_run_job_name`, or `cloud_run_runtime_sa_emails`.
 
 ### Execution Modes
 
@@ -79,7 +80,7 @@ are provisioned:
 | Feature / Resource | `execution_mode = "cloud_run"` (Recommended in `terraform.tfvars.example`) | `execution_mode = "local"` (Default in `variables.tf`) |
 | :--- | :--- | :--- |
 | **Child Modules Provisioned** | WIF + GitHub and/or GitLab + Cloud Run (`gcp`) | WIF + GitHub only |
-| **Service Account Model** | **Dual-SA Least-Privilege Split ([Security and Trust Zones Decision 3](../docs/openspec/specs/tech/systems/security-and-trust-zones/design.md#decision-3-mode-switched-least-privilege-gcp-wif-local-single-sa-vs-cloud_run-coordinatorworker-dual-sa-split)):**<br>1. **WIF Caller SA (`codemender-wif-sa`):** Impersonated by CI OIDC; granted job-scoped `roles/run.jobsExecutorWithOverrides` on the target Cloud Run Job, project-level `roles/run.viewer` (for Cloud Run operation polling), and `roles/storage.objectUser` on the transit bucket (zero `roles/run.developer`, zero `actAs`).<br>2. **Cloud Run Runtime SA (`codemender-runner-sa`):** Attached to the `codemender-runner` Cloud Run Job container; granted `roles/aiplatform.user`, `roles/logging.logWriter`, and object access on the transit bucket. Holds zero repository host tokens. | **Single-SA Direct Model:**<br>1. **WIF Caller SA (`codemender-wif-sa`):** Impersonated by CI OIDC on the runner VM; granted `roles/aiplatform.user` directly to call Vertex AI from the local `cm-runner` container. |
+| **Service Account Model** | **Dual-SA Least-Privilege Split ([Security and Trust Zones Decision 3](../docs/openspec/specs/tech/systems/security-and-trust-zones/design.md#decision-3-mode-switched-least-privilege-gcp-wif-local-single-sa-vs-cloud_run-coordinatorworker-dual-sa-split)):**<br>1. **WIF Caller SA (`codemender-wif-sa`):** Impersonated by CI OIDC; granted job-scoped `roles/run.jobsExecutorWithOverrides` on the target Cloud Run Job, project-level `roles/run.viewer` (for Cloud Run operation polling), `roles/storage.objectUser` on the transit bucket, and `roles/iam.serviceAccountUser` (`actAs`) scoped strictly to the Cloud Run runtime SA (`codemender-runner-sa`) for container overrides (zero `roles/run.developer`).<br>2. **Cloud Run Runtime SA (`codemender-runner-sa`):** Attached to the `codemender-runner` Cloud Run Job container; granted `roles/aiplatform.user`, `roles/logging.logWriter`, and object access on the transit bucket. Holds zero repository host tokens. | **Single-SA Direct Model:**<br>1. **WIF Caller SA (`codemender-wif-sa`):** Impersonated by CI OIDC on the runner VM; granted `roles/aiplatform.user` directly to call Vertex AI from the local `cm-runner` container. |
 | **Artifact & Source Staging** | GCS transit bucket (`gs://<prefix>-reports-<suffix>`) with automatic object deletion after `reports_bucket_ttl_days` (default `7` days). | Local filesystem cache (`file://`) on the CI runner host. |
 | **Container Build & Registry** | Artifact Registry (`<prefix>-runner`) + automatic Cloud Build submission ([`../cloudbuild.yaml`](../cloudbuild.yaml)) during apply when `auto_build_image = true`, plus optional Cloud Build v2 push trigger (`cloudbuild_connection` / `cloudbuild_repository_id`) running as `<prefix>-cloudbuild-sa` to automatically rebuild and update the Cloud Run Job on `main` pushes. | Uses an operator-built image pushed to your own registry (configured via `runner_image` / `CODEMENDER_RUNNER_IMAGE`; see [`../docker/README.md`](../docker/README.md)) or a locally built `codemender-runner:local` image. |
 
@@ -176,6 +177,7 @@ and update the Cloud Run Job on branch pushes.
 | `execution_mode` | `string` | `"local"` | No | Execution mode for GitHub Actions workflows: `"local"` (runs `cm-runner` on runner with Vertex AI access) or `"cloud_run"` (stages repository to GCS transit bucket and invokes Cloud Run Job). Note: `terraform.tfvars.example` sets `"cloud_run"`. |
 | `gcs_transit_bucket_name` | `string` | `""` | No | Optional override for the GCS transit bucket name. In `"cloud_run"` mode, automatically defaults to `reports_bucket_name` provisioned by `module.gcp`. |
 | `cloud_run_job_name` | `string` | `""` | No | Optional override for the Cloud Run Job name. In `"cloud_run"` mode, automatically defaults to `runner_job_name` provisioned by `module.gcp`. |
+| `cloud_run_runtime_sa_emails` | `list(string)` | `[]` | No | Optional override for Cloud Run Job runtime Service Account email addresses authorized for `actAs` (`roles/iam.serviceAccountUser`) when invoking jobs with container overrides. In `"cloud_run"` mode, automatically defaults to runtime SAs provisioned by `module.gcp`. |
 | `resource_prefix` | `string` | `"codemender"` | No | Prefix used for naming provisioned GCP resources to prevent multi-deployment collisions. |
 | `reports_bucket_name` | `string` | `""` | No | Name of the GCS bucket for scan reports and source snapshot staging (auto-generated with a random suffix when empty). |
 | `reports_bucket_ttl_days` | `number` | `7` | No | Number of days (`>= 1`) to retain objects in the GCS reports and transit bucket before lifecycle deletion. |

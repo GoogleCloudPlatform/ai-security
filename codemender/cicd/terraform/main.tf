@@ -16,8 +16,9 @@
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0005
 
 locals {
-  gcp_module_bucket_name = ""
-  gcp_module_job_name    = ""
+  gcp_module_bucket_name       = ""
+  gcp_module_job_name          = ""
+  gcp_module_runtime_sa_emails = []
 
   # Activate GitHub strictly from non-sensitive identity/repository inputs so
   # sensitive auth variables never taint local.enabled_hosts for_each keys.
@@ -51,6 +52,12 @@ locals {
     var.cloud_run_job_name != ""
     ? var.cloud_run_job_name
     : local.gcp_module_job_name
+  )
+
+  effective_cloud_run_runtime_sa_emails = (
+    length(var.cloud_run_runtime_sa_emails) > 0
+    ? var.cloud_run_runtime_sa_emails
+    : local.gcp_module_runtime_sa_emails
   )
 
   # Keep GitHub's configurable WIF IDs for backward compatibility while isolating GitLab
@@ -94,18 +101,19 @@ module "wif" {
   source   = "./modules/wif"
   for_each = local.enabled_hosts
 
-  gcp_project_id           = var.gcp_project_id
-  gcp_service_account_id   = local.wif_host_names[each.key].service_account_id
-  gcp_wif_pool_id          = local.wif_host_names[each.key].wif_pool_id
-  gcp_wif_provider_id      = local.wif_host_names[each.key].wif_provider_id
-  execution_mode           = var.execution_mode
-  gcs_transit_bucket_name  = local.effective_gcs_transit_bucket_name
-  cloud_run_job_name       = local.effective_cloud_run_job_name
-  cloud_run_job_location   = var.gcp_region
-  oidc_issuer_uri          = local.host_oidc[each.key].oidc_issuer_uri
-  oidc_attribute_mapping   = local.host_oidc[each.key].oidc_attribute_mapping
-  oidc_attribute_condition = local.host_oidc[each.key].oidc_attribute_condition
-  wif_principal_subpaths   = local.host_oidc[each.key].wif_principal_subpaths
+  gcp_project_id              = var.gcp_project_id
+  gcp_service_account_id      = local.wif_host_names[each.key].service_account_id
+  gcp_wif_pool_id             = local.wif_host_names[each.key].wif_pool_id
+  gcp_wif_provider_id         = local.wif_host_names[each.key].wif_provider_id
+  execution_mode              = var.execution_mode
+  gcs_transit_bucket_name     = local.effective_gcs_transit_bucket_name
+  cloud_run_job_name          = local.effective_cloud_run_job_name
+  cloud_run_job_location      = var.gcp_region
+  cloud_run_runtime_sa_emails = local.effective_cloud_run_runtime_sa_emails
+  oidc_issuer_uri             = local.host_oidc[each.key].oidc_issuer_uri
+  oidc_attribute_mapping      = local.host_oidc[each.key].oidc_attribute_mapping
+  oidc_attribute_condition    = local.host_oidc[each.key].oidc_attribute_condition
+  wif_principal_subpaths      = local.host_oidc[each.key].wif_principal_subpaths
 }
 
 module "github" {

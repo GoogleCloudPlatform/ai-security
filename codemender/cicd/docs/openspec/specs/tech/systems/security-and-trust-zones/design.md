@@ -410,7 +410,7 @@ sequenceDiagram
        `roles/logging.logWriter`.
 
 > [!NOTE]
-> Live `terraform/modules/wif/iam.tf` implements job-scoped `roles/run.jobsExecutorWithOverrides` plus project-level `roles/run.viewer` (for `run.operations.get` polling) on `CoordinatorSa` without `roles/run.developer` or `actAs`. Live `terraform/modules/gcp/iam.tf` (`runner_reports_admin`) temporarily retains `roles/storage.objectUser` on `WorkerSa` until per-run unique GCS transit paths allow switching to write-once `roles/storage.objectCreator` + `roles/storage.objectViewer` in a follow-up.
+> Live `terraform/modules/wif/iam.tf` implements job-scoped `roles/run.jobsExecutorWithOverrides` plus project-level `roles/run.viewer` (for `run.operations.get` polling) on `CoordinatorSa` without `roles/run.developer`, while retaining `roles/iam.serviceAccountUser` (`actAs`) scoped strictly to `WorkerSa` (`var.cloud_run_runtime_sa_emails`) so `jobs:run` with container overrides remains authorized. Live `terraform/modules/gcp/iam.tf` (`runner_reports_admin`) temporarily retains `roles/storage.objectUser` on `WorkerSa` until per-run unique GCS transit paths allow switching to write-once `roles/storage.objectCreator` + `roles/storage.objectViewer` in a follow-up.
 
 - **Why:**
   - **Zero Unnecessary Cloud Services in `local` Mode:** Local deployments never

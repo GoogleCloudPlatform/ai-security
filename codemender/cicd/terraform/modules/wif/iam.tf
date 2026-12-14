@@ -35,11 +35,11 @@ resource "google_project_iam_member" "vertex_ai_user" {
   member  = "serviceAccount:${google_service_account.runner_sa.email}"
 }
 
-# 2b. Cloud Run Mode: Job-Scoped Executor, Project Viewer & Transit Bucket Access (REQ-0004)
+# 2b. Cloud Run Mode: Job-Scoped Executor, Project Viewer, Transit Bucket & Runtime SA actAs (REQ-0004)
 # Needed so the CI/CD WIF Coordinator SA can trigger Cloud Run Job executions
-# with per-run container argument overrides (--cache-uri, --task-id) and cancel
-# timed-out or aborted executions, without granting job-definition mutation
-# (roles/run.developer) or runtime SA actAs.
+# with per-run container argument/env overrides (--cache-uri, --task-id) and
+# cancel timed-out or aborted executions, without granting job-definition
+# mutation (roles/run.developer).
 resource "google_cloud_run_v2_job_iam_member" "cloud_run_job_executor" {
   count      = var.execution_mode == "cloud_run" ? 1 : 0
   project    = var.gcp_project_id
@@ -68,6 +68,16 @@ resource "google_storage_bucket_iam_member" "transit_bucket_access" {
   bucket = var.gcs_transit_bucket_name
   role   = "roles/storage.objectUser"
   member = "serviceAccount:${google_service_account.runner_sa.email}"
+}
+
+# Scoped strictly to the Cloud Run Job's attached runtime Service Account(s) so
+# the WIF Coordinator SA remains authorized to pass per-run container argument
+# and environment overrides (`run.jobs.runWithOverrides`).
+resource "google_service_account_iam_member" "cloud_run_runtime_sa_act_as" {
+  for_each           = var.execution_mode == "cloud_run" ? toset(var.cloud_run_runtime_sa_emails) : toset([])
+  service_account_id = "projects/${var.gcp_project_id}/serviceAccounts/${each.value}"
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:${google_service_account.runner_sa.email}"
 }
 
 # 3. Repo-Host-Agnostic Workload Identity Pool (REQ-0001)
