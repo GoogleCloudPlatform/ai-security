@@ -60,7 +60,7 @@ The `cloudbuild.yaml` pipeline and `Makefile` (`deploy-cloudrun`) MUST support i
 - **THEN** the container image is built and pushed to Artifact Registry and the `gcloud run jobs update` step is skipped cleanly with exit code `0`
 - **AND** when `cloudbuild.yaml` is subsequently executed by the Cloud Build trigger with `_JOB_NAME` set and `_IMAGE_TAG = ""`, `cloudbuild.yaml` tags the image with Cloud Build's built-in `SHORT_SHA` commit hash and updates the Cloud Run Job to the newly pushed image.
 
-#### Scenario: Building From Monorepo Root vs. Toolkit Directory Context
+#### Scenario: Building From Repository Root vs. Toolkit Directory Context
 
 - **GIVEN** `cloudbuild.yaml` is executed either from the `ai-security` repository root (Cloud Build push trigger) or from inside `codemender/cicd/` (`make deploy-cloudrun` or Day-0 `auto_build_image`)
 - **WHEN** the build step runs

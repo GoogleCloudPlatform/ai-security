@@ -141,12 +141,12 @@ run "cloudbuild_connection_provisions_repo_and_trigger" {
 
   assert {
     condition     = contains(google_cloudbuild_trigger.runner_image[0].included_files, "codemender/cicd/packages/codemender/**") && contains(google_cloudbuild_trigger.runner_image[0].included_files, "codemender/cicd/packages/launcher/**") && contains(google_cloudbuild_trigger.runner_image[0].included_files, "codemender/cicd/docker/runner.Dockerfile") && contains(google_cloudbuild_trigger.runner_image[0].included_files, "codemender/cicd/.dockerignore") && contains(google_cloudbuild_trigger.runner_image[0].included_files, "codemender/cicd/cloudbuild.yaml")
-    error_message = "Cloud Build trigger included_files must cover monorepo container build inputs."
+    error_message = "Cloud Build trigger included_files must cover codemender/cicd container build inputs."
   }
 
   assert {
     condition     = contains(google_cloudbuild_trigger.runner_image[0].ignored_files, "codemender/cicd/packages/codemender/**/test_*.py") && contains(google_cloudbuild_trigger.runner_image[0].ignored_files, "codemender/cicd/packages/launcher/**/test_*.py")
-    error_message = "Cloud Build trigger ignored_files must exclude monorepo unit tests."
+    error_message = "Cloud Build trigger ignored_files must exclude codemender/cicd unit tests."
   }
 
   assert {

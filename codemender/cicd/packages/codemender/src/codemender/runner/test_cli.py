@@ -1068,19 +1068,19 @@ class TestPackagingAndDockerContract(unittest.TestCase):
             ],
         )
 
-  def test_cloudbuild_yaml_resolves_monorepo_and_toolkit_contexts(
+  def test_cloudbuild_yaml_resolves_repo_root_and_toolkit_contexts(
       self,
   ) -> None:
-    """cloudbuild.yaml builds from toolkit root or monorepo root."""
+    """cloudbuild.yaml builds from toolkit dir or repository root."""
     script = self._cloudbuild_runner_step_script()
     bin_dir, tool_log = self._make_recording_tool_bin("docker")
     repo = (
         "us-central1-docker.pkg.dev/my-proj/codemender-runner/codemender-runner"
     )
     cases = (
-        ("toolkit_root", "docker/runner.Dockerfile", "."),
+        ("toolkit_dir", "docker/runner.Dockerfile", "."),
         (
-            "monorepo_root",
+            "repo_root",
             "codemender/cicd/docker/runner.Dockerfile",
             "codemender/cicd",
         ),
