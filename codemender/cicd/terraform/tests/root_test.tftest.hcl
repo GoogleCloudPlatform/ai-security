@@ -27,11 +27,12 @@ mock_provider "gitlab" {}
 variables {
   gcp_project_id      = "test-codemender-project"
   gcp_region          = "us-central1"
+  execution_mode      = "local"
   github_owner        = "test-org"
   github_repositories = ["repo-a", "test-org/repo-b"]
 }
 
-run "default_local_mode" {
+run "local_mode" {
   command = plan
 
   override_resource {
@@ -53,7 +54,7 @@ run "default_local_mode" {
 
   assert {
     condition     = output.execution_mode == "local"
-    error_message = "Default execution_mode must be 'local'."
+    error_message = "Expected execution_mode output to be 'local'."
   }
 
   assert {

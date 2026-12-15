@@ -23,6 +23,7 @@ mock_provider "google" {}
 
 variables {
   gcp_project_id  = "test-codemender-project"
+  execution_mode  = "local"
   oidc_issuer_uri = "https://token.actions.githubusercontent.com"
   oidc_attribute_mapping = {
     "google.subject"             = "assertion.sub"
@@ -34,12 +35,12 @@ variables {
   wif_principal_subpaths   = ["attribute.repository_owner/test-org"]
 }
 
-run "default_local_mode_wif_resources" {
+run "local_mode_wif_resources" {
   command = plan
 
   assert {
     condition     = output.execution_mode == "local"
-    error_message = "Default execution_mode must be 'local'."
+    error_message = "Expected execution_mode output to be 'local'."
   }
 
   assert {

@@ -22,11 +22,10 @@ apply the root module:
 
 - **`gcp_project_id`:** Target Google Cloud Project ID where WIF and/or Cloud
   Run resources reside.
-- **`execution_mode`:** `"cloud_run"` (recommended in
+- **`execution_mode` (required):** `"cloud_run"` (recommended in
   [`terraform.tfvars.example`](terraform.tfvars.example); provisions WIF plus
-  Cloud Run Jobs and a GCS transit bucket) or `"local"` (default in
-  [`variables.tf`](variables.tf); provisions WIF only for containers running on
-  the CI runner host).
+  Cloud Run Jobs and a GCS transit bucket) or `"local"` (provisions WIF only
+  for containers running on the CI runner host).
 - **`github_scope_type`:** OIDC trust scope (`"org"`, `"user"`, or
   `"repositories"`).
 - **`github_owner`:** GitHub organization or username (or `""` when
@@ -77,7 +76,7 @@ modules:
 The `execution_mode` variable controls which infrastructure and IAM boundaries
 are provisioned:
 
-| Feature / Resource | `execution_mode = "cloud_run"` (Recommended in `terraform.tfvars.example`) | `execution_mode = "local"` (Default in `variables.tf`) |
+| Feature / Resource | `execution_mode = "cloud_run"` (Recommended in `terraform.tfvars.example`) | `execution_mode = "local"` |
 | :--- | :--- | :--- |
 | **Child Modules Provisioned** | WIF + GitHub and/or GitLab + Cloud Run (`gcp`) | WIF + GitHub only |
 | **Service Account Model** | **Dual-SA Least-Privilege Split ([Security and Trust Zones Decision 3](../docs/openspec/specs/tech/systems/security-and-trust-zones/design.md#decision-3-mode-switched-least-privilege-gcp-wif-local-single-sa-vs-cloud_run-coordinatorworker-dual-sa-split)):**<br>1. **WIF Caller SA (`codemender-wif-sa`):** Impersonated by CI OIDC; granted `roles/run.developer`, `roles/storage.objectUser` on the transit bucket, and `roles/iam.serviceAccountUser` (`iam.serviceAccounts.actAs`) on the Cloud Run runtime SA (`codemender-runner-sa`).<br>2. **Cloud Run Runtime SA (`codemender-runner-sa`):** Attached to the `codemender-runner` Cloud Run Job container; granted `roles/aiplatform.user`, `roles/logging.logWriter`, and object access on the transit bucket. Holds zero repository host tokens. | **Single-SA Direct Model:**<br>1. **WIF Caller SA (`codemender-wif-sa`):** Impersonated by CI OIDC on the runner VM; granted `roles/aiplatform.user` directly to call Vertex AI from the local `cm-runner` container. |
@@ -174,7 +173,7 @@ and update the Cloud Run Job on branch pushes.
 | `gcp_service_account_id` | `string` | `"codemender-wif-sa"` | No | ID of the dedicated Service Account to create for CodeMender WIF authentication in GCP. |
 | `gcp_wif_pool_id` | `string` | `"codemender-wif-pool"` | No | ID of the Workload Identity Pool to create in GCP. |
 | `gcp_wif_provider_id` | `string` | `"codemender-wif-provider"` | No | ID of the Workload Identity Provider to create in GCP. |
-| `execution_mode` | `string` | `"local"` | No | Execution mode for GitHub Actions workflows: `"local"` (runs `cm-runner` on runner with Vertex AI access) or `"cloud_run"` (stages repository to GCS transit bucket and invokes Cloud Run Job). Note: `terraform.tfvars.example` sets `"cloud_run"`. |
+| `execution_mode` | `string` | (none) | Yes | Execution mode for CI/CD workflows: `"local"` (runs `cm-runner` on runner with Vertex AI access) or `"cloud_run"` (stages repository to GCS transit bucket and invokes Cloud Run Job). Note: `terraform.tfvars.example` sets `"cloud_run"`. |
 | `gcs_transit_bucket_name` | `string` | `""` | No | Optional override for the GCS transit bucket name. In `"cloud_run"` mode, automatically defaults to `reports_bucket_name` provisioned by `module.gcp`. |
 | `cloud_run_job_name` | `string` | `""` | No | Optional override for the Cloud Run Job name. In `"cloud_run"` mode, automatically defaults to `runner_job_name` provisioned by `module.gcp`. |
 | `cloud_run_runtime_sa_emails` | `list(string)` | `[]` | No | Optional override for Cloud Run Job runtime Service Account email addresses authorized for `actAs`. In `"cloud_run"` mode, automatically defaults to runtime SAs provisioned by `module.gcp`. |

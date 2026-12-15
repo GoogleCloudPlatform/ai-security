@@ -71,7 +71,7 @@ and the [Security and Trust Zones System Design](../../systems/security-and-trus
   and bootstrap in its own child module (`terraform/modules/github/` with
   `integrations/github` only, and `terraform/modules/gitlab/` with
   `gitlabhq/gitlab` only).
-- Support both `"local"` (default, GitHub-only) and `"cloud_run"` execution
+- Support both `"local"` and `"cloud_run"` execution
   modes via `var.execution_mode`:
   - In `"local"` mode, `module.wif["github"]` and `module.github[0]` are
     provisioned (`module.gcp` has `count = 0`).
@@ -411,7 +411,7 @@ flowchart TD
         mode{"var.execution_mode"}
     end
 
-    subgraph LocalMode["execution_mode = 'local' (Default)"]
+    subgraph LocalMode["execution_mode = 'local'"]
         vertex["Vertex AI API\n(aiplatform.googleapis.com)\nroles/aiplatform.user"]
     end
 

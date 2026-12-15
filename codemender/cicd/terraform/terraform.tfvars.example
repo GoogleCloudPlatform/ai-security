@@ -58,7 +58,7 @@ gcp_wif_provider_id = "codemender-wif-provider"
 # ==============================================================================
 # Controls the architectural execution mode for CodeMender scans:
 #
-# - "cloud_run": (Default) Automatically provisions terraform/modules/gcp (Cloud Run Jobs,
+# - "cloud_run": (Recommended) Automatically provisions terraform/modules/gcp (Cloud Run Jobs,
 #   GCS transit/reports bucket, and runtime service accounts) and seamlessly wires
 #   them into terraform/modules/wif and terraform/modules/github without manual wiring.
 #   GitHub Actions acts as an orchestrator staging repository snapshots to GCS and

@@ -45,7 +45,7 @@ with a single `terraform/terraform.tfvars` file. Under the hood, root
 
 Governed by `var.execution_mode` (`"local"` or `"cloud_run"`):
 
-1. **Local Execution Mode (`execution_mode = "local"`, default):** GitHub
+1. **Local Execution Mode (`execution_mode = "local"`):** GitHub
    Actions runs `cm-runner` directly on the runner (`LocalDockerLauncher`) and
    calls Vertex AI Gemini models using the WIF-federated Service Account
    (`codemender-wif-sa`). `terraform/modules/wif` enables
@@ -227,9 +227,10 @@ repository scoping validation, Cloud Run integration inputs, and flexible
 GitHub provider authentication variables:
 
 1. **`var.execution_mode`:**
-   - Type: `string`, default: `"local"` (defined in root `terraform/variables.tf`,
+   - Type: `string`, required (defined in root `terraform/variables.tf`,
      `terraform/modules/wif/variables.tf`, and
-     `terraform/modules/github/variables.tf`).
+     `terraform/modules/github/variables.tf`; only
+     `terraform/terraform.tfvars.example` pre-populates `"cloud_run"`).
    - Validation rule: MUST restrict values to `"local"` or `"cloud_run"`. Any other value
      MUST fail Terraform validation with a descriptive error message.
 1. **`var.github_repositories` & `var.github_owner` Validation:**
@@ -346,7 +347,7 @@ ______________________________________________________________________
 
 ### REQ-0003: Local Execution Mode APIs & Least-Privilege Vertex AI IAM (`execution_mode = "local"`) {#req-0003}
 
-When `var.execution_mode == "local"` (the default), `terraform/modules/wif`
+When `var.execution_mode == "local"`, `terraform/modules/wif`
 MUST provision only the GCP APIs and IAM bindings required for GitHub Actions
 runners executing `cm-runner` locally (`LocalDockerLauncher`) against Vertex AI:
 
@@ -366,7 +367,7 @@ runners executing `cm-runner` locally (`LocalDockerLauncher`) against Vertex AI:
 
 #### Scenario: Local Mode Enables Vertex AI and Omits Cloud Run / GCS Permissions
 
-- **GIVEN** `var.execution_mode = "local"` (default)
+- **GIVEN** `var.execution_mode = "local"`
 - **WHEN** `terraform plan` is executed
 - **THEN** planned project API services include
   `aiplatform.googleapis.com` and do not include `run.googleapis.com` or
@@ -598,7 +599,7 @@ hermetic `terraform test` suites:
      `mock_provider "google-beta"`, `mock_provider "github"`, and
      `mock_provider "gitlab"` without
      referencing `module.gcp`, covering:
-     1. Default `execution_mode = "local"` (`module.wif` provisions
+     1. `execution_mode = "local"` (`module.wif` provisions
         `roles/aiplatform.user`, `module.github` wires OIDC scoping into
         `module.wif`, and GitHub App authentication is inactive).
      1. GitHub App provider authentication activation
@@ -620,7 +621,7 @@ hermetic `terraform test` suites:
    (`terraform/modules/wif/tests/wif_test.tftest.hcl`):**
    - MUST pass `terraform test` offline using only `mock_provider "google"`
      (with zero `github` provider dependencies) covering:
-     1. Default `execution_mode = "local"` (verifying `codemender-wif-*` default
+     1. `execution_mode = "local"` (verifying `codemender-wif-*` default
         IDs, generic OIDC pool/provider attributes, `roles/aiplatform.user`,
         principal subpath binding, and zero Cloud Run/GCS bindings).
      1. `execution_mode = "cloud_run"` (verifying `run.googleapis.com` and
@@ -639,7 +640,7 @@ hermetic `terraform test` suites:
    (`terraform/modules/github/tests/github_test.tftest.hcl`):**
    - MUST pass `terraform test` offline using only `mock_provider "github"`
      (with zero `google` provider dependencies) covering:
-     1. Default `execution_mode = "local"` (verifying org-scoped OIDC outputs,
+     1. `execution_mode = "local"` (verifying org-scoped OIDC outputs,
         GitHub secrets/variables/label from `var.github_repositories`, and zero
         Cloud Run repository variables).
      1. `execution_mode = "cloud_run"` (verifying Cloud Run GitHub repository

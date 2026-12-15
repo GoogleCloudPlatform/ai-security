@@ -26,11 +26,12 @@ variables {
   github_repositories            = ["repo-a", "test-org/repo-b"]
   gcp_project_id                 = "test-codemender-project"
   gcp_region                     = "global"
+  execution_mode                 = "local"
   gcp_workload_identity_provider = "projects/123456789/locations/global/workloadIdentityPools/codemender-wif-pool/providers/codemender-wif-provider"
   gcp_service_account            = "codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
 }
 
-run "default_local_mode_github_resources_and_oidc_outputs" {
+run "local_mode_github_resources_and_oidc_outputs" {
   command = plan
 
   assert {

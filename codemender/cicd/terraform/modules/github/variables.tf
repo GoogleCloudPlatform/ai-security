@@ -92,7 +92,6 @@ variable "gcp_service_account" {
 
 variable "execution_mode" {
   type        = string
-  default     = "local"
   description = "Execution mode for GitHub Actions workflows: 'local' or 'cloud_run'."
 
   validation {

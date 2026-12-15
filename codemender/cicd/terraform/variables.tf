@@ -58,7 +58,6 @@ variable "gcp_wif_provider_id" {
 
 variable "execution_mode" {
   type        = string
-  default     = "local"
   description = "Execution mode for CI/CD workflows: 'local' (runs cm-runner on runner with Vertex AI access) or 'cloud_run' (stages repository to GCS transit bucket and invokes Cloud Run Job)."
 
   validation {
