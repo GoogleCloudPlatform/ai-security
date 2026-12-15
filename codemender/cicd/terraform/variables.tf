@@ -191,7 +191,7 @@ variable "cloudbuild_connection" {
 variable "cloudbuild_repo_uri" {
   type        = string
   default     = ""
-  description = "Optional HTTPS Git clone URI (e.g. 'https://github.com/my-org/codemender-runner.git' or 'https://gitlab.com/my-group/codemender-runner.git') for Cloud Build v2 repository linking. Defaults to 'https://github.com/<github_owner>/codemender-runner.git' when github_owner is non-empty."
+  description = "Optional HTTPS Git clone URI (e.g. 'https://github.com/my-org/ai-security.git' or 'https://gitlab.com/my-group/ai-security.git') for Cloud Build v2 repository linking. Defaults to 'https://github.com/<github_owner>/ai-security.git' when github_owner is non-empty."
 
   validation {
     condition     = trimspace(var.cloudbuild_repo_uri) == "" || startswith(trimspace(var.cloudbuild_repo_uri), "https://")

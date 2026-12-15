@@ -1010,7 +1010,12 @@ class TestPackagingAndDockerContract(unittest.TestCase):
     return tfvars
 
   def _run_cloudbuild_runner_step(
-      self, script: str, bin_dir: Path, tool_log: Path, cm_ver: str
+      self,
+      script: str,
+      bin_dir: Path,
+      tool_log: Path,
+      cm_ver: str,
+      cwd: Path | None = None,
   ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
     """Executes Step 1's bash script with a stubbed `docker` binary."""
     tool_log.unlink(missing_ok=True)
@@ -1020,7 +1025,7 @@ class TestPackagingAndDockerContract(unittest.TestCase):
     env["CM_VERSION_OVERRIDE"] = cm_ver
     res = subprocess.run(
         ["bash", "-c", script],
-        cwd=bin_dir.parent,
+        cwd=bin_dir.parent if cwd is None else cwd,
         env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -1061,6 +1066,43 @@ class TestPackagingAndDockerContract(unittest.TestCase):
                 ],
                 ["docker", "push", "--all-tags", expected_repo],
             ],
+        )
+
+  def test_cloudbuild_yaml_resolves_monorepo_and_toolkit_contexts(
+      self,
+  ) -> None:
+    """cloudbuild.yaml builds from toolkit root or monorepo root."""
+    script = self._cloudbuild_runner_step_script()
+    bin_dir, tool_log = self._make_recording_tool_bin("docker")
+    repo = (
+        "us-central1-docker.pkg.dev/my-proj/codemender-runner/codemender-runner"
+    )
+    cases = (
+        ("toolkit_root", "docker/runner.Dockerfile", "."),
+        (
+            "monorepo_root",
+            "codemender/cicd/docker/runner.Dockerfile",
+            "codemender/cicd",
+        ),
+    )
+    for layout, dockerfile, context in cases:
+      with self.subTest(layout=layout):
+        workspace = _temp_dir(self)
+        target = workspace / dockerfile
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("FROM scratch\n", encoding="utf-8")
+
+        res, calls = self._run_cloudbuild_runner_step(
+            script, bin_dir, tool_log, "", cwd=workspace
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        expected_build = [
+            "docker", "build", "-f", dockerfile,
+            "--build-arg", "CM_VERSION=",
+            "-t", f"{repo}:abc1234", "-t", f"{repo}:latest", context,
+        ]
+        self.assertEqual(
+            calls, [expected_build, ["docker", "push", "--all-tags", repo]]
         )
 
   def test_cloudbuild_yaml_cm_version_rejects_invalid_values(self) -> None:

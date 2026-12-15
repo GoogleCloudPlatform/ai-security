@@ -46,7 +46,7 @@ resource "google_cloudbuildv2_repository" "runner_repo" {
   lifecycle {
     precondition {
       condition     = local.normalized_cloudbuild_repo_uri != ""
-      error_message = "cloudbuild_repo_uri must be set (for example, 'https://github.com/<owner>/codemender-runner.git') when cloudbuild_connection is configured."
+      error_message = "cloudbuild_repo_uri must be set (for example, 'https://github.com/<owner>/ai-security.git') when cloudbuild_connection is configured."
     }
   }
 
@@ -62,23 +62,23 @@ resource "google_cloudbuild_trigger" "runner_image" {
   name            = "${var.resource_prefix}-runner-image"
   description     = "Rebuilds and updates the ${google_cloud_run_v2_job.runner.name} Cloud Run Job container image on branch pushes."
   service_account = google_service_account.cloudbuild_sa.id
-  filename        = "cloudbuild.yaml"
+  filename        = "codemender/cicd/cloudbuild.yaml"
 
   included_files = [
-    "docker/runner.Dockerfile",
-    ".dockerignore",
-    "cloudbuild.yaml",
-    "packages/codemender/**",
-    "packages/launcher/**",
+    "codemender/cicd/docker/runner.Dockerfile",
+    "codemender/cicd/.dockerignore",
+    "codemender/cicd/cloudbuild.yaml",
+    "codemender/cicd/packages/codemender/**",
+    "codemender/cicd/packages/launcher/**",
   ]
 
   ignored_files = [
-    "packages/codemender/**/*_test.py",
-    "packages/codemender/**/test_*.py",
-    "packages/codemender/**/testdata/**",
-    "packages/launcher/**/*_test.py",
-    "packages/launcher/**/test_*.py",
-    "packages/launcher/**/testdata/**",
+    "codemender/cicd/packages/codemender/**/*_test.py",
+    "codemender/cicd/packages/codemender/**/test_*.py",
+    "codemender/cicd/packages/codemender/**/testdata/**",
+    "codemender/cicd/packages/launcher/**/*_test.py",
+    "codemender/cicd/packages/launcher/**/test_*.py",
+    "codemender/cicd/packages/launcher/**/testdata/**",
   ]
 
   repository_event_config {

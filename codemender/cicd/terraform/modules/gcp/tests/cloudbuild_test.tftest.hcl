@@ -77,7 +77,7 @@ run "cloudbuild_connection_provisions_repo_and_trigger" {
 
   variables {
     cloudbuild_connection = "my-github-conn"
-    cloudbuild_repo_uri   = "https://github.com/acme-org/codemender-runner"
+    cloudbuild_repo_uri   = "https://github.com/acme-org/ai-security"
   }
 
   override_resource {
@@ -105,7 +105,7 @@ run "cloudbuild_connection_provisions_repo_and_trigger" {
   }
 
   assert {
-    condition     = google_cloudbuildv2_repository.runner_repo[0].remote_uri == "https://github.com/acme-org/codemender-runner.git"
+    condition     = google_cloudbuildv2_repository.runner_repo[0].remote_uri == "https://github.com/acme-org/ai-security.git"
     error_message = "cloudbuild_repo_uri must normalize to end with '.git'."
   }
 
@@ -115,8 +115,8 @@ run "cloudbuild_connection_provisions_repo_and_trigger" {
   }
 
   assert {
-    condition     = google_cloudbuild_trigger.runner_image[0].location == "us-central1" && google_cloudbuild_trigger.runner_image[0].filename == "cloudbuild.yaml"
-    error_message = "Cloud Build trigger must be regional and target root cloudbuild.yaml."
+    condition     = google_cloudbuild_trigger.runner_image[0].location == "us-central1" && google_cloudbuild_trigger.runner_image[0].filename == "codemender/cicd/cloudbuild.yaml"
+    error_message = "Cloud Build trigger must be regional and target codemender/cicd/cloudbuild.yaml."
   }
 
   assert {
@@ -140,8 +140,13 @@ run "cloudbuild_connection_provisions_repo_and_trigger" {
   }
 
   assert {
-    condition     = contains(google_cloudbuild_trigger.runner_image[0].included_files, "packages/codemender/**") && contains(google_cloudbuild_trigger.runner_image[0].included_files, "docker/runner.Dockerfile")
-    error_message = "Cloud Build trigger included_files must cover container build inputs."
+    condition     = contains(google_cloudbuild_trigger.runner_image[0].included_files, "codemender/cicd/packages/codemender/**") && contains(google_cloudbuild_trigger.runner_image[0].included_files, "codemender/cicd/packages/launcher/**") && contains(google_cloudbuild_trigger.runner_image[0].included_files, "codemender/cicd/docker/runner.Dockerfile") && contains(google_cloudbuild_trigger.runner_image[0].included_files, "codemender/cicd/.dockerignore") && contains(google_cloudbuild_trigger.runner_image[0].included_files, "codemender/cicd/cloudbuild.yaml")
+    error_message = "Cloud Build trigger included_files must cover monorepo container build inputs."
+  }
+
+  assert {
+    condition     = contains(google_cloudbuild_trigger.runner_image[0].ignored_files, "codemender/cicd/packages/codemender/**/test_*.py") && contains(google_cloudbuild_trigger.runner_image[0].ignored_files, "codemender/cicd/packages/launcher/**/test_*.py")
+    error_message = "Cloud Build trigger ignored_files must exclude monorepo unit tests."
   }
 
   assert {
@@ -197,7 +202,7 @@ run "reject_mutually_exclusive_connection_and_repository_id" {
 
   variables {
     cloudbuild_connection    = "my-github-conn"
-    cloudbuild_repo_uri      = "https://github.com/acme-org/codemender-runner.git"
+    cloudbuild_repo_uri      = "https://github.com/acme-org/ai-security.git"
     cloudbuild_repository_id = "projects/test-project-123/locations/us-central1/connections/my-github-conn/repositories/existing-repo"
   }
 

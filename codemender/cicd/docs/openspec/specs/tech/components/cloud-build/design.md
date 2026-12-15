@@ -14,7 +14,7 @@ sdd_extends:
 
 ## Context
 
-In `execution_mode = "cloud_run"`, `terraform/modules/gcp` builds and pushes the initial `codemender-runner` container image during `terraform apply` (`terraform_data.cloud_build_runner_image`) so that `google_cloud_run_v2_job.runner` starts with a valid image on Day 0. However, without continuous build automation, subsequent commits to `main` modifying `docker/`, `.dockerignore`, `cloudbuild.yaml`, `packages/codemender/`, or `packages/launcher/` leave the deployed Cloud Run Job running an older image until an operator manually executes `make deploy-cloudrun` or `terraform apply`.
+In `execution_mode = "cloud_run"`, `terraform/modules/gcp` builds and pushes the initial `codemender-runner` container image during `terraform apply` (`terraform_data.cloud_build_runner_image`) so that `google_cloud_run_v2_job.runner` starts with a valid image on Day 0. However, without continuous build automation, subsequent commits to `main` modifying `codemender/cicd/docker/`, `codemender/cicd/.dockerignore`, `codemender/cicd/cloudbuild.yaml`, `codemender/cicd/packages/codemender/`, or `codemender/cicd/packages/launcher/` leave the deployed Cloud Run Job running an older image until an operator manually executes `make deploy-cloudrun` or `terraform apply`.
 
 Governed by the [Cloud Build Component Specification](spec.md), the [Terraform Component Specification](../terraform/spec.md), the [Runner Container Packaging Specification](../runner-container-packaging/spec.md), and the [Security and Trust Zones System Design](../../systems/security-and-trust-zones/design.md), this design unifies `cloudbuild.yaml` and provisions an opt-in Cloud Build 2nd-generation repository link and push trigger executing under a dedicated least-privilege build service account.
 
@@ -24,7 +24,7 @@ Governed by the [Cloud Build Component Specification](spec.md), the [Terraform C
 
 **Implements:** [REQ-0001](spec.md#req-0001)
 
-- **Choice:** Use Cloud Build Trigger path filtering (`included_files` and `ignored_files`) to determine when a build should run, and resolve the image tag in `cloudbuild.yaml` using `${_IMAGE_TAG}` when non-empty and falling back to `${SHORT_SHA}` on triggered builds. Retain container images in `<resource_prefix>-runner` with no automatic TTL, gate the `update-cloudrun-job` step on `[ -n "${_JOB_NAME}" ]`, set `IMAGE_TAG ?= $(shell git rev-parse --short HEAD)` in `Makefile`, and configure `lifecycle { ignore_changes = [template[0].template[0].containers[0].image] }` on `google_cloud_run_v2_job.runner`.
+- **Choice:** Use Cloud Build Trigger path filtering (`included_files` and `ignored_files` prefixed with `codemender/cicd/`) to determine when a build should run, resolve the Docker build context in `cloudbuild.yaml` dynamically (`codemender/cicd` from the monorepo root or `.` when invoked inside `codemender/cicd/`), and resolve the image tag using `${_IMAGE_TAG}` when non-empty and falling back to `${SHORT_SHA}` on triggered builds. Retain container images in `<resource_prefix>-runner` with no automatic TTL, gate the `update-cloudrun-job` step on `[ -n "${_JOB_NAME}" ]`, set `IMAGE_TAG ?= $(shell git rev-parse --short HEAD)` in `Makefile`, and configure `lifecycle { ignore_changes = [template[0].template[0].containers[0].image] }` on `google_cloud_run_v2_job.runner`.
 - **Alternatives Considered:**
   - *Compute a custom 12-character Python SHA-256 content hash over source files inside `cloudbuild.yaml` and `Makefile`:* Unnecessarily complex when Cloud Build triggers natively filter changed paths via `included_files` / `ignored_files` and provide `SHORT_SHA` directly.
   - *Configure a time-based cleanup TTL on Artifact Registry images:* Rejected because the `<resource_prefix>-runner` Cloud Run Job continuously references the most recently built image URI; an age-based TTL would delete the active container image if no container-affecting commits are pushed during the TTL window.
@@ -48,7 +48,7 @@ Governed by the [Cloud Build Component Specification](spec.md), the [Terraform C
 
 **Implements:** [REQ-0003](spec.md#req-0003)
 
-- **Choice:** Accept an existing Cloud Build 2nd-generation host connection (`cloudbuild_connection`, short name or full resource ID) to provision `google_cloudbuildv2_repository.runner_repo` and `google_cloudbuild_trigger.runner_image` in `terraform/modules/gcp/cloudbuild.tf` (auto-deriving `https://github.com/<github_owner>/codemender-runner.git` in root `terraform/gcp.tf` when `cloudbuild_repo_uri` is empty), or accept a pre-linked `cloudbuild_repository_id`. Keep both empty (`""`) by default so Day-0 `terraform apply` works with zero prior Console setup.
+- **Choice:** Accept an existing Cloud Build 2nd-generation host connection (`cloudbuild_connection`, short name or full resource ID) to provision `google_cloudbuildv2_repository.runner_repo` and `google_cloudbuild_trigger.runner_image` in `terraform/modules/gcp/cloudbuild.tf` (auto-deriving `https://github.com/<github_owner>/ai-security.git` in root `terraform/gcp.tf` when `cloudbuild_repo_uri` is empty, and targeting `codemender/cicd/cloudbuild.yaml` with `codemender/cicd/`-prefixed path filters), or accept a pre-linked `cloudbuild_repository_id`. Keep both empty (`""`) by default so Day-0 `terraform apply` works with zero prior Console setup.
 - **Alternatives Considered:**
   - *Provisioning `google_cloudbuildv2_connection` and Secret Manager PATs in Terraform:* Rejected because GCP's 2nd-gen connection creation API requires storing a raw VCS Personal Access Token in Secret Manager (and `terraform.tfstate`) even though the Google Cloud Build GitHub App must still be installed interactively in the browser.
 - **Rationale:** Referencing a browser-OAuth-established 2nd-generation host connection keeps `terraform.tfstate` completely free of Git credentials while automating repository linking, path filtering (`included_files` / `ignored_files`), and trigger creation in Terraform.
@@ -86,7 +86,7 @@ flowchart TD
     end
 
     subgraph Pipeline["Unified cloudbuild.yaml Pipeline"]
-        step1["Step 1: Validate _CM_VERSION, Build docker/runner.Dockerfile (CM_VERSION=${_CM_VERSION}) & Push\n(:{TAG} where TAG=_IMAGE_TAG or SHORT_SHA, :latest)"]
+        step1["Step 1: Validate _CM_VERSION, Resolve Context (codemender/cicd or .), Build runner.Dockerfile & Push\n(:{TAG} where TAG=_IMAGE_TAG or SHORT_SHA, :latest)"]
         step2{"Step 2: _JOB_NAME != ''?"}
         update_job["gcloud run jobs update {prefix}-runner\n--image=...:{TAG}"]
         skip_job["Skip Job Update (Day-0 Bootstrap)"]

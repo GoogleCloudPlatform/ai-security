@@ -84,3 +84,8 @@ output "cloudbuild_trigger_id" {
   description = "Full resource ID of the Cloud Build v2 push trigger when configured (null when disabled)."
   value       = local.enable_cloudbuild_trigger ? google_cloudbuild_trigger.runner_image[0].id : null
 }
+
+output "cloudbuild_repo_uri" {
+  description = "Normalized HTTPS Git clone URI configured for Cloud Build v2 repository linking (null when not creating a repository)."
+  value       = local.create_cloudbuild_repository ? local.normalized_cloudbuild_repo_uri : null
+}

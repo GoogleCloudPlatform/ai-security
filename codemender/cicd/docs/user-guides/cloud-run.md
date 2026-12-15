@@ -65,8 +65,10 @@ input and output reference tables.
 By default (`auto_build_image = true`), Terraform builds and pushes the initial
 `codemender-runner` container image during `terraform apply`. To automatically
 rebuild the container image and update the Cloud Run Job whenever container
-inputs (`docker/`, `.dockerignore`, `cloudbuild.yaml`, `packages/codemender/`,
-or `packages/launcher/`) change on `main`, complete the following two steps:
+inputs (`codemender/cicd/docker/`, `codemender/cicd/.dockerignore`,
+`codemender/cicd/cloudbuild.yaml`, `codemender/cicd/packages/codemender/`, or
+`codemender/cicd/packages/launcher/`) change on `main`, complete the following
+two steps:
 
 1. **Create a Cloud Build Host Connection (Manual One-Time Setup):**
    Because Google Cloud Build requires interactive OAuth authorization to
@@ -78,7 +80,7 @@ or `packages/launcher/`) change on `main`, complete the following two steps:
    - Click **Create host connection**, select your provider (e.g., **GitHub**),
      choose a connection name (e.g., `github-conn`), and complete the browser
      OAuth prompt to authorize the **Google Cloud Build** app on your
-     `codemender-runner` repository.
+     `ai-security` repository.
    - Once the connection status shows **Connected**, stop here; you do not need
      to click "Link repository" in the Console UI (Terraform links the
      repository automatically via `cloudbuild_connection`).
@@ -90,7 +92,7 @@ or `packages/launcher/`) change on `main`, complete the following two steps:
    cloudbuild_connection = "github-conn"
 
    # Optional overrides:
-   # cloudbuild_repo_uri             = "https://github.com/my-org/codemender-runner.git" # Auto-derived when github_owner is set
+   # cloudbuild_repo_uri             = "https://github.com/my-org/ai-security.git" # Auto-derived when github_owner is set
    # cloudbuild_trigger_branch_regex = "^main$"
    ```
 

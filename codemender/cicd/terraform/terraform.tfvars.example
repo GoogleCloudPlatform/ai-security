@@ -114,12 +114,12 @@ execution_mode = "cloud_run" # or "local"
 #      connection in gcp_region via browser OAuth.
 #   2. Set cloudbuild_connection below to the connection name (e.g., "github-conn")
 #      or its full resource ID ("projects/.../locations/.../connections/...").
-# Terraform will link your codemender-runner repository and create a push trigger.
+# Terraform will link your ai-security repository and create a push trigger.
 # Default: "" (disabled)
 # cloudbuild_connection = ""
 
 # Optional HTTPS Git clone URI for Cloud Build v2 repository linking. Defaults to
-# "https://github.com/<github_owner>/codemender-runner.git" when github_owner is set.
+# "https://github.com/<github_owner>/ai-security.git" when github_owner is set.
 # Required when cloudbuild_connection is set for GitLab or when github_owner is "".
 # cloudbuild_repo_uri = ""
 

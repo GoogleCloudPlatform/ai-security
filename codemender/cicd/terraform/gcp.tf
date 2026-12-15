@@ -37,7 +37,7 @@ module "gcp" {
   vpc_connector_machine_type      = var.vpc_connector_machine_type
   auto_build_image                = var.auto_build_image
   cloudbuild_connection           = var.cloudbuild_connection
-  cloudbuild_repo_uri             = trimspace(var.cloudbuild_repo_uri) != "" ? trimspace(var.cloudbuild_repo_uri) : (trimspace(var.github_owner) != "" ? "https://github.com/${trimspace(var.github_owner)}/codemender-runner.git" : "")
+  cloudbuild_repo_uri             = trimspace(var.cloudbuild_repo_uri) != "" ? trimspace(var.cloudbuild_repo_uri) : (trimspace(var.github_owner) != "" ? "https://github.com/${trimspace(var.github_owner)}/ai-security.git" : "")
   cloudbuild_repository_name      = var.cloudbuild_repository_name
   cloudbuild_repository_id        = var.cloudbuild_repository_id
   cloudbuild_trigger_branch_regex = var.cloudbuild_trigger_branch_regex

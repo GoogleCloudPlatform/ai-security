@@ -126,7 +126,7 @@ variable "cloudbuild_connection" {
 
 variable "cloudbuild_repo_uri" {
   type        = string
-  description = "HTTPS Git clone URI (e.g. 'https://github.com/my-org/codemender-runner.git') linked to Cloud Build when cloudbuild_connection is set."
+  description = "HTTPS Git clone URI (e.g. 'https://github.com/my-org/ai-security.git') linked to Cloud Build when cloudbuild_connection is set."
   default     = ""
 
   validation {

@@ -38,11 +38,12 @@ This specification is governed by and references:
 
 ### REQ-0001: Unified Cloud Build Pipeline, Commit-SHA Tag Resolution & Conditional Cloud Run Job Update {#req-0001}
 
-The root `cloudbuild.yaml` pipeline and `Makefile` (`deploy-cloudrun`) MUST support initial Day-0 Terraform bootstrap, manual CLI deployments, and automated Cloud Build push triggers through a single pipeline contract:
+The `cloudbuild.yaml` pipeline and `Makefile` (`deploy-cloudrun`) MUST support initial Day-0 Terraform bootstrap, manual CLI deployments, and automated Cloud Build push triggers through a single pipeline contract:
 
 1. **Substitution Contract:**
    - `cloudbuild.yaml` MUST require `_REGION` and `_REPO_NAME` substitutions (without hardcoded region or repository defaults), while defaulting `_IMAGE_TAG`, `_JOB_NAME`, and `_CM_VERSION` to `""`.
-2. **Commit-SHA & Override Tag Resolution and Image Retention (TTL):**
+2. **Build Context Resolution, Commit-SHA Tagging, and Image Retention (TTL):**
+   - `cloudbuild.yaml` MUST resolve `codemender/cicd` as the Docker build context and `codemender/cicd/docker/runner.Dockerfile` as the Dockerfile when triggered from the `ai-security` repository root, and resolve `.` and `docker/runner.Dockerfile` when invoked from inside `codemender/cicd/` (such as via `make deploy-cloudrun` or Day-0 `auto_build_image`).
    - When `_IMAGE_TAG` is non-empty (such as during Day-0 `terraform apply` or `make deploy-cloudrun`, which defaults `IMAGE_TAG` to `git rev-parse --short HEAD`), `cloudbuild.yaml` MUST use `_IMAGE_TAG` as the resolved image tag.
    - When `_IMAGE_TAG` is omitted or empty (such as during a Cloud Build push trigger run), `cloudbuild.yaml` MUST use Cloud Build's built-in `SHORT_SHA` commit hash substitution as the resolved image tag, relying on the trigger's `included_files` and `ignored_files` filters ([REQ-0003](#req-0003)) rather than custom file hashing.
    - `cloudbuild.yaml` MUST build the container image and push both the resolved tag (`:<resolved_tag>`) and `:latest` to `${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO_NAME}/codemender-runner`.
@@ -58,6 +59,12 @@ The root `cloudbuild.yaml` pipeline and `Makefile` (`deploy-cloudrun`) MUST supp
 - **WHEN** the build runs
 - **THEN** the container image is built and pushed to Artifact Registry and the `gcloud run jobs update` step is skipped cleanly with exit code `0`
 - **AND** when `cloudbuild.yaml` is subsequently executed by the Cloud Build trigger with `_JOB_NAME` set and `_IMAGE_TAG = ""`, `cloudbuild.yaml` tags the image with Cloud Build's built-in `SHORT_SHA` commit hash and updates the Cloud Run Job to the newly pushed image.
+
+#### Scenario: Building From Monorepo Root vs. Toolkit Directory Context
+
+- **GIVEN** `cloudbuild.yaml` is executed either from the `ai-security` repository root (Cloud Build push trigger) or from inside `codemender/cicd/` (`make deploy-cloudrun` or Day-0 `auto_build_image`)
+- **WHEN** the build step runs
+- **THEN** `cloudbuild.yaml` passes `codemender/cicd/docker/runner.Dockerfile` and context `codemender/cicd` when invoked from the repository root, and passes `docker/runner.Dockerfile` and context `.` when invoked from inside `codemender/cicd/`.
 
 ______________________________________________________________________
 
@@ -97,9 +104,9 @@ When `execution_mode = "cloud_run"`, `terraform/modules/gcp` and root `terraform
 2. **Disabled-by-Default Behavior:**
    - When both `cloudbuild_connection` and `cloudbuild_repository_id` are empty (`""`), zero Cloud Build 2nd-generation repository or trigger resources MUST be planned, and `cloudbuild_trigger_id` (and root `cloud_run_cloudbuild_trigger_id`) MUST be `null`.
 3. **2nd-Gen Repository & Trigger Provisioning:**
-   - When `cloudbuild_connection` is set (accepting either a short connection name or a full `projects/.../locations/.../connections/...` resource ID), `terraform/modules/gcp` MUST provision a regional 2nd-generation Cloud Build repository targeting the HTTPS Git clone URI (defaulting in root `terraform/` to `https://github.com/<github_owner>/codemender-runner.git` when `cloudbuild_repo_uri` is empty and `github_owner` is non-empty, and failing plan precondition validation when both are empty) and a regional Cloud Build push trigger bound to `<resource_prefix>-cloudbuild-sa`.
+   - When `cloudbuild_connection` is set (accepting either a short connection name or a full `projects/.../locations/.../connections/...` resource ID), `terraform/modules/gcp` MUST provision a regional 2nd-generation Cloud Build repository targeting the HTTPS Git clone URI (defaulting in root `terraform/` to `https://github.com/<github_owner>/ai-security.git` when `cloudbuild_repo_uri` is empty and `github_owner` is non-empty, and failing plan precondition validation when both are empty) and a regional Cloud Build push trigger bound to `<resource_prefix>-cloudbuild-sa`.
    - When `cloudbuild_repository_id` is set instead, `terraform/modules/gcp` MUST attach the regional push trigger directly to that pre-linked repository without creating a duplicate `google_cloudbuildv2_repository` resource.
-   - The push trigger MUST execute `cloudbuild.yaml` on branch pushes matching `cloudbuild_trigger_branch_regex`, filter `included_files` to container build inputs (`docker/runner.Dockerfile`, `.dockerignore`, `cloudbuild.yaml`, `packages/codemender/**`, `packages/launcher/**`) while excluding test files via `ignored_files` (`packages/codemender/**/*_test.py`, `packages/codemender/**/test_*.py`, `packages/codemender/**/testdata/**`, `packages/launcher/**/*_test.py`, `packages/launcher/**/test_*.py`, `packages/launcher/**/testdata/**`), and pass `_REGION`, `_REPO_NAME`, and `_JOB_NAME` substitutions.
+   - The push trigger MUST execute `codemender/cicd/cloudbuild.yaml` on branch pushes matching `cloudbuild_trigger_branch_regex`, filter `included_files` to container build inputs (`codemender/cicd/docker/runner.Dockerfile`, `codemender/cicd/.dockerignore`, `codemender/cicd/cloudbuild.yaml`, `codemender/cicd/packages/codemender/**`, `codemender/cicd/packages/launcher/**`) while excluding test files via `ignored_files` (`codemender/cicd/packages/codemender/**/*_test.py`, `codemender/cicd/packages/codemender/**/test_*.py`, `codemender/cicd/packages/codemender/**/testdata/**`, `codemender/cicd/packages/launcher/**/*_test.py`, `codemender/cicd/packages/launcher/**/test_*.py`, `codemender/cicd/packages/launcher/**/testdata/**`), and pass `_REGION`, `_REPO_NAME`, and `_JOB_NAME` substitutions.
 
 #### Scenario: Default `cloud_run` Plan Omits Cloud Build Trigger Resources
 
@@ -111,8 +118,8 @@ When `execution_mode = "cloud_run"`, `terraform/modules/gcp` and root `terraform
 
 - **GIVEN** `execution_mode = "cloud_run"`, `github_owner = "acme-org"`, and `cloudbuild_connection = "github-conn"` in root `terraform/`
 - **WHEN** `terraform plan` is executed
-- **THEN** a regional 2nd-generation Cloud Build repository is planned in `var.gcp_region` under connection `"projects/<project>/locations/<region>/connections/github-conn"` with remote URI `"https://github.com/acme-org/codemender-runner.git"`
-- **AND** a regional Cloud Build push trigger is planned executing `"cloudbuild.yaml"` on branch pattern `"^main$"` with container input path filters, `_JOB_NAME` set to the runner Cloud Run Job name, and its service account bound to `<resource_prefix>-cloudbuild-sa`.
+- **THEN** a regional 2nd-generation Cloud Build repository is planned in `var.gcp_region` under connection `"projects/<project>/locations/<region>/connections/github-conn"` with remote URI `"https://github.com/acme-org/ai-security.git"`
+- **AND** a regional Cloud Build push trigger is planned executing `"codemender/cicd/cloudbuild.yaml"` on branch pattern `"^main$"` with container input path filters, `_JOB_NAME` set to the runner Cloud Run Job name, and its service account bound to `<resource_prefix>-cloudbuild-sa`.
 
 #### Scenario: Rejecting `cloudbuild_connection` Without Repository URI When `github_owner` Is Empty
 

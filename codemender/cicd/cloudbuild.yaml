@@ -48,12 +48,18 @@ steps:
           TAG="${SHORT_SHA}"
         fi
         IMAGE_REPO="${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO_NAME}/codemender-runner"
+        BUILD_CONTEXT="."
+        DOCKERFILE="docker/runner.Dockerfile"
+        if [ ! -f "$$DOCKERFILE" ] && [ -f "codemender/cicd/docker/runner.Dockerfile" ]; then
+          BUILD_CONTEXT="codemender/cicd"
+          DOCKERFILE="codemender/cicd/docker/runner.Dockerfile"
+        fi
         docker build \
-          -f docker/runner.Dockerfile \
+          -f "$$DOCKERFILE" \
           --build-arg "CM_VERSION=$$CM_VERSION_OVERRIDE" \
           -t "$$IMAGE_REPO:$$TAG" \
           -t "$$IMAGE_REPO:latest" \
-          .
+          "$$BUILD_CONTEXT"
         docker push --all-tags "$$IMAGE_REPO"
 
   # Step 2: Update Cloud Run Job when _JOB_NAME is non-empty (skipped during Day-0 bootstrap)

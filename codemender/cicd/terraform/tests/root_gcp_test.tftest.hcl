@@ -170,6 +170,11 @@ run "cloud_run_mode_cloudbuild_trigger_auto_derives_github_repo_uri" {
     condition     = output.cloud_run_cloudbuild_trigger_id == "projects/test-codemender-project/locations/us-central1/triggers/codemender-runner-image"
     error_message = "Expected cloud_run_cloudbuild_trigger_id output to expose the created trigger ID."
   }
+
+  assert {
+    condition     = module.gcp[0].cloudbuild_repo_uri == "https://github.com/test-org/ai-security.git"
+    error_message = "Expected root module to auto-derive ai-security.git remote_uri from github_owner."
+  }
 }
 
 run "cloud_run_mode_gitlab_only_auto_wiring" {
