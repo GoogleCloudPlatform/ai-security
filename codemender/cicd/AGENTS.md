@@ -1,7 +1,7 @@
 # CodeMender CI/CD: Spec-Driven Development (SDD) Project Rules
 
 These rules apply to everything under `codemender/cicd/`. This toolkit lives in
-a subdirectory of the `ai-security` monorepo, so **every path in this file, in
+a subdirectory of the `ai-security` repository, so **every path in this file, in
 specs, and in `Governing:` comments is relative to `codemender/cicd/`, not the
 repository root.** Run project tooling (for example `make test`) from this
 directory.
