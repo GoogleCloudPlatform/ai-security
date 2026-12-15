@@ -145,13 +145,19 @@ flowchart TD
 ## Deployment & Rollback
 
 - The upstream repository's root GitHub Actions workflow builds and verifies
-  `docker/runner.Dockerfile` (without pushing to GHCR) because this repository
-  distributes source files only.
+  `codemender/cicd/docker/runner.Dockerfile` (without pushing to GHCR) because
+  this repository distributes source files only.
 - Operators automate building and publishing images to their own container
-  registry using the template workflow
-  `codemender/cicd/.github/workflows/codemender-cicd-build-image.yml` (GHCR) or
-  `cloudbuild.yaml` (Artifact Registry), and roll back by pinning `runner_image`
-  or the Cloud Run image tag to a previous verified tag.
+  registry by copying one of two GHCR templates, or by configuring
+  `cloudbuild.yaml` (Artifact Registry), and roll back by pinning
+  `runner_image` or the Cloud Run image tag to a previous verified tag:
+  - `codemender/cicd/.github/workflows/codemender-cicd-build-image.yml` builds
+    a repository whose root is a copy of `codemender/cicd/`.
+  - `codemender/cicd/.github/workflows/codemender-cicd-build-image-upstream.yml`
+    checks out upstream `GoogleCloudPlatform/ai-security`, polls for runner
+    source changes, and publishes to repo-scoped
+    `ghcr.io/<owner>/<repo>/codemender-runner`, so the consumer repository
+    needs no copy of the source.
 
 > [!NOTE]
 > `docker/runner.Dockerfile` currently retains pre-installed multi-language toolchains (Node.js, OpenJDK, Go) alongside the unified `cm-worker` container contract pending post-launch BYOI toolchain extraction.

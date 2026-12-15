@@ -100,9 +100,13 @@ docker push <your-registry>/codemender-runner:<tag>
 ```
 
 - **Automate image builds:** Instead of building manually, you can automate
-  rebuilds and registry pushes in CI—copy the template workflow
+  rebuilds and registry pushes in CI. Copy
   [`codemender-cicd-build-image.yml`](../../.github/workflows/codemender-cicd-build-image.yml)
-  into your own repository to auto-publish to your org's GHCR, or use a Cloud
+  if your repository is a copy of `codemender/cicd/`, or
+  [`codemender-cicd-build-image-upstream.yml`](../../.github/workflows/codemender-cicd-build-image-upstream.yml)
+  to auto-publish from upstream `GoogleCloudPlatform/ai-security` to your
+  repository's GHCR namespace (`ghcr.io/<owner>/<repo>/codemender-runner`), or
+  use a Cloud
   Build trigger with [`cloudbuild.yaml`](../../cloudbuild.yaml) for Artifact
   Registry. See
   [Automated Container Build & Publishing in `../../docker/README.md`](../../docker/README.md#3-automated-container-build--publishing)

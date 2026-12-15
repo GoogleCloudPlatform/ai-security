@@ -1,4 +1,4 @@
-# `repohost` Package (Repository Hosting & `cm-github` CLI)
+# `repohost` Package (Repository Hosting & CI CLIs)
 
 ## Overview
 
@@ -20,17 +20,15 @@ control-plane entrypoints that connect pull/merge requests to sandboxed
   `SecurityGate`), and hermetic test fake, keeping VCS credentials (`GITHUB_TOKEN`,
   `CODEMENDER_GITLAB_TOKEN`, PR/MR comments, and workflow artifacts) out of
   `packages/launcher` containers.
-- **`repohost.gitlab` *(template & job image shipped; Python CLI/adapter pending implementation)*:**
-  `templates/codemender.yml`, `docker/gitlab.Dockerfile` (`cm-gitlab` wrapper on
-  the job image `PATH`), and the `repohost[gitlab]` package extra ship today, while
-  the `repohost.gitlab` CLI modules and `GitLabRepoHost` REST adapter are specified in the
-  [GitLab Component Specification](../../docs/openspec/specs/tech/components/gitlab/spec.md)
-  *(pending implementation)*.
+- **`repohost.gitlab` (`cm-gitlab` console script):** Runs GitLab CI merge
+  request diff scans on Cloud Run Jobs, posts sticky MR summary notes, and
+  delivers inline suggestions or unified diff patch comments
+  ([GitLab Component Specification](../../docs/openspec/specs/tech/components/gitlab/spec.md)).
 
 ## Platform Setup Guides
 
 - [GitHub Actions Setup & Usage Guide](../../.github/SETUP.md)
-- [GitLab Component Specification *(Pending Implementation)*](../../docs/openspec/specs/tech/components/gitlab/spec.md)
+- [GitLab CI Setup & Usage Guide](../../docs/user-guides/gitlab-setup.md)
 
 ## Development & Testing
 

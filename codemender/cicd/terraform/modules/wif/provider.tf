@@ -15,7 +15,7 @@
 # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0001
 
 terraform {
-  required_version = ">= 1.5.0"
+  required_version = ">= 1.9.0"
   required_providers {
     google = {
       source  = "hashicorp/google"

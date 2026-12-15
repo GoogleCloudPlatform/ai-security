@@ -74,7 +74,7 @@ Implementing [Launcher REQ-0009](../launcher/spec.md#req-0009) and [CodeMender R
 
 ### REQ-0005: In-Process WIF Impersonation {#req-0005}
 
-Implementing [Security and Trust Zones REQ-0004](../../systems/security-and-trust-zones/spec.md#req-0004): `cm-gitlab` MUST exchange `GCP_OIDC_TOKEN` via WIF in-process to impersonate the project's `GCP_SERVICE_ACCOUNT` ([Terraform REQ-0004](../terraform/spec.md#req-0004)), writing `0600` credential files outside `$CI_PROJECT_DIR` and deleting them on exit. It MUST ignore any pre-existing `GOOGLE_APPLICATION_CREDENTIALS` (logging that it did), never fall back to the runner VM's identity, never log `GCP_OIDC_TOKEN`, and exit `1` before starting Cloud Run if `GCP_OIDC_TOKEN` is missing.
+Implementing [Security and Trust Zones REQ-0004](../../systems/security-and-trust-zones/spec.md#req-0004): `cm-gitlab` MUST exchange `GCP_OIDC_TOKEN` via WIF in-process to impersonate the configured `GCP_SERVICE_ACCOUNT` ([Terraform REQ-0004](../terraform/spec.md#req-0004)), writing `0600` credential files outside `$CI_PROJECT_DIR` and deleting them on exit. It MUST ignore any pre-existing `GOOGLE_APPLICATION_CREDENTIALS` (logging that it did), never fall back to the runner VM's identity, never log `GCP_OIDC_TOKEN`, and exit `1` before starting Cloud Run if `GCP_OIDC_TOKEN` is missing.
 
 #### Scenario: Failing without an ID token
 

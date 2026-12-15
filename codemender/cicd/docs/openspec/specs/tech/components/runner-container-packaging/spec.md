@@ -131,30 +131,54 @@ ______________________________________________________________________
 ### REQ-0005: Automated Container Build CI Workflow {#req-0005}
 
 The repository MUST provide a root GitHub Actions workflow
-(`.github/workflows/codemender-cicd-build-image.yml`) that builds (`context: .`,
-`file: docker/runner.Dockerfile`) and verifies the lean container
-image upon changes to `docker/runner.Dockerfile`, `.dockerignore`,
-`packages/codemender/**`, or `packages/launcher/**`, supporting dual CLI binary
+(`.github/workflows/codemender-cicd-build-image.yml`) that builds (`context:
+codemender/cicd`, `file: codemender/cicd/docker/runner.Dockerfile`) and verifies
+the lean container image upon changes to
+`codemender/cicd/docker/runner.Dockerfile`, `codemender/cicd/.dockerignore`,
+`codemender/cicd/packages/codemender/**`, `codemender/cicd/packages/launcher/**`,
+or `.github/workflows/codemender-cicd-build-image.yml`, supporting dual CLI binary
 sourcing (Artifact Registry production releases vs. manual custom binary URLs).
 Because the upstream repository distributes source files only, the root workflow
 MUST keep read-only permissions (`contents: read` without `packages: write`) and
-MUST NOT log in to or push prebuilt container images to GHCR.
-The standalone customer template workflow
-(`codemender/cicd/.github/workflows/codemender-cicd-build-image.yml`) MUST keep
-the same build and contract-verification steps while retaining GHCR publishing
-so customers can copy or fork it to automate builds in their own repositories.
-Both workflows' image contract verification step MUST assert that
-`ENTRYPOINT ["cm-worker"]` is configured, that `cm-worker` and `cm-runner`
-resolve cleanly from `/opt/codemender/venv`, and that
-`docker run --rm --entrypoint cm-runner <image> version` succeeds.
+MUST NOT log in to or push prebuilt container images to GHCR. The local-source
+template workflow
+(`codemender/cicd/.github/workflows/codemender-cicd-build-image.yml`), for
+repositories whose root is a copy of `codemender/cicd/`, MUST keep the same
+build (`context: .`, `file: docker/runner.Dockerfile`) and
+contract-verification steps as the root workflow while retaining GHCR
+publishing. The upstream-source template workflow
+(`codemender/cicd/.github/workflows/codemender-cicd-build-image-upstream.yml`),
+for repositories that do not contain a copy of `codemender/cicd/`, MUST check
+out the public upstream `GoogleCloudPlatform/ai-security` source (`context:
+codemender/cicd`, `file: codemender/cicd/docker/runner.Dockerfile`), trigger on
+scheduled upstream polling (skipping scheduled rebuilds when the upstream runner
+source tree matches the published image's `org.codemender.upstream-source-sha`
+OCI label), workflow-file `push`/`pull_request` events, and
+`workflow_dispatch`, run the same contract-verification checks, and publish to a
+repo-scoped GHCR default
+(`ghcr.io/<owner>/<repo>/codemender-runner:{latest,<upstream-sha>}`) or
+exclusively to a `ghcr.io/*` `vars.CODEMENDER_RUNNER_IMAGE` target (plus
+`:<upstream-sha>` in that package) with `org.opencontainers.image.source`
+linking the package to the consumer repository. Both workflows' image contract
+verification step MUST assert that `ENTRYPOINT ["cm-worker"]` is configured,
+that `cm-worker` and `cm-runner` resolve cleanly from `/opt/codemender/venv`,
+and that `docker run --rm --entrypoint cm-runner <image> version` succeeds.
 
-#### Scenario: Upstream CI Verifies Without Publishing While Customer Template Retains Publishing
+#### Scenario: Upstream CI Verifies Without Publishing While Consumer Template Automates GHCR Builds
 
-- **GIVEN** a pull request or push to `main` modifies `packages/codemender/`,
-  `packages/launcher/`, `.dockerignore`, or `docker/runner.Dockerfile`
+- **GIVEN** a pull request or push to `main` modifies
+  `codemender/cicd/packages/codemender/`, `codemender/cicd/packages/launcher/`,
+  `codemender/cicd/.dockerignore`, or
+  `codemender/cicd/docker/runner.Dockerfile`
 - **WHEN** the root CI workflow runs in the upstream repository
 - **THEN** it MUST build the lean image with layer caching and verify the
   `ENTRYPOINT ["cm-worker"]` and `cm-runner` contracts
 - **AND** it MUST NOT publish the image to GHCR or request `packages: write`
-- **AND** the standalone customer template workflow MUST keep matching build and
-  verification steps plus GHCR publishing for operator-owned repositories.
+- **AND** the local-source template workflow MUST keep matching build and
+  verification steps plus GHCR publishing for repositories whose root is a copy
+  of `codemender/cicd/`
+- **AND** the upstream-source template workflow MUST build from upstream
+  `GoogleCloudPlatform/ai-security` with matching verification checks, skip
+  no-op scheduled polls when upstream runner source files are unchanged, and
+  publish to the consumer repository's GHCR namespace without colliding with
+  org-level packages.

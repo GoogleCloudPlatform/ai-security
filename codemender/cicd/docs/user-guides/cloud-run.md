@@ -18,14 +18,15 @@ For architecture specifications, see
 
 1. **Keyless WIF Authentication:** The CI runner exchanges its OIDC JWT for a
    short-lived Google Cloud token impersonating the WIF caller service account
-   (`codemender-wif-sa`).
+   (`codemender-wif-sa` for GitHub, or `codemender-gitlab-wif-sa` for GitLab).
 2. **GCS Transit & Artifact Cache (`gs://`):** Source checkout archives and scan
    artifacts are uploaded to a dedicated Google Cloud Storage transit bucket
    (`gs://<prefix>-reports-<suffix>`) configured with an automatic object
    lifecycle TTL (`reports_bucket_ttl_days = 7` by default).
 3. **Dual-SA Isolation Boundary
    ([Security and Trust Zones Decision 3](../openspec/specs/tech/systems/security-and-trust-zones/design.md#decision-3-mode-switched-least-privilege-gcp-wif-local-single-sa-vs-cloud_run-coordinatorworker-dual-sa-split)):**
-   - **WIF Caller SA (`codemender-wif-sa`):** Granted only
+   - **WIF Caller SA (`codemender-wif-sa` for GitHub,
+     `codemender-gitlab-wif-sa` for GitLab):** Granted only
      `roles/run.developer`, `roles/storage.objectUser` on the transit bucket,
      and `roles/iam.serviceAccountUser` (`actAs`) on the Cloud Run runtime
      service account (`codemender-runner-sa`).
@@ -108,10 +109,11 @@ or `packages/launcher/`) change on `main`, complete the following two steps:
 
 ### 1. Dual-SA IAM & Workload Identity Federation
 
-- **WIF Caller Service Account (`codemender-wif-sa`):** Provision a Workload
+- **WIF Caller Service Account (`codemender-wif-sa` for GitHub,
+  `codemender-gitlab-wif-sa` for GitLab):** Provision a Workload
   Identity Pool and OIDC Provider trusting your CI platform's OIDC issuer, bind
-  `roles/iam.workloadIdentityUser` to `codemender-wif-sa`, and grant
-  `codemender-wif-sa`:
+  `roles/iam.workloadIdentityUser` to the WIF caller service account, and grant
+  it:
   - `roles/run.developer` (to trigger and monitor Cloud Run Job executions),
   - `roles/storage.objectUser` on the GCS transit bucket, and
   - `roles/iam.serviceAccountUser` (`iam.serviceAccounts.actAs`) on the Cloud

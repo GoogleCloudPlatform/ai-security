@@ -28,6 +28,12 @@ variable "gcp_region" {
   type        = string
   default     = "us-central1"
   description = "The GCP region for resource deployment."
+
+  # Governing: docs/openspec/specs/tech/components/terraform/spec.md#req-0002
+  validation {
+    condition     = var.execution_mode != "cloud_run" || (length(trimspace(var.gcp_region)) > 0 && lower(trimspace(var.gcp_region)) != "global")
+    error_message = "gcp_region must be a regional Google Cloud location (for example, 'us-central1') when execution_mode is 'cloud_run'; 'global' and empty values are not valid."
+  }
 }
 
 variable "gcp_service_account_id" {
@@ -53,11 +59,17 @@ variable "gcp_wif_provider_id" {
 variable "execution_mode" {
   type        = string
   default     = "local"
-  description = "Execution mode for GitHub Actions workflows: 'local' (runs cm-runner on runner with Vertex AI access) or 'cloud_run' (stages repository to GCS transit bucket and invokes Cloud Run Job)."
+  description = "Execution mode for CI/CD workflows: 'local' (runs cm-runner on runner with Vertex AI access) or 'cloud_run' (stages repository to GCS transit bucket and invokes Cloud Run Job)."
 
   validation {
     condition     = contains(["local", "cloud_run"], var.execution_mode)
     error_message = "execution_mode must be either 'local' or 'cloud_run'."
+  }
+
+  # Governing: docs/openspec/specs/tech/components/terraform-gitlab/spec.md#req-0001
+  validation {
+    condition     = var.gitlab == null || var.execution_mode == "cloud_run"
+    error_message = "execution_mode must be 'cloud_run' when gitlab is configured; 'local' execution mode is not supported for GitLab CI."
   }
 }
 
@@ -222,6 +234,18 @@ variable "github_owner" {
   type        = string
   default     = ""
   description = "GitHub organization name (e.g. 'my-org') or username (e.g. 'octocat'). Required if github_scope_type is 'org' or 'user'."
+
+  # Check only non-sensitive host activation inputs so sensitive auth vars never taint
+  # module.wif for_each keys while rejecting configs with zero configured platforms.
+  validation {
+    condition = (
+      var.gitlab != null ||
+      trimspace(var.github_owner) != "" ||
+      length(var.github_repositories) > 0 ||
+      var.github_scope_type != "org"
+    )
+    error_message = "At least one repository host must be configured: set GitHub inputs (github_owner, github_repositories, or github_scope_type) or configure the gitlab object."
+  }
 }
 
 variable "github_scope_type" {
@@ -272,4 +296,51 @@ variable "github_mgmt_token" {
   default     = null
   sensitive   = true
   description = "Personal access token (classic or fine-grained) for GitHub provider authentication when not using GitHub App or ambient auth."
+}
+
+# --- GitLab Platform Configuration ---
+
+# modules/gitlab/variables.tf repeats these HTTPS URL and positive numeric ID
+# validations so standalone child-module callers enforce the same rules; keep both in sync.
+# Governing: docs/openspec/specs/tech/components/terraform-gitlab/spec.md#req-0001
+variable "gitlab" {
+  type = object({
+    url                 = optional(string, "https://gitlab.com")
+    allowed_group_ids   = optional(list(string), [])
+    allowed_project_ids = optional(list(string), [])
+  })
+  default     = null
+  description = "Optional GitLab CI WIF and CI/CD variable configuration. Set to activate GitLab (requires execution_mode = 'cloud_run' and a regional gcp_region)."
+
+  validation {
+    condition = (
+      var.gitlab == null ? true :
+      can(regex("^https://[^/\\s?#]+(/[^\\s?#]*)?$", trimspace(var.gitlab.url)))
+    )
+    error_message = "gitlab.url must be a valid HTTPS URL (for example, 'https://gitlab.com' or 'https://gitlab.example.com')."
+  }
+
+  validation {
+    condition = (
+      var.gitlab == null ? true :
+      length(var.gitlab.allowed_group_ids) + length(var.gitlab.allowed_project_ids) > 0
+    )
+    error_message = "gitlab.allowed_group_ids or gitlab.allowed_project_ids must contain at least one positive numeric GitLab ID."
+  }
+
+  validation {
+    condition = (
+      var.gitlab == null ? true :
+      alltrue([for group_id in var.gitlab.allowed_group_ids : group_id != null && can(regex("^[1-9][0-9]*$", group_id))])
+    )
+    error_message = "Each entry in gitlab.allowed_group_ids must be a positive numeric GitLab group ID (digits only, no names, paths, or wildcards)."
+  }
+
+  validation {
+    condition = (
+      var.gitlab == null ? true :
+      alltrue([for project_id in var.gitlab.allowed_project_ids : project_id != null && can(regex("^[1-9][0-9]*$", project_id))])
+    )
+    error_message = "Each entry in gitlab.allowed_project_ids must be a positive numeric GitLab project ID (digits only, no names, paths, or wildcards)."
+  }
 }
