@@ -455,3 +455,6 @@ code.)*
 
 </details>
 
+## Troubleshooting
+
+For the three execution layers, log locations, common setup playbooks (auth/WIF, shallow clones, and `fix` exit code 3), and an escalation checklist, see the [Troubleshooting Guide](../docs/user-guides/troubleshooting.md).

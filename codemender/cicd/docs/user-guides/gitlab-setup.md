@@ -238,3 +238,5 @@ Do not set `CODEMENDER_BACKEND` or any `CODEMENDER_SANDBOX_*` variable. Because 
 2. **Sign-in fails for a project in a subgroup:** Add the immediate parent subgroup's numeric ID to `allowed_group_ids`, or list the project ID in `allowed_project_ids`.
 3. **Scan fails to diff on shallow clones:** Keep `git_depth: "0"` so the source head, diff base, and common ancestor exist locally.
 4. **Scan skipped on a fork MR or merge train:** CodeMender skips fork MRs for security, and merge train pipelines are not supported.
+
+For the full troubleshooting reference (execution layers, log locations, Cloud Logging and GCS inspection commands, `fix` exit code 3, and the escalation checklist), see the [Troubleshooting Guide](troubleshooting.md).
