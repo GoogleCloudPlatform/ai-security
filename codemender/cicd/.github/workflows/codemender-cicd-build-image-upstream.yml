@@ -59,6 +59,21 @@ on:
         required: false
         default: ''
         type: string
+      install_node:
+        description: 'Install Node.js/npm/Corepack toolchain in runner image'
+        required: false
+        default: true
+        type: boolean
+      install_java:
+        description: 'Install OpenJDK 17/Maven/Gradle toolchain in runner image'
+        required: false
+        default: true
+        type: boolean
+      install_go:
+        description: 'Install Go toolchain in runner image'
+        required: false
+        default: true
+        type: boolean
 
 concurrency:
   group: codemender-build-image-upstream-${{ github.ref }}
@@ -69,6 +84,10 @@ env:
   UPSTREAM_REPO: GoogleCloudPlatform/ai-security
   # TODO (optional): Pin to a release tag or 40-char commit SHA for reproducible builds.
   UPSTREAM_REF: main
+  # TODO (optional): Set to 'false' to omit unused language toolchains and shrink image/CVE surface.
+  INSTALL_NODE: 'true'
+  INSTALL_JAVA: 'true'
+  INSTALL_GO: 'true'
 
 permissions: {}
 
@@ -139,9 +158,15 @@ jobs:
           UPSTREAM_REF: ${{ inputs.upstream_ref || env.UPSTREAM_REF }}
           EVENT_NAME: ${{ github.event_name }}
           TARGET_IMAGE: ${{ steps.target.outputs.image }}
+          INSTALL_NODE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.install_node) || env.INSTALL_NODE }}
+          INSTALL_JAVA: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.install_java) || env.INSTALL_JAVA }}
+          INSTALL_GO: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.install_go) || env.INSTALL_GO }}
         run: |
           set -euo pipefail
           UPSTREAM_REF="${UPSTREAM_REF//[[:space:]]/}"
+          INSTALL_NODE="${INSTALL_NODE:-true}"
+          INSTALL_JAVA="${INSTALL_JAVA:-true}"
+          INSTALL_GO="${INSTALL_GO:-true}"
           if [[ ! "${UPSTREAM_REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
             echo "::error::Invalid UPSTREAM_REPO '${UPSTREAM_REPO}'."
             exit 1
@@ -161,7 +186,9 @@ jobs:
             echo "::error::Upstream runner paths under codemender/cicd/ not found at ${UPSTREAM_REPO}@${COMMIT_SHA}."
             exit 1
           fi
-          SOURCE_SHA="$(printf '%s\n' "${TREE_LIST}" | sha256sum | awk '{print $1}')"
+          SOURCE_SHA="$(printf '%s\nINSTALL_NODE=%s\nINSTALL_JAVA=%s\nINSTALL_GO=%s\n' \
+            "${TREE_LIST}" "${INSTALL_NODE}" "${INSTALL_JAVA}" "${INSTALL_GO}" \
+            | sha256sum | awk '{print $1}')"
           SHOULD_BUILD="true"
           if [[ "${EVENT_NAME}" == "schedule" ]]; then
             if inspect_json="$(docker buildx imagetools inspect "${TARGET_IMAGE}" --format '{{json .Image}}' 2>/dev/null)"; then
@@ -176,6 +203,9 @@ jobs:
             echo "commit_sha=${COMMIT_SHA}"
             echo "source_sha=${SOURCE_SHA}"
             echo "should_build=${SHOULD_BUILD}"
+            echo "install_node=${INSTALL_NODE}"
+            echo "install_java=${INSTALL_JAVA}"
+            echo "install_go=${INSTALL_GO}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Checkout Upstream CodeMender Source
@@ -207,11 +237,18 @@ jobs:
           build-args: |
             CM_VERSION=${{ inputs.cm_version || '' }}
             CM_URL=${{ inputs.cm_custom_url || '' }}
+            INSTALL_NODE=${{ steps.upstream.outputs.install_node }}
+            INSTALL_JAVA=${{ steps.upstream.outputs.install_java }}
+            INSTALL_GO=${{ steps.upstream.outputs.install_go }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Verify Image Contract
         if: steps.upstream.outputs.should_build == 'true'
+        env:
+          INSTALL_NODE: ${{ steps.upstream.outputs.install_node }}
+          INSTALL_JAVA: ${{ steps.upstream.outputs.install_java }}
+          INSTALL_GO: ${{ steps.upstream.outputs.install_go }}
         run: |
           ENTRYPOINT=$(docker inspect --format='{{json .Config.Entrypoint}}' codemender-runner:test)
           CMD=$(docker inspect --format='{{json .Config.Cmd}}' codemender-runner:test)
@@ -221,6 +258,16 @@ jobs:
           test "$CMD" = 'null' || test "$CMD" = '[]'
           docker run --rm --entrypoint /opt/codemender/venv/bin/python codemender-runner:test -c "import codemender, codemender.runner, codemender.sarif, codemender.vcs, launcher, launcher.worker, launcher.cache, launcher.cache.gcs, launcher.cloudrun.client, gcsfs, google.cloud.storage"
           docker run --rm --entrypoint /opt/codemender/venv/bin/python codemender-runner:test -c "import importlib.util; assert importlib.util.find_spec('repohost') is None; assert importlib.util.find_spec('artifactstore') is None"
+          if [[ "${INSTALL_NODE}" == "true" ]]; then
+            docker run --rm --entrypoint node codemender-runner:test --version
+            docker run --rm --entrypoint npm codemender-runner:test --version
+          fi
+          if [[ "${INSTALL_JAVA}" == "true" ]]; then
+            docker run --rm --entrypoint java codemender-runner:test -version
+          fi
+          if [[ "${INSTALL_GO}" == "true" ]]; then
+            docker run --rm --entrypoint go codemender-runner:test version
+          fi
 
       - name: Verify Version Command
         if: steps.upstream.outputs.should_build == 'true'
