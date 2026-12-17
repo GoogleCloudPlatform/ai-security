@@ -239,4 +239,4 @@ Do not set `CODEMENDER_BACKEND` or any `CODEMENDER_SANDBOX_*` variable. Because 
 3. **Scan fails to diff on shallow clones:** Keep `git_depth: "0"` so the source head, diff base, and common ancestor exist locally.
 4. **Scan skipped on a fork MR or merge train:** CodeMender skips fork MRs for security, and merge train pipelines are not supported.
 
-For the full troubleshooting reference (execution layers, log locations, Cloud Logging and GCS inspection commands, `fix` exit code 3, and the escalation checklist), see the [Troubleshooting Guide](troubleshooting.md).
+For symptom-based triage, log locations, Cloud Logging and GCS inspection commands, `fix` exit code 3, timeouts, and the escalation checklist, see the [Troubleshooting Guide](troubleshooting.md).
