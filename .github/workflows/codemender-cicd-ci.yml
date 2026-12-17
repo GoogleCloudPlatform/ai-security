@@ -52,6 +52,7 @@ jobs:
           python-version: '3.11'
       # Governing: docs/openspec/specs/tech/systems/codemender-runner/spec.md#req-0001
       # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0005
+      # Governing: docs/openspec/specs/tech/components/telemetry/spec.md#req-0001
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -60,7 +61,11 @@ jobs:
             -e ./packages/codemender \
             -e "./packages/launcher[cloudrun]" \
             -e "./packages/repohost[github,gitlab]" \
+            -e ./packages/telemetry \
             pytest pytest-cov
+      - name: Verify base telemetry install excludes BigQuery
+        run: |
+          python -c "import importlib.util, telemetry; assert importlib.util.find_spec('google.cloud.bigquery') is None; telemetry.NoOpTelemetrySink().close()"
       - name: Run package unit tests
         run: make test-package
       - name: Run script unit tests
