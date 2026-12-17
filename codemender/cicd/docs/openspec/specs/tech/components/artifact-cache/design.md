@@ -232,6 +232,9 @@ classDiagram
             +finding_count: int
             +artifacts: dict[str, str]
             +error: str | None
+            +cm_version: str | None
+            +cm_stats: dict[str, Any] | None
+            +error_code: str | None
             +from_dict(data: Mapping)$ ExecutionReceipt
             +to_dict() dict
         }
@@ -524,14 +527,18 @@ class ExecutionReceipt(_JsonWireModel):
   finding_count: int = 0              # Non-negative int (>= 0; non-dismissed finding count per Verify REQ-0005)
   artifacts: dict[str, str] = attrs.Factory(dict)  # Worker role ("log", "sarif", "report", "patch") -> relative cache key
   error: str | None = None            # Optional non-empty diagnostic message; None on exit_code == 0 and normal exit 3 ("FAILURE" with no_fix)
+  cm_version: str | None = None       # Optional CodeMender CLI version captured in Zone 2 (omitted from to_dict when None)
+  cm_stats: dict[str, Any] | None = None  # Optional raw usage stats mapping from Zone 2 (hash=False; omitted from to_dict when None)
+  error_code: str | None = None       # Optional code-free failure category; None on SUCCESS and clean NO_FIX (omitted from to_dict when None)
 ```
 
-- **Validation Rules (`__attrs_post_init__` & `from_dict`):**
+- **Validation Rules (`__attrs_post_init__`, `from_dict`, & `to_dict`):**
   1. `status` must be in `VALID_RECEIPT_STATUSES` (`{"SUCCESS", "FAILURE"}`) with `status == "SUCCESS"` iff `exit_code == 0`; `command` must be a non-empty string (allowing `"unknown"` when `Worker` writes a failure receipt before the manifest command is known).
   2. `task_id` must be a non-empty single safe path segment.
   3. `exit_code` and `finding_count` must be `int` (not `bool`) with `finding_count >= 0`; `duration_seconds` must be a finite `int | float` (not `bool`) with `duration_seconds >= 0.0` (normalized with `round(value, 3)`).
-  4. Every value in `artifacts` must be a valid normalized relative cache key. Keys follow the deterministic role mapping in [Worker REQ-0006](../worker/spec.md#req-0006): `runner.log` $\rightarrow$ `"log"`, `*.sarif` $\rightarrow$ `"sarif"`, `*.md` $\rightarrow$ `"report"`, and `*.diff` $\rightarrow$ `"patch"`. Dict-valued `ExecutionReceipt.artifacts` is excluded from `__hash__` so the frozen model stays hashable.
-  5. Enforces `error is None` when `status == "SUCCESS"`, preserves `error=None` on normal `cm-runner fix` exit `3` (`status="FAILURE", exit_code=3, error=None` per [Fix REQ-0007](../fix/spec.md#req-0007) and [Launcher REQ-0004](../launcher/spec.md#req-0004)), and requires a non-empty `error` string whenever `exit_code not in (0, 3)`.
+  4. Every value in `artifacts` must be a valid normalized relative cache key. Keys follow the deterministic role mapping in [Worker REQ-0006](../worker/spec.md#req-0006): `runner.log` $\rightarrow$ `"log"`, `*.sarif` $\rightarrow$ `"sarif"`, `*.md` $\rightarrow$ `"report"`, and `*.diff` $\rightarrow$ `"patch"`. Dict-valued `ExecutionReceipt.artifacts` and `ExecutionReceipt.cm_stats` are excluded from `__hash__` so the frozen model stays hashable.
+  5. Enforces `error is None` and `error_code is None` when `status == "SUCCESS"`, preserves `error=None` and `error_code=None` on clean `cm-runner fix` exit `3` (`status="FAILURE", exit_code=3, error=None` per [Fix REQ-0007](../fix/spec.md#req-0007) and [Launcher REQ-0004](../launcher/spec.md#req-0004)), and requires a non-empty `error` string whenever `exit_code not in (0, 3)`.
+  6. `from_dict` ignores unknown keys so older outer CI workflows can deserialize receipts produced by newer worker images ([Telemetry REQ-0007](../telemetry/spec.md#req-0007)); `to_dict` omits `cm_version`, `cm_stats`, and `error_code` when `None` to preserve backward-compatible wire payloads.
 
 ### 5.3 `ArtifactCacheError` Hierarchy & Exit-Code Mapping (`launcher.cache.errors`)
 

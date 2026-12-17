@@ -675,6 +675,7 @@ class Workflow:
 
     return unique_findings, fp_to_task_id, task_to_fp
 
+  # Governing: docs/openspec/specs/tech/components/telemetry/spec.md#req-0002
   @staticmethod
   def _is_clean_no_fix(fix_outcome: FixOutcome) -> bool:
     """Returns True when a fix completed cleanly without producing a patch."""
@@ -683,7 +684,7 @@ class Workflow:
     receipt = fix_outcome.receipt
     if receipt is None:
       return False
-    if receipt.exit_code == 3:
+    if receipt.exit_code == 3 and receipt.error_code is None:
       return True
     error = fix_outcome.error or ""
     if receipt.status == "SUCCESS":

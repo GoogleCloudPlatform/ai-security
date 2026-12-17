@@ -361,15 +361,20 @@ or imports the other (`Launcher --> ArtifactCache <-- Worker`):
    - **`ExecutionReceipt` ([design.md Section 5.2](design.md#52-executionreceipt-taskstask_idoutputreceiptjson)):**
      Immutable value object (`status`, `exit_code`, `command`, `task_id`,
      `started_at`, `completed_at`, `duration_seconds`, `finding_count`,
-     `artifacts`, `error`) validating `status` in `{"SUCCESS", "FAILURE"}`
-     (`status == "SUCCESS"` iff `exit_code == 0`), finite `duration_seconds >= 0.0`
-     rounded to three decimal places, and `command` as a non-empty string
-     (canonical commands `"init"`, `"find-diff"`, `"fix"`, `"verify"`, or
-     `"unknown"` when `Worker` writes a failure receipt after a manifest load
-     error), preserving `error=None` on `exit_code == 0` and normal `cm-runner`
-     exit `3` ([Fix `REQ-0007`](../fix/spec.md#req-0007),
-     [Launcher REQ-0004](../launcher/spec.md#req-0004)), requiring a non-empty
-     `error` for non-zero exit codes other than `3`, and preserving
+     `artifacts`, `error`, plus optional transit metadata `cm_version`,
+     `cm_stats`, `error_code` omitted from serialized JSON when unset)
+     ignoring unknown JSON keys on read for forward-compatible rollout
+     ([Telemetry REQ-0007](../telemetry/spec.md#req-0007)), validating `status`
+     in `{"SUCCESS", "FAILURE"}` (`status == "SUCCESS"` iff `exit_code == 0`),
+     finite `duration_seconds >= 0.0` rounded to three decimal places, and
+     `command` as a non-empty string (canonical commands `"init"`,
+     `"find-diff"`, `"fix"`, `"verify"`, or `"unknown"` when `Worker` writes a
+     failure receipt after a manifest load error), preserving `error=None` and
+     `error_code=None` on `exit_code == 0` and clean `cm-runner` exit `3`
+     ([Fix `REQ-0007`](../fix/spec.md#req-0007),
+     [Launcher REQ-0004](../launcher/spec.md#req-0004),
+     [Telemetry REQ-0002](../telemetry/spec.md#req-0002)), requiring a
+     non-empty `error` for non-zero exit codes other than `3`, and preserving
      non-dismissed `finding_count` ([Verify `REQ-0005`](../verify/spec.md#req-0005)).
 2. **Typed Protocol Methods on `ArtifactCache`:**
    - **`get_manifest(task_id: str) -> RunManifest` &
