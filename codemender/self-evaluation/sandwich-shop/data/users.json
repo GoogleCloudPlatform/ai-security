@@ -1,0 +1,38 @@
+[
+  {
+    "id": 1,
+    "email": "admin@sandwich.shop",
+    "passwordHash": "0192023a7bbd73250516f069df18b500",
+    "name": "Master Chef & Admin",
+    "role": "admin",
+    "balance": 500.00,
+    "address": "100 Gourmet Way, Suite 1, San Francisco, CA"
+  },
+  {
+    "id": 2,
+    "email": "chef@sandwich.shop",
+    "passwordHash": "6b44685d523dfd0cc07fabc4bae2afde",
+    "name": "Head Sous Chef",
+    "role": "chef",
+    "balance": 150.00,
+    "address": "102 Kitchen St, San Francisco, CA"
+  },
+  {
+    "id": 3,
+    "email": "jimmy@sandwich.shop",
+    "passwordHash": "b7d4d2343af96616b372d0e362b8ca08",
+    "name": "Jimmy Sandwiches",
+    "role": "customer",
+    "balance": 25.00,
+    "address": "456 Hungry Lane, Apt 3B, New York, NY"
+  },
+  {
+    "id": 4,
+    "email": "alice@example.com",
+    "passwordHash": "5f4dcc3b5aa765d61d8327deb882cf99",
+    "name": "Alice Wonderland",
+    "role": "customer",
+    "balance": 10.00,
+    "address": "789 Bread Basket Rd, Austin, TX"
+  }
+]

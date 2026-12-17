@@ -1,0 +1,33 @@
+<!--
+ Copyright 2026 Google LLC
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100">
+  <!-- Top Bun -->
+  <path d="M 15 45 C 15 20, 85 20, 85 45 Z" fill="#D99B52" stroke="#8C4A15" stroke-width="3"/>
+  <!-- Sesame seeds -->
+  <ellipse cx="35" cy="32" rx="2" ry="1" fill="#FFF2CC" transform="rotate(-15 35 32)"/>
+  <ellipse cx="50" cy="28" rx="2" ry="1" fill="#FFF2CC"/>
+  <ellipse cx="65" cy="33" rx="2" ry="1" fill="#FFF2CC" transform="rotate(15 65 33)"/>
+  <!-- Lettuce -->
+  <path d="M 12 48 Q 20 42 28 48 Q 36 54 44 48 Q 52 42 60 48 Q 68 54 76 48 Q 84 42 88 48 L 86 52 L 14 52 Z" fill="#48B04F" stroke="#2B6B2F" stroke-width="2"/>
+  <!-- Tomato -->
+  <rect x="18" y="52" width="64" height="6" rx="3" fill="#E63946" stroke="#9A1622" stroke-width="2"/>
+  <!-- Cheese slice hanging down -->
+  <polygon points="20,58 80,58 60,68 40,68" fill="#FFB703" stroke="#D48600" stroke-width="2"/>
+  <!-- Patty / Pastrami Meat -->
+  <rect x="16" y="60" width="68" height="8" rx="4" fill="#6B3E26" stroke="#422415" stroke-width="2"/>
+  <!-- Bottom Bun -->
+  <path d="M 18 70 L 82 70 C 82 82, 18 82, 18 70 Z" fill="#D99B52" stroke="#8C4A15" stroke-width="3"/>
+</svg>

@@ -1,0 +1,112 @@
+[
+  {
+    "id": 1,
+    "name": "The Classic BLT",
+    "category": "Cold Subs",
+    "description": "Crisp thick-cut applewood smoked bacon, heirloom beefsteak tomatoes, fresh romaine lettuce, and herb aioli on toasted sourdough.",
+    "price": 9.99,
+    "ingredients": ["Applewood Bacon", "Heirloom Tomato", "Romaine Lettuce", "Herb Aioli", "Toasted Sourdough"],
+    "image": "/images/sandwiches/blt.svg",
+    "isVip": false,
+    "calories": 520
+  },
+  {
+    "id": 2,
+    "name": "Peppered Pastrami on Rye",
+    "category": "Artisan Melts",
+    "description": "Warm house-cured peppered beef pastrami piled high with melted Swiss cheese, spicy brown mustard, and sauerkraut on seeded marbled rye.",
+    "price": 13.49,
+    "ingredients": ["Peppered Pastrami", "Swiss Cheese", "Sauerkraut", "Spicy Brown Mustard", "Seeded Marble Rye"],
+    "image": "/images/sandwiches/pastrami.svg",
+    "isVip": false,
+    "calories": 740
+  },
+  {
+    "id": 3,
+    "name": "Reuben with Secret Sauce",
+    "category": "Artisan Melts",
+    "description": "Tender corned beef brisket, tangy Russian dressing, aged Gruyère, and crispy barrel-aged pickles grilled to golden perfection.",
+    "price": 12.99,
+    "ingredients": ["Corned Beef", "Russian Dressing", "Aged Gruyère", "Barrel Pickles", "Grilled Rye"],
+    "image": "/images/sandwiches/reuben.svg",
+    "isVip": false,
+    "calories": 710
+  },
+  {
+    "id": 4,
+    "name": "Triple-Decker Turkey Club",
+    "category": "Cold Subs",
+    "description": "Slow-roasted turkey breast, sharp cheddar cheese, honey cured bacon, avocado slices, and sun-dried tomato mayo on toasted brioche.",
+    "price": 11.99,
+    "ingredients": ["Roast Turkey", "Sharp Cheddar", "Honey Bacon", "Fresh Avocado", "Brioche"],
+    "image": "/images/sandwiches/club.svg",
+    "isVip": false,
+    "calories": 630
+  },
+  {
+    "id": 5,
+    "name": "Cubano Grande",
+    "category": "Hot Paninis",
+    "description": "Citrus-marinated mojo pulled pork, sweet smoked ham, Swiss cheese, dill pickle spears, and yellow mustard pressed on crusty Cuban bread.",
+    "price": 12.49,
+    "ingredients": ["Mojo Pork", "Smoked Ham", "Swiss Cheese", "Dill Pickles", "Cuban Bread"],
+    "image": "/images/sandwiches/cubano.svg",
+    "isVip": false,
+    "calories": 680
+  },
+  {
+    "id": 6,
+    "name": "Saigon Spicy Banh Mi",
+    "category": "Cold Subs",
+    "description": "Lemongrass grilled pork belly, pickled daikon and carrots, fresh cucumber, fiery jalapeños, and cilantro sprigs on a crackly French baguette.",
+    "price": 10.99,
+    "ingredients": ["Grilled Pork Belly", "Pickled Daikon & Carrot", "Cucumber", "Fresh Jalapeño", "Crusty Baguette"],
+    "image": "/images/sandwiches/banh-mi.svg",
+    "isVip": false,
+    "calories": 580
+  },
+  {
+    "id": 7,
+    "name": "Garden Harvest Veggie Panini",
+    "category": "Vegetarian",
+    "description": "Fire-roasted red bell peppers, marinated portobello mushroom, baby spinach, creamy garlic hummus, and feta crumble on focaccia.",
+    "price": 9.49,
+    "ingredients": ["Roasted Bell Peppers", "Portobello Mushrooms", "Baby Spinach", "Garlic Hummus", "Rosemary Focaccia"],
+    "image": "/images/sandwiches/veggie.svg",
+    "isVip": false,
+    "calories": 460
+  },
+  {
+    "id": 8,
+    "name": "Rustic Meatball Parmigiana",
+    "category": "Hot Paninis",
+    "description": "Grandma's recipe beef and pork meatballs simmered in San Marzano tomato sauce, smothered in molten mozzarella and parmesan on toasted ciabatta.",
+    "price": 12.99,
+    "ingredients": ["Handmade Meatballs", "San Marzano Marinara", "Fresh Mozzarella", "Parmigiano Reggiano", "Ciabatta"],
+    "image": "/images/sandwiches/meatball.svg",
+    "isVip": false,
+    "calories": 790
+  },
+  {
+    "id": 9,
+    "name": "Truffle Wagyu Melt",
+    "category": "Chef Specials",
+    "description": "A5 Miyazaki Wagyu ribeye shaved ultra-thin, black winter truffle butter, caramelized sweet onions, and 24-month Comte cheese on gold-leaf brioche.",
+    "price": 49.99,
+    "ingredients": ["A5 Wagyu Beef", "Black Truffle Butter", "Caramelized Onions", "24-Month Comte", "Gold-Leaf Brioche"],
+    "image": "/images/sandwiches/meatball.svg",
+    "isVip": true,
+    "calories": 890
+  },
+  {
+    "id": 10,
+    "name": "Caprese Pesto Supreme",
+    "category": "Vegetarian",
+    "description": "Creamy buffalo mozzarella, heirloom Roma tomatoes, wild arugula, housemade genovese basil pesto, and aged balsamic glaze on artisanal ciabatta.",
+    "price": 10.49,
+    "ingredients": ["Buffalo Mozzarella", "Roma Tomatoes", "Wild Arugula", "Basil Pesto", "Balsamic Glaze"],
+    "image": "/images/sandwiches/veggie.svg",
+    "isVip": false,
+    "calories": 510
+  }
+]
