@@ -17,7 +17,7 @@ Use this guide to diagnose why a CodeMender CI/CD run failed, did not run, or re
 | Auth, WIF, `401`, or `403` error | Check which step failed: WIF exchange, GCP/registry call, or GitHub/GitLab API. | [Auth, WIF, or `401`/`403` error](#auth-wif-or-401403-permission-error) |
 | Missing merge-base, shallow clone, or rejected repository bundle | Check `fetch-depth` / `git_depth` and unsupported repo contents (`.gitmodules`, partial clones, symlinks). | [Checkout or bundle rejected](#checkout-shallow-clone-or-repository-bundle-rejected) |
 | `Can't find 'action.yml'` or worker crashes immediately at startup | Check the `uses:` path and match the action/template ref to the runner image. | [Missing `action.yml` or image skew](#missing-actionyml-or-runner-image-version-skew) |
-| Need full logs, `gcloud` commands, local repro, or handoff steps | Jump to the reference tools below. | [Find logs](#find-logs-and-artifacts) · [Operators](#inspect-cloud-run-logs-and-gcs-files-operators) · [Escalate](#escalate-an-issue) |
+| Need full logs, `gcloud` commands, or handoff steps | Jump to the reference tools below. | [Find logs](#find-logs-and-artifacts) · [Operators](#inspect-cloud-run-logs-and-gcs-files-operators) · [Escalate](#escalate-an-issue) |
 
 Each section below starts with checks inside your CI job log, then tells you when to ask a Google Cloud operator for Cloud Run logs or GCS files.
 
@@ -74,7 +74,7 @@ Per-finding `fix` failures mark that row `⚠️ Failed` in the summary table, b
    - **Genuine no fix:** `cm fix finished, but finding <id> is <status>, not FIXED. No patch was produced.`
    - **Unexpected empty diff (inspect or escalate):** `cm marked the finding FIXED, but the working tree has no changes.` This appears only after `cm` reports `FIXED` yet leaves no diff outside `.cm_project`, `.exploit`, and gitignored files. Treat it as a contradictory `cm` result rather than a normal "no fix".
    - **Real failure:** `'cm fix <id>' failed (exit <code>, error <err>).` (read the `cm fix stdout:` and `cm fix stderr:` lines logged immediately before it). Earlier exit-`3` failures during auto-`init`, `cm report`, or `cm report import` do not print that line, so searching `[ERROR]` catches them too.
-2. **Local Docker + gVisor mode:** The temporary cache directory is deleted when the step exits and container stderr is discarded, so `runner.log` is gone after a `fix` exit `3`. Download the single-finding SARIF (for example, `findings/finding-001.sarif`) from the workflow artifact (default 3-day retention) and reproduce it with [Reproduce Locally with `cm-runner`](#reproduce-locally-with-cm-runner), or re-run in Cloud Run mode.
+2. **Local Docker + gVisor mode:** The temporary cache directory is deleted when the step exits and container stderr is discarded, so `runner.log` is gone after a `fix` exit `3`. Download the single-finding SARIF (for example, `findings/finding-001.sarif`) from the workflow artifact (default 3-day retention) and reproduce the fix directly with the `cm` CLI (see the [CodeMender documentation](https://docs.cloud.google.com/gemini-enterprise-agent-platform/agents/codemender/set-up-environment)), or re-run in Cloud Run mode if you already have a Cloud Run deployment so you can inspect `runner.log` in GCS or Cloud Logging.
 
 **If `runner.log` shows a build, missing-tool, or network error during `fix` (or `verify`):**
 `cm`'s inner sandbox defaults to `permissive-closed` (no network access for agent commands), and the base [runner.Dockerfile](../../docker/runner.Dockerfile) includes only Python 3.11, Node.js 22 (with `npm`, `yarn`, and `pnpm`), Java 17 (Maven and Gradle), and Go 1.22.6. Build a custom image `FROM` `runner.Dockerfile` with your extra toolchains and dependencies pre-installed (see [Container Packaging](../../docker/README.md)). Local Docker mode does not forward `CODEMENDER_SANDBOX_NETWORK_PROFILE`, and `cm-gitlab` rejects `CODEMENDER_SANDBOX_*` variables.
@@ -143,7 +143,6 @@ Check which step failed in the CI job log: WIF token exchange, a GCP or registry
 - **Repository-host API errors (`401`/`403`):**
   - **GitHub Actions:** confirm `contents: read`, `pull-requests: write`, `statuses: write`, and `actions: read` (for `@codemender verify` artifact downloads). When `CODEMENDER_FAIL_ON_FINDINGS` is enabled, missing `statuses: write` fails the job before `find-diff` starts.
   - **GitLab CI:** check `CODEMENDER_GITLAB_TOKEN` (Reporter role, `api` scope, **Masked**, **Hidden**, **Unprotected**, and **Raw**; see [GitLab CI Setup](gitlab-setup.md#22-add-the-bot-token-in-gitlab)).
-- **Direct CLI auth errors:** confirm the mounted ADC file is valid, `GOOGLE_APPLICATION_CREDENTIALS` points to the in-container path, `GOOGLE_CLOUD_PROJECT` is set, and your principal has `roles/aiplatform.user`.
 
 ### Checkout, shallow clone, or repository bundle rejected
 
@@ -154,7 +153,7 @@ Before starting a worker container, the CI step validates the checkout and build
     - GitHub preflight: `Base commit <sha> not in shallow clone; attempting git fetch...` followed by `Base commit <sha> is not present in the local checkout. Set 'fetch-depth: 0' on actions/checkout.`
     - GitLab checkout: `The <label> <sha> (...) is missing from the local Git clone because the clone is too shallow.` or `Cannot find a common ancestor between merge request diff-base <sha> and source commit <sha> in the local Git clone...`
     - Bundling: `Base ref '<ref>' has no common merge-base with HEAD (shallow clone missing history).` (This can still happen on GitHub Actions if preflight fetches the base commit with `--depth=1` without enough history to reach `HEAD`.)
-  - *Fix:* Set `fetch-depth: 0` on `actions/checkout` (GitHub), keep `git_depth: "0"` and `GIT_STRATEGY: "clone"` (GitLab), or run `git fetch --unshallow` / `git fetch origin <base-ref>` locally.
+  - *Fix:* Set `fetch-depth: 0` on `actions/checkout` (GitHub), or keep `git_depth: "0"` and `GIT_STRATEGY: "clone"` (GitLab).
 - **Other repository layouts rejected unconditionally during bundling:**
   - **Submodules** (`Submodules detected in repository snapshot.`): triggered whenever `.gitmodules` or `.git/modules` exists, even when `submodules: false` is set on `actions/checkout` or `GIT_SUBMODULE_STRATEGY: "none"` is set in GitLab's template.
   - **Partial clones** (`Partial clone detected in repository snapshot.`): remove partial-clone flags such as `filter: blob:none` or `promisor` settings so the checkout is a full clone.
@@ -171,7 +170,7 @@ Before starting a worker container, the CI step validates the checkout and build
   - The CI action or template ref is likely out of sync with the runner container image. Match the pinned GitHub action ref with the Cloud Run Job image or `runner_image` (or the GitLab template `image` with the Cloud Run Job image).
   - **Cloud Run image did not update after `terraform apply`:** Terraform sets `ignore_changes` on the Cloud Run Job container image after initial bootstrap. Update the image with `make deploy-cloudrun`, Cloud Build, or `gcloud run jobs update` (see [Container Packaging](../../docker/README.md#2-google-cloud-build--cloud-run-deployment-make-deploy-cloudrun)).
   - **Fork still tracking upstream `@main`:** If you forked `ai-security` without running `make init-fork` (or pinning a tag/SHA), your workflow still resolves actions from upstream `GoogleCloudPlatform/ai-security@main`. See [Organization-Wide Rollout](../../.github/SETUP.md#organization-wide-rollout-fork--repository-rulesets).
-  - **Verify a runner image's default entrypoint locally:** Run `docker run --rm <runner-image> --help` without `--entrypoint` and confirm it prints `cm-worker` help accepting `--cache-uri` and `--task-id`. Reserve `--entrypoint cm-runner` for reproducing `cm-runner` commands directly.
+  - **Verify a runner image's default entrypoint:** Run `docker run --rm <runner-image> --help` without `--entrypoint` and confirm it prints `cm-worker` help accepting `--cache-uri` and `--task-id`.
 
 ## Find Logs and Artifacts
 
@@ -184,7 +183,6 @@ Full `runner.log` and `receipt.json` files are not uploaded as CI job artifacts 
 | **GitHub Actions + Local Docker** | Repo user | Workflow job log and artifact `codemender-report-pr-<pr-or-run-id>` (default 3-day retention) | Same CI logs, tails, and report-only artifact when `cm-worker` finishes before exit. Container stdout/stderr pipes are discarded, containers run with `--rm`, and `RUNNER_TEMP/codemender-cache-*` is deleted on step exit. |
 | **GitLab CI + Cloud Run** | Project user | Job log (`codemender-scan` / `codemender-verify`) and artifacts (`access: developer`, `when: always`, 7-day expiry) | CI logs (controlled by `CODEMENDER_LOG_LEVEL`), bounded tails (except `fix` exit `3`), and the full `find-diff` `runner.log` on unset-error failures. Artifacts hold `report.sarif`, `report.md`, `findings/`, and `fixes/` (`verified/` for verify). |
 | **GitLab CI + Cloud Run** | GCP operator | Cloud Logging (`cloud_run_job`) and GCS transit bucket (default 7-day TTL) | `cm-worker` and `cm-runner` stderr logs. Full `tasks/<task-id>/output/runner.log` and `receipt.json` under `gs://<bucket>/gitlab/<numeric-project-id>/prs/<mr-iid>/<head-sha>/`. |
-| **Direct `cm-runner` CLI** | Local user | Terminal stderr | Logs write to stderr; stdout carries structured output (such as SARIF, NDJSON events, or patches). Redirect stderr to save a file (see [Reproduce Locally](#reproduce-locally-with-cm-runner)). |
 
 ### Task IDs and GCS paths
 
@@ -220,7 +218,6 @@ On non-zero worker exit, the CI step prints the last **64 KiB** (65,536 bytes), 
 - **GitLab CI step:** applies `CODEMENDER_LOG_LEVEL` (`debug`, `info`, `warning`, `error`, or `critical`). `ERROR` logs stay visible even at `critical`.
 - **Orchestrated worker containers:** always `INFO` (`log_level` is not forwarded to worker manifests yet).
 - **`cm` CLI:** receives no extra verbosity flags from the runner.
-- **Direct `cm-runner` CLI:** pass `--log-level debug` (or `info`, `warning`, `error`).
 
 ## Inspect Cloud Run Logs and GCS Files (Operators)
 
@@ -274,29 +271,6 @@ Keep these two Cloud Run behaviors in mind before reading `receipt.json`:
    gcloud storage cat 'gs://<bucket>/<prefix>/tasks/<task-id>/output/runner.log'
    ```
 
-### Reproduce Locally with `cm-runner`
-
-Keep `--out` and `runner.log` **outside** the repository clone so you do not dirty the working tree. `cm-runner fix` and `verify` refuse to run when `git status` reports any uncommitted or untracked file outside `.cm_project` and `.exploit` (unless gitignored), because `cm` starts with `git checkout HEAD -- . && git clean -fd`. The container also runs as `root`, and `fix` leaves the generated patch applied in `/workspace`, so always run against a **fresh clone or throwaway copy** checked out at the exact commit CI scanned (the PR/MR head SHA, or `comment.commit_id` for GitHub `verify`).
-
-```bash
-OUT_DIR="$(mktemp -d)"
-# Replace <path-to-clean-clone> with a fresh clone checked out at the PR/MR head SHA
-# (or comment.commit_id for verify), and <base-sha> with the PR/MR base commit SHA.
-docker run --rm --runtime=runsc --cap-add SYS_ADMIN \
-  --entrypoint cm-runner \
-  -v "<path-to-clean-clone>:/workspace" \
-  -v "${OUT_DIR}:/out" \
-  -v "$HOME/.config/gcloud/application_default_credentials.json:/creds/adc.json:ro" \
-  -e GOOGLE_APPLICATION_CREDENTIALS=/creds/adc.json \
-  -e GOOGLE_CLOUD_PROJECT="<project-id>" \
-  -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/workspace \
-  <runner-image> --log-level debug find-diff \
-  --repo /workspace --base <base-sha> --out /out 2> "${OUT_DIR}/runner.log"
-echo "exit=$? logs=${OUT_DIR}/runner.log"
-```
-
-To reproduce a single `fix` failure, make sure `<path-to-clean-clone>` is checked out at the scanned commit (so line numbers in the SARIF match), copy its SARIF file from the CI artifact (for example, `findings/finding-001.sarif`) into `${OUT_DIR}/`, and replace `find-diff --repo /workspace --base <base-sha> --out /out` with `fix --repo /workspace --finding /out/finding-001.sarif --out /out`.
-
 ## Known Diagnostic Limitations
 
 - **No `cm-logs/` CI artifacts:** only reports, finding SARIFs, and patches are uploaded ([Find Logs and Artifacts](#find-logs-and-artifacts)).
@@ -307,14 +281,13 @@ To reproduce a single `fix` failure, make sure `<path-to-clean-clone>` is checke
 - **Late `runner.log` attachment:** `cm-worker` attaches the `runner.log` file handler after workspace setup (manifest fetch, bundle download, `git clone`, and finding fetch), so early setup failures append only the caught exception summary line.
 - **Unclassified `fix` exit code `3`:** genuine "no fix" results and real failures look identical in CI logs and PR/MR tables ([Fix shows `No fix` or `Failed`](#fix-shows-no-fix-or-failed)).
 - **Partial `CODEMENDER_LOG_LEVEL` support:** GitHub host logs and orchestrated worker containers stay at `INFO`, and `cm` receives no extra verbosity flags ([Log Verbosity](#log-verbosity-codemender_log_level)).
-- **No automatic log file in direct CLI runs:** redirect stderr manually to keep a log file.
 - **No GCS history across retries:** re-running on the same commit overwrites `runner.log` and `receipt.json` in place.
 
 ## Escalate an Issue
 
 ### What to Include
 
-- **Environment and command:** CI host and backend (GitHub Actions + Cloud Run, GitHub Actions + local gVisor, GitLab CI + Cloud Run, or direct `cm-runner` CLI), plus command (`find-diff`, `fix`, or `verify`).
+- **Environment and command:** CI host and backend (GitHub Actions + Cloud Run, GitHub Actions + local gVisor, or GitLab CI + Cloud Run), plus command (`find-diff`, `fix`, or `verify`).
 - **Symptom and failing step:** where the run failed (CI step, worker container, or `cm`) and the exact error message or bounded failure tail (including any `FALLBACK LOG SPILL` header).
 - **Run identifiers:** CI run or job URL (for internal escalation), approximate UTC timestamp, PR or MR number, target commit SHA (or `comment.commit_id` for GitHub `verify`), and task ID (`find`, `fix-finding-NNN`, or `verify-<id>`).
 - **Configuration versions:** pinned action or template ref, `runner_image` tag or `@sha256:` digest, `container_runtime`, `fetch-depth` or `git_depth`, and whether `.codemender/config.yaml` or `.codemender/command_policy.yaml` is present.
