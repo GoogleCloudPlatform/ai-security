@@ -11,6 +11,8 @@ Use this guide to trace a single CodeMender CI/CD run, locate logs for your plat
   - [Authentication, WIF, and Repository Tokens](#authentication-wif-and-repository-tokens)
   - [Shallow Clones and Missing Git History](#shallow-clones-and-missing-git-history)
   - [`fix` Exit Code 3 (Failed Fix Shown as "No Fix")](#fix-exit-code-3-failed-fix-shown-as-no-fix)
+  - [Scan Timeouts (`PR delta scan incomplete`)](#scan-timeouts-pr-delta-scan-incomplete)
+  - [Action Path and Version Mismatches](#action-path-and-version-mismatches)
 - [Current Limitations](#current-limitations)
 - [Safe Escalation Checklist](#safe-escalation-checklist)
 
@@ -52,7 +54,11 @@ Task IDs (`<task-id>`) follow three forms: `find`, `fix-<finding-id>`, and `veri
 When a worker finishes with a non-zero exit code, `Launcher` reads `tasks/<task-id>/output/runner.log` from `ArtifactCache` and prints its tail directly to Layer 1 stderr so it appears in the CI job log.
 
 - **Size limit:** The last **64 KiB** (65,536 bytes), then at most the last **100 lines** of that slice.
-- **Exception for failed `find-diff` runs:** When `find-diff` fails with `receipt.error` unset (including exit code `3`, where `cm-worker` leaves `error` empty), `Launcher.find()` also reads `runner.log` (capped at 10,485,760 characters, ~10 MiB for ASCII) into its `LauncherError` message. In addition to the bounded tail, that full log text is written to the CI job log (`Find command failed or timed out: ...`), and on GitHub Actions it is also printed in a `::error::CodeMender scan failed: ...` annotation and passed to the security-gate commit-status description when gating (`fail_on_findings`) is enabled.
+- **Exception for failed `find-diff` runs:** When `find-diff` fails with `receipt.error` unset (including exit code `3`, where `cm-worker` leaves `error` empty), `Launcher.find()` also reads `runner.log` (capped at 10,485,760 characters, ~10 MiB for ASCII) into its `LauncherError` message. The raw CI job log receives the bounded tail plus two full copies of that log (`Find command failed or timed out: ...` and `CodeMender scan failed: ...`). On GitHub Actions, `::error::CodeMender scan failed: ...` writes the full text to the raw job log, while the PR check annotation stops at the first newline (showing `CodeMender scan failed: find-diff failed with exit code <code> (status=<status>):` plus only the first line of `runner.log`, such as `init check [cm_binary] pass`), so open the raw job log instead of trusting the banner. When commit-status gating is enabled on GitHub Actions (`CODEMENDER_FAIL_ON_FINDINGS`, `true` by default), the security-gate commit-status description (`state=error`) is truncated to 140 characters.
+- **Finding the real error in a failed `find-diff` log:** Search for `Error:` or `[ERROR]` near the end of a `runner.log` block rather than reading from the top. Skip past these routine, non-fatal lines unless nothing else failed:
+  - `Sandbox violations detected during session:` for paths such as `/root/.codemender/config.yaml`, `/root/.codemender/audit.log`, or `<repo>/.git/index.lock`.
+  - `No build command configured (running in headless environment). Post-fix verification will be skipped.`
+  - `No artifacts will be uploaded.` on failed scans that exited before writing reports.
 - **When no tail appears:**
   - The task is a `fix` task that exited with code `3` (see [`fix` Exit Code 3](#fix-exit-code-3-failed-fix-shown-as-no-fix)).
   - `cm-worker` did not write or upload `runner.log` before terminating (for example, an OOM kill, a container startup crash, or a local Docker timeout killed with `SIGKILL`).
@@ -78,7 +84,12 @@ How verbosity behaves today varies by layer and platform:
 
 ## Inspecting Cloud Run Logs and GCS Transit Files (Operators)
 
-Because CI does not currently print the Cloud Run execution ID or hold `roles/logging.viewer`, a GCP operator matches a CI run by job name, region, and timestamp (UTC).
+CI does not hold `roles/logging.viewer`, and it omits the Cloud Run execution ID at dispatch and on timeout (match those runs by job name, region, and UTC timestamp). On a **non-zero container exit**, however, CI logs:
+
+`WARNING Cloud Run Job execution failed: 409 Task <execution>-task0 failed with exit code: <N> ...`
+
+- **Reading the `409` warning:** Drop the trailing `-task0` to pass `<execution>` directly into the `gcloud` commands below. The `409` status is Cloud Run's response for a failed task (non-zero container exit), not a lock conflict. When parallel `fix` tasks fail, the warning omits the task ID, so inspect `tasks/fix-<finding-id>/output/runner.log` in GCS or describe each execution to match them.
+- **Masked exit codes when `receipt.json` is missing:** On Cloud Run, if the container exits before writing `receipt.json` (for example, an entrypoint/CLI mismatch or an OOM kill), CI logs `Worker exited with code 1 but receipt unreadable` and `Worker process terminated abnormally with exit code 1` even when the container returned another code. Read the actual exit code `<N>` from the `409` warning line (and `gcloud run jobs executions describe`) instead of trusting `exit code 1`.
 
 1. List recent executions for the Cloud Run Job:
 
@@ -190,14 +201,31 @@ Today, `cm-runner` uses only three exit codes: `0` (success), `2` (usage error),
   - **Real failure:** `'cm fix <id>' failed (exit <code>, error <err>).` followed or preceded by `cm fix stdout:` and `cm fix stderr:` lines showing the underlying build, auth, quota, or runtime error.
 - **Local Docker + gVisor mode:** because the temporary `ArtifactCache` is removed when the step exits and container stderr is discarded, `runner.log` is not retrievable from CI after a `fix` exit `3`. Reproduce the finding with a direct `cm-runner fix` run (or re-run on Cloud Run mode) to inspect full output.
 
+### Scan Timeouts (`PR delta scan incomplete`)
+
+Differential scans fail the entire `find-diff` run (exit code `3`) if even one per-file audit job times out, even when the other jobs pass.
+
+- **Symptom:** `Error: PR delta scan incomplete: X/Y diff audit job(s) timed out (<file>): context deadline exceeded` (and `timed out after <duration>`, typically `10m` to `20m` depending on file size), with `runner.log` present.
+- **Compare with Layer 2 container timeouts:** A container timeout exits `124` (local Docker `SIGKILL`, or Cloud Run when no receipt is written, so `runner.log` is usually missing) or `143` (Cloud Run `SIGTERM` cancel, where `runner.log` is normally uploaded while buffered in-flight `cm` output is lost).
+- **What to do:**
+  - Check which file timed out and retry once if the stall looks transient.
+  - Split large PRs or MRs into smaller diffs (1-hop neighbor files also spawn audit jobs).
+  - On GitHub Actions, `diff_workers` (`1` to `16`, default `8`) increases concurrency across files, not the per-file timeout for a single slow file. The GitLab CI template does not expose `diff_workers`.
+- **Current limits:** `cm` defaults to 10 minutes per file (scaling up to 20 minutes for files over 32 KB) inside a 30-minute `find-diff` limit (35-minute container ceiling, 60-minute job ceiling). `cm-runner` does not expose `--diff-job-timeout` yet.
+
+### Action Path and Version Mismatches
+
+- **Missing `action.yml`:** If GitHub Actions reports `Can't find 'action.yml', 'action.yaml' or 'Dockerfile'`, verify `uses:` points to `GoogleCloudPlatform/ai-security/codemender/cicd/.github/actions/codemender@<commit-sha>` (or `.../codemender-local@<commit-sha>` for local gVisor). When referencing a local `./...` path, run `actions/checkout` first. Do not copy the action directory alone into a consumer repository, because both actions install sibling packages from `../../../packages`.
+- **Host and runner image version skew:** If a Cloud Run container exits `2` with a missing `receipt.json` (masked as `exit code 1`) or a worker fails immediately at startup, verify the CI entrypoint and runner image are built from compatible revisions (pinned GitHub action ref with the Cloud Run Job image or `runner_image`; GitLab CI `image` with the Cloud Run Job image). On Cloud Run, inspect Cloud Logging for the container's startup or CLI error. To verify a runner image locally (Cloud Run or local gVisor), invoke its default `cm-worker` entrypoint instead of overriding to `cm-runner`, for example `docker run --rm <runner-image> --help` (confirm it reports `cm-worker` and accepts `--cache-uri` and `--task-id`). Reserve `--entrypoint cm-runner` for reproducing `cm-runner` commands directly.
+
 ## Current Limitations
 
 Keep these current behaviors in mind when debugging runs on `main`:
 
 - **No downloadable `cm-logs/` CI artifacts:** only `report.sarif`, `report.md`, `findings/`, `fixes/`, and `verified/` are uploaded as CI artifacts.
-- **Raw `runner.log` in failed `find-diff` errors:** when `find-diff` fails with `receipt.error` unset, `Launcher.find()` embeds up to 10,485,760 characters of `runner.log` in its error string, which prints to the CI job log and (on GitHub Actions) to the `::error::` annotation and security-gate commit-status description when gating is enabled.
+- **Raw `runner.log` in failed `find-diff` errors:** when `find-diff` fails with `receipt.error` unset, `Launcher.find()` embeds up to 10,485,760 characters of `runner.log` in its error string and writes two full copies to the raw CI job log in addition to the bounded tail. On GitHub Actions, the PR check annotation stops at the first newline, and when commit-status gating is enabled the security-gate commit-status description is truncated to 140 characters.
 - **Ephemeral local Docker diagnostics:** local gVisor runs delete `RUNNER_TEMP/codemender-cache-*` on exit, discard container stdout and stderr pipes (including `FALLBACK LOG SPILL` output), and stop timed-out containers with `docker kill` (`SIGKILL`) before `cm-worker` can flush `runner.log` or `receipt.json`.
-- **Limited Cloud Run context in CI logs:** Layer 1 logs print the task ID and Cloud Run Job path at dispatch, but not the execution ID, a Logs Explorer link, periodic progress heartbeats, or Cloud Run API terminal conditions on missing-receipt crashes (such as OOM kills).
+- **Limited Cloud Run context in CI logs:** Layer 1 logs print the task ID and Cloud Run Job path at dispatch, and omit the execution ID at dispatch and on timeout (on non-zero container exits, `<execution>-task0` appears inside the `409` warning without the task ID). They also omit a Logs Explorer link, periodic progress heartbeats, and Cloud Run API terminal conditions on missing-receipt crashes (such as OOM kills), and report exit code `1` when `receipt.json` is missing.
 - **Buffered `cm` output:** Layer 2 buffers `cm` stdout and stderr in memory until the `cm` process exits. If a container is OOM-killed or hard-killed mid-run, in-flight `cm` output is lost even in Cloud Logging.
 - **Late `runner.log` file handler:** `cm-worker` attaches the `runner.log` file handler after workspace setup (manifest fetch, bundle download, `git clone`, and finding fetch). Early setup failures append only the caught exception summary line rather than full setup logs.
 - **Unclassified `fix` exit code 3:** failed `fix` runs cannot be separated from clean "no fix" results in CI logs or PR/MR summaries (see above).
@@ -219,7 +247,7 @@ Keep these current behaviors in mind when debugging runs on `main`:
 
 - **Credentials and tokens:** `GITHUB_TOKEN`, `CODEMENDER_GITLAB_TOKEN`, `GITLAB_TOKEN`, `registry_token`, OIDC JWTs, Google Cloud ADC JSON files, API keys, and proxy credentials.
 - **Bearer headers and signed URLs:** strip `Authorization` headers and any temporary pre-signed storage links.
-- **Sensitive repository data:** source code snippets, diffs, proprietary file paths, and unpatched vulnerability details. Note that `runner.log` and Cloud Logging excerpts can contain `cm` output, build logs, and code paths. On failed `find-diff` runs, the CI job log itself and GitHub `::error::` annotations can also contain the full raw `runner.log`, and commit-status descriptions can contain a truncated prefix of it, so inspect and redact them before sharing.
+- **Sensitive repository data:** source code snippets, diffs, proprietary file paths, and unpatched vulnerability details. Note that `runner.log` and Cloud Logging excerpts can contain `cm` output, build logs, and code paths. On failed `find-diff` runs, the raw CI job log itself (including the `::error::` command output on GitHub Actions) can contain the full raw `runner.log`, while the GitHub check annotation captures the error prefix plus the first line of `runner.log` and the commit-status description keeps a 140-character prefix, so inspect and redact them before sharing.
 - **Private identifiers (for public issues):** internal GCP project IDs or numbers, internal hostnames, internal URLs, internal issue tracker IDs, email addresses, and customer names.
 
 ### Where to Send It
