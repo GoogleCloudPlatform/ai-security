@@ -18,6 +18,7 @@
 # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0006
 """Unit tests for ArtifactCache wire models."""
 
+import json
 import unittest
 
 import attrs
@@ -202,16 +203,43 @@ class TestExecutionReceipt(unittest.TestCase):
     cases = [
         ExecutionReceipt.from_dict(self._base_payload()),
         ExecutionReceipt.from_dict(
+            self._base_payload(
+                cm_version="0.23.0",
+                cm_stats={
+                    "models": ["gemini-2.5-pro"],
+                    "input_tokens": 1200,
+                    "output_tokens": 300,
+                },
+            )
+        ),
+        ExecutionReceipt.from_dict(
             self._base_payload(status="FAILURE", exit_code=3, error=None)
         ),
         ExecutionReceipt.from_dict(
             self._base_payload(
-                status="FAILURE", exit_code=2, error="Validation failed"
+                status="FAILURE",
+                exit_code=3,
+                error=None,
+                error_code="LAYER1_TIMEOUT",
+                cm_stats={},
+            )
+        ),
+        ExecutionReceipt.from_dict(
+            self._base_payload(
+                status="FAILURE",
+                exit_code=2,
+                error="Validation failed",
+                error_code="VALIDATION_ERROR",
+                cm_version="0.23.0",
             )
         ),
     ]
     for receipt in cases:
-      with self.subTest(status=receipt.status, exit_code=receipt.exit_code):
+      with self.subTest(
+          status=receipt.status,
+          exit_code=receipt.exit_code,
+          error_code=receipt.error_code,
+      ):
         self.assertEqual(
             ExecutionReceipt.from_dict(receipt.to_dict()), receipt
         )
@@ -219,11 +247,95 @@ class TestExecutionReceipt(unittest.TestCase):
             ExecutionReceipt.from_json(receipt.to_json()), receipt
         )
 
+  def test_to_dict_omits_unset_optional_transit_fields(self):
+    cases = [
+        (
+            "none_set",
+            {},
+            set(),
+            {"cm_version", "cm_stats", "error_code"},
+        ),
+        (
+            "cm_version_only",
+            {"cm_version": "0.23.0"},
+            {"cm_version"},
+            {"cm_stats", "error_code"},
+        ),
+        (
+            "empty_cm_stats_preserved",
+            {"cm_stats": {}},
+            {"cm_stats"},
+            {"cm_version", "error_code"},
+        ),
+        (
+            "error_code_on_failure",
+            {
+                "status": "FAILURE",
+                "exit_code": 3,
+                "error_code": "LAYER1_TIMEOUT",
+            },
+            {"error_code"},
+            {"cm_version", "cm_stats"},
+        ),
+    ]
+    for name, overrides, present, omitted in cases:
+      with self.subTest(case=name):
+        serialized = ExecutionReceipt.from_dict(
+            self._base_payload(**overrides)
+        ).to_dict()
+        self.assertIn("error", serialized)
+        for key in present:
+          self.assertIn(key, serialized)
+        for key in omitted:
+          self.assertNotIn(key, serialized)
+
+  def test_from_dict_and_from_json_ignore_unknown_keys(self):
+    cases = [
+        ("scalar_unknown", {"future_schema_version": 2}),
+        (
+            "nested_unknowns",
+            {"future_metrics": {"latency_ms": [10, 20]}, "unused": None},
+        ),
+        (
+            "unknown_with_transit_fields",
+            {
+                "cm_version": "0.24.0",
+                "cm_stats": {"input_tokens": 500},
+                "future_telemetry_flag": True,
+            },
+        ),
+    ]
+    for name, extras in cases:
+      with self.subTest(case=name):
+        payload = self._base_payload(**extras)
+        from_dict = ExecutionReceipt.from_dict(payload)
+        from_json = ExecutionReceipt.from_json(json.dumps(payload))
+        self.assertEqual(from_dict, from_json)
+        self.assertEqual(from_dict.cm_version, extras.get("cm_version"))
+        self.assertEqual(from_dict.cm_stats, extras.get("cm_stats"))
+
+    with self.subTest(case="non_string_unknown_key"):
+      payload = dict(self._base_payload())
+      payload[123] = "ignored"  # type: ignore[index]
+      receipt = ExecutionReceipt.from_dict(payload)
+      self.assertEqual(receipt.task_id, "find")
+
+    with self.subTest(case="manifest_and_scan_meta_remain_strict"):
+      with self.assertRaises(ValidationError):
+        RunManifest.from_dict(
+            {"command": "init", "task_id": "init-1", "unknown_key": 1}
+        )
+      with self.assertRaises(ValidationError):
+        ScanMetadata.from_dict(
+            {"base_ref": "main", "head_sha": "abc123", "unknown_key": 1}
+        )
+
   def test_validation_invariants(self):
     invalid_overrides = [
         {"status": "FAILURE", "exit_code": 0, "error": None},
         {"status": "SUCCESS", "exit_code": 2, "error": "err"},
         {"status": "SUCCESS", "exit_code": 0, "error": "unexpected"},
+        {"status": "SUCCESS", "exit_code": 0, "error_code": "UNEXPECTED"},
         {"status": "FAILURE", "exit_code": 2, "error": None},
         {"status": "FAILURE", "exit_code": 143, "error": ""},
         {"status": "UNKNOWN"},
@@ -237,15 +349,39 @@ class TestExecutionReceipt(unittest.TestCase):
         {"finding_count": 1.5},
         {"artifacts": {"log": "../escape.log"}},
         {"artifacts": {"log": "tasks/find/output/.tmp.runner.log"}},
+        {"cm_version": ""},
+        {"cm_version": "   "},
+        {"cm_version": "0.23.0\x00"},
+        {"cm_version": 123},
+        {"status": "FAILURE", "exit_code": 3, "error_code": ""},
+        {"status": "FAILURE", "exit_code": 3, "error_code": "   "},
+        {"status": "FAILURE", "exit_code": 3, "error_code": "ERR\x00"},
+        {"status": "FAILURE", "exit_code": 3, "error_code": 42},
+        {"cm_stats": "not-a-mapping"},
+        {"cm_stats": [1, 2, 3]},
+        {"cm_stats": {1: "non-string-key"}},
     ]
     for overrides in invalid_overrides:
       with self.subTest(overrides=overrides):
         with self.assertRaises(ValidationError):
           ExecutionReceipt.from_dict(self._base_payload(**overrides))
 
-  def test_hashable_despite_artifacts_mapping(self):
-    first = ExecutionReceipt.from_dict(self._base_payload())
-    second = ExecutionReceipt.from_dict(self._base_payload())
+    for non_mapping in (None, ["not", "a", "mapping"], "raw"):
+      with self.subTest(non_mapping=non_mapping):
+        with self.assertRaises(ValidationError):
+          ExecutionReceipt.from_dict(non_mapping)  # type: ignore[arg-type]
+
+  def test_hashable_and_defensively_copies_cm_stats(self):
+    stats = {"models": ["gemini-2.5-pro"], "tokens": {"in": 10}}
+    first = ExecutionReceipt.from_dict(self._base_payload(cm_stats=stats))
+    stats["models"].append("mutated")
+    stats["tokens"]["in"] = 999
+    second = ExecutionReceipt.from_dict(
+        self._base_payload(
+            cm_stats={"models": ["gemini-2.5-pro"], "tokens": {"in": 10}}
+        )
+    )
+    self.assertEqual(first, second)
     self.assertEqual(hash(first), hash(second))
     self.assertEqual(len({first, second}), 1)
 

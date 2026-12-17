@@ -23,6 +23,7 @@
 """Shared wire models for Launcher and Worker over ArtifactCache."""
 
 from collections.abc import Iterable, Mapping
+import copy
 import enum
 import json
 import math
@@ -49,7 +50,9 @@ class ReceiptStatus(enum.StrEnum):
 
 VALID_WORKER_COMMANDS = frozenset(WorkerCommand)
 VALID_RECEIPT_STATUSES = frozenset(ReceiptStatus)
-
+_OPTIONAL_RECEIPT_TRANSIT_FIELDS = frozenset(
+    {"cm_version", "cm_stats", "error_code"}
+)
 
 
 def _convert_extra_args(value: Any) -> tuple[str, ...]:
@@ -108,6 +111,24 @@ def _convert_artifacts(value: Any) -> dict[str, str]:
     )
     validated[role] = key
   return validated
+
+
+def _convert_cm_stats(value: Any) -> dict[str, Any] | None:
+  """Validates and deep-copies optional `ExecutionReceipt.cm_stats`."""
+  if value is None:
+    return None
+  if not isinstance(value, Mapping):
+    raise ValidationError(
+        "ExecutionReceipt.cm_stats must be a mapping, got"
+        f" {type(value).__name__}."
+    )
+  for key in value:
+    if not isinstance(key, str):
+      raise ValidationError(
+          "ExecutionReceipt.cm_stats keys must be strings, got"
+          f" {type(key).__name__}."
+      )
+  return copy.deepcopy(dict(value))
 
 
 class _JsonWireModel:
@@ -236,6 +257,15 @@ class ExecutionReceipt(_JsonWireModel):
   error: str | None = attrs.field(
       default=None, validator=validators.validate_optional_non_empty_str
   )
+  cm_version: str | None = attrs.field(
+      default=None, validator=validators.validate_optional_non_empty_str
+  )
+  cm_stats: dict[str, Any] | None = attrs.field(
+      default=None, converter=_convert_cm_stats, hash=False
+  )
+  error_code: str | None = attrs.field(
+      default=None, validator=validators.validate_optional_non_empty_str
+  )
 
   def __attrs_post_init__(self) -> None:
     if self.exit_code == 0 and self.status != "SUCCESS":
@@ -250,16 +280,50 @@ class ExecutionReceipt(_JsonWireModel):
       raise ValidationError(
           "ExecutionReceipt.error must be None when status == 'SUCCESS'."
       )
+    if self.status == "SUCCESS" and self.error_code is not None:
+      raise ValidationError(
+          "ExecutionReceipt.error_code must be None when status == 'SUCCESS'."
+      )
     if self.exit_code not in (0, 3) and self.error is None:
       raise ValidationError(
           "ExecutionReceipt.error must be a non-empty string when exit_code is"
           f" {self.exit_code} (not 0 or 3)."
       )
 
+  @classmethod
+  def from_dict(cls, data: Mapping[str, Any]) -> Self:
+    """Deserializes an `ExecutionReceipt`, ignoring unknown mapping keys.
+
+    Args:
+      data: Receipt mapping decoded from JSON or constructed in Python.
+
+    Returns:
+      Validated `ExecutionReceipt` populated from recognized keys.
+
+    Raises:
+      ValidationError: If `data` is not a mapping or a known field is missing
+        or invalid.
+    """
+    if not isinstance(data, Mapping):
+      raise ValidationError(
+          f"{cls.__name__} data must be a mapping, got {type(data).__name__}."
+      )
+    known_fields = {field.name for field in attrs.fields(cls)}
+    filtered = {key: val for key, val in data.items() if key in known_fields}
+    return super().from_dict(filtered)
+
   @property
   def ok(self) -> bool:
-    """Returns True if the worker task succeeded with exit code 0 and status SUCCESS."""
+    """Returns True if the task exited 0 with status SUCCESS."""
     return self.exit_code == 0 and self.status == "SUCCESS"
+
+  def to_dict(self) -> dict[str, Any]:
+    """Serializes this receipt, omitting unset optional transit fields."""
+    raw = attrs.asdict(self)
+    for key in _OPTIONAL_RECEIPT_TRANSIT_FIELDS:
+      if raw[key] is None:
+        del raw[key]
+    return raw
 
 
 def _convert_finding_ids(value: Any) -> tuple[str, ...]:

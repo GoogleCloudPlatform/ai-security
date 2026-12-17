@@ -396,6 +396,22 @@ class TestWorkflowFindLifecycleAndReconciliation(WorkflowCaseBase):
   def test_clean_no_fix_vs_failed_classification(self) -> None:
     cases = [
         ("exit_code_3", make_receipt("FAILURE", 3, None), "", "", CELL_NO_FIX),
+        (
+            "exit_code_3_with_error_code",
+            make_receipt(
+                "FAILURE", 3, "timeout", error_code="LAYER1_TIMEOUT"
+            ),
+            "",
+            "timeout",
+            CELL_FAILED,
+        ),
+        (
+            "exit_code_3_with_error_code_no_msg",
+            make_receipt("FAILURE", 3, None, error_code="CM_EXECUTION_ERROR"),
+            "",
+            "",
+            CELL_FAILED,
+        ),
         ("success_empty_patch_msg", make_receipt("SUCCESS", 0, None), "",
          "Empty patch produced for finding f1", CELL_NO_FIX),
         ("success_not_found_msg", make_receipt("SUCCESS", 0, None), "",

@@ -155,6 +155,7 @@ def make_receipt(
     *,
     command: str = "fix",
     task_id: str = "task-1",
+    error_code: str | None = None,
 ) -> ExecutionReceipt:
   """Constructs a validated ExecutionReceipt for workflow unit tests."""
   resolved_error: Optional[str] = None
@@ -165,7 +166,7 @@ def make_receipt(
   return ExecutionReceipt(
       status=status, exit_code=exit_code, command=command, task_id=task_id,
       started_at="2026-11-18T12:00:00Z", completed_at="2026-11-18T12:00:01Z",
-      duration_seconds=1.0, error=resolved_error,
+      duration_seconds=1.0, error=resolved_error, error_code=error_code,
   )
 
 

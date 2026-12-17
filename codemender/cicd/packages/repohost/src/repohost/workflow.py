@@ -683,7 +683,7 @@ class Workflow:
     receipt = fix_outcome.receipt
     if receipt is None:
       return False
-    if receipt.exit_code == 3:
+    if receipt.exit_code == 3 and receipt.error_code is None:
       return True
     error = fix_outcome.error or ""
     if receipt.status == "SUCCESS":
