@@ -360,12 +360,15 @@ against the staged repository and output directories:
    - `Worker` MUST capture all `codemender` diagnostic log records during command
      execution into both `sys.stderr` and `work_dir / "out" / "runner.log"`. Both
      streams MUST use the shared plain-text formatter carrying `task_id`
-     ([RepoHost REQ-0013](../repohost/spec.md#req-0013)). When `Worker` applies
-     `manifest.log_level`, it MUST map the value through a fixed allowlist that
-     clamps `critical` to `error` and falls back to `info` on unknown values. It
-     MUST apply package-scoped `DEBUG` (keeping the root logger at `INFO`) and
-     restore the prior logger levels afterward. Updated worker logging takes
-     effect when the worker container image is rebuilt.
+     ([RepoHost REQ-0013](../repohost/spec.md#req-0013)). Non-canonical
+     `log_level` values in a stored manifest MUST be rejected during manifest
+     deserialization ([ArtifactCache REQ-0006](../artifact-cache/spec.md#req-0006)),
+     exiting `2` with an integrity error. When `Worker` applies a validated
+     `manifest.log_level`, it MUST resolve the level through a fixed allowlist
+     rather than dynamic logging attribute lookup, apply package-scoped `DEBUG`
+     (keeping the root logger at `INFO`), and restore the prior logger levels
+     afterward. Updated worker logging takes effect when the worker container
+     image is rebuilt.
    - For artifact-producing repository commands (`find-diff`, `fix`, `verify`),
      canonical output artifacts (`report.sarif`, `report.md`, `<finding>.diff`,
      `<finding>.sarif`) MUST be written strictly to `work_dir / "out"`, while

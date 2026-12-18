@@ -194,11 +194,15 @@ communicating exclusively through `ArtifactCache` ([ArtifactCache](../artifact-c
   `SIGINT` (`130`) via an internal preemption exception to unwind execution and flush a
   failure `ExecutionReceipt` before exit. Both `sys.stderr` and the `runner.log`
   `FileHandler` use the shared plain-text formatter carrying `task_id`
-  ([RepoHost REQ-0013](../repohost/spec.md#req-0013)). `Worker` maps
-  `manifest.log_level` through a fixed allowlist (clamping `critical` to `error`
-  and falling back to `info` on unknown values) with package-scoped `DEBUG`,
-  then restores the prior logger levels on exit; this takes effect when
-  `docker/runner.Dockerfile` is rebuilt.
+  ([RepoHost REQ-0013](../repohost/spec.md#req-0013)). `RunManifest`
+  deserialization rejects non-canonical `log_level` values at the wire layer
+  with `ArtifactIntegrityError` (exit `2`) before execution starts. `Worker`
+  then resolves `manifest.log_level` via `codemender.log_format.apply_log_level`'s
+  fixed allowlist (without `getattr(logging, ...)`, whose `critical` to `error`
+  clamp and `info` fallback remain strictly as defense-in-depth when the helper
+  is called directly) with package-scoped `DEBUG`, then restores the prior
+  logger levels on exit; this takes effect when `docker/runner.Dockerfile` is
+  rebuilt.
 - **Rationale**:
   1. Both `packages/launcher` and `packages/codemender` are installed in the same
      Python virtual environment inside the sandbox container. Calling

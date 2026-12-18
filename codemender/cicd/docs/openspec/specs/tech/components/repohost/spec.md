@@ -245,6 +245,7 @@ The sticky summary MUST display each finding's severity as a human-readable labe
    - For `cm-logs/`, `Workflow` MUST select only the task IDs attempted during that `Workflow` invocation, recorded immediately before dispatch.
    - Restricting selection to recorded task IDs prevents stale cross-task bleed on shared `<pr>/<head-sha>` cache prefixes and keeps untrusted Zone 2 directories out of the export list.
    - Known caveat: if a retry runs the same task ID on a shared prefix and fails before overwriting its output, export can still read the prior attempt's output until per-run prefixes exist.
+   - Known caveat: export writes only the invocation's own files and does not delete or count pre-existing files under `cm-logs/`; when exporting directly into a repository checkout (such as GitLab CI), any pre-existing or committed files under `cm-logs/` remain alongside the exported bundle and are outside the bundle's task-selection, size, and file-count bounds (matching `findings/` and `fixes/`).
 3. **Directory Layout:** `cm-logs/` MUST use the layout `cm-logs/summary.json` and `cm-logs/tasks/<task_id>/{receipt.json,runner.log}`.
 4. **Deterministic `summary.json` & Entry Conditions:**
    - `cm-logs/summary.json` MUST be serialized as deterministic JSON containing `schema_version` (`1`), `mode` (`"scan"` or `"verify"`), `generated_at`, `limits`, `truncated`, `exported_files`, `exported_bytes`, optional run `status` and `error`, and `tasks`.
@@ -259,7 +260,7 @@ The sticky summary MUST display each finding's severity as a human-readable labe
 
      | Limit | Value | Behavior When Exceeded |
      | :--- | :--- | :--- |
-     | Per `runner.log` | `5 MiB` | Keep the tail, trimmed to a newline boundary, prepend a truncation marker line, and set `truncated: true` in `summary.json`. |
+     | Per `runner.log` | `5 MiB` | Keep the tail, trimmed to an interior newline boundary (stripping leading UTF-8 continuation bytes `0x80`–`0xBF` when the tail contains no interior newline), prepend a truncation marker line, and set `truncated: true` in `summary.json`. |
      | Per `receipt.json` | `1 MiB` | Skip the file and record its status as `oversized` rather than truncating mid-JSON. |
      | Total bundle size | `50 MiB` uncompressed (including `summary.json`) | Enforce across `cm-logs/` in the priority order below; do not exceed `50 MiB`. |
      | Total file count | `100` files max (including `summary.json`) | Skip files that exceed the remaining slot count. |
@@ -274,7 +275,7 @@ The sticky summary MUST display each finding's severity as a human-readable labe
 #### Scenario: Bounds and priority order keep receipts and failed logs first
 - **GIVEN** a scan that attempted `find`, a passing `fix-finding-001`, and a failing `fix-finding-002` whose `runner.log` exceeds `5 MiB`, alongside a receipt larger than `1 MiB`
 - **WHEN** the shared export entrypoint runs
-- **THEN** it MUST reserve `cm-logs/summary.json` first, skip the oversized receipt with status `oversized` without truncating it mid-JSON, export remaining receipts before `runner.log` files, order failed or missing-receipt tasks ahead of `find` and other tasks, trim the oversized `runner.log` to its `5 MiB` tail on a newline boundary with a leading truncation marker line and `truncated: true` in `summary.json`, and stay within `50 MiB` uncompressed and `100` files total.
+- **THEN** it MUST reserve `cm-logs/summary.json` first, skip the oversized receipt with status `oversized` without truncating it mid-JSON, export remaining receipts before `runner.log` files, order failed or missing-receipt tasks ahead of `find` and other tasks, trim the oversized `runner.log` to its `5 MiB` tail on an interior newline boundary (when present) with a leading truncation marker line and `truncated: true` in `summary.json`, and stay within `50 MiB` uncompressed and `100` files total.
 
 #### Scenario: Shared cache prefix does not sweep unattempted tasks
 - **GIVEN** a shared `<pr>/<head-sha>` cache prefix containing outputs for `tasks/fix-stale-999` and an untrusted directory `tasks/rogue`
