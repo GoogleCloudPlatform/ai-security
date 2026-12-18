@@ -776,7 +776,8 @@ class TestSharedWorkflowCompositionHelpers(unittest.TestCase):
     self.assertEqual(built.config.max_parallel, 3)
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
-  def test_export_scan_artifacts_exports_reports_and_blocks_symlinks(
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def test_export_artifacts_exports_reports_and_blocks_symlinks(
       self,
   ) -> None:
     with tempfile.TemporaryDirectory() as tmp_str:
@@ -805,7 +806,7 @@ class TestSharedWorkflowCompositionHelpers(unittest.TestCase):
       symlink_parent.symlink_to(real_parent)
       out_dir = symlink_parent / "out"
 
-      wf_mod.export_scan_artifacts(cache, out_dir)
+      wf_mod.export_artifacts(cache, out_dir)
       self.assertEqual(
           (out_dir / "report.sarif").read_bytes(), b'{"runs":[{}]}'
       )
@@ -822,13 +823,15 @@ class TestSharedWorkflowCompositionHelpers(unittest.TestCase):
           b'{"finding":2}',
       )
       self.assertFalse((out_dir / "fixes/finding-002.diff").exists())
+      self.assertTrue((out_dir / "cm-logs/summary.json").is_file())
 
       outside = root / "outside"
       outside.mkdir()
       sym_out = root / "sym_out"
       sym_out.symlink_to(outside)
-      wf_mod.export_scan_artifacts(cache, sym_out)
+      wf_mod.export_artifacts(cache, sym_out)
       self.assertFalse((outside / "report.sarif").exists())
+      self.assertFalse((outside / "cm-logs").exists())
       with self.assertRaisesRegex(ValueError, "symlink"):
         wf_mod.write_artifact_bytes(sym_out, "report.sarif", b"bad")
 

@@ -22,6 +22,8 @@
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0009
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 
 """Host-agnostic CI Workflow Orchestrator for CodeMender."""
 
@@ -33,6 +35,7 @@ import enum
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -43,6 +46,7 @@ import threading
 from typing import Any
 
 from codemender.cm import Finding
+from codemender.log_format import DEFAULT_LOG_LEVEL
 from codemender.sarif import SarifDocument, SarifError
 from codemender.vcs.git import (
     SuggestionHunk,
@@ -63,7 +67,11 @@ from launcher.cache import (
     ArtifactCacheError,
     ArtifactNotFoundError,
 )
-from launcher.validators import finding_id_error
+from launcher.validators import (
+    finding_id_error,
+    relative_key_error,
+    single_segment_error,
+)
 from repohost import formatting
 from repohost.base import RepoHost
 from repohost.formatting import (
@@ -105,7 +113,18 @@ from repohost.store import (
     ArtifactStoreError,
 )
 
-logger = logging.getLogger("codemender-workflow")
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+logger = logging.getLogger(__name__)
+
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+LOG_BUNDLE_DIR = "cm-logs"
+LOG_BUNDLE_SUMMARY_FILE = "summary.json"
+LOG_BUNDLE_MAX_LOG_BYTES = 5 * 1024 * 1024
+LOG_BUNDLE_MAX_RECEIPT_BYTES = 1 * 1024 * 1024
+LOG_BUNDLE_MAX_TOTAL_BYTES = 50 * 1024 * 1024
+LOG_BUNDLE_MAX_FILES = 100
+_LOG_BUNDLE_SCHEMA_VERSION = 1
+_SUMMARY_RESERVE_MAX_BYTES = 1 * 1024 * 1024
 
 DEFAULT_VERIFY_LOCK_TTL_SECONDS = 45 * 60
 DEFAULT_MAX_CONCURRENT_VERIFIES = 4
@@ -511,6 +530,66 @@ class Workflow:
     self._active_findings: list[Finding] = []
     self._cell_statuses: dict[str, str] = {}
     self._cell_urls: dict[str, str] = {}
+    self._last_run_mode: str | None = None
+    self._attempted_task_ids: list[str] = []
+    self._task_commands: dict[str, str] = {}
+    self._task_finding_ids: dict[str, str] = {}
+    self._task_fingerprints: dict[str, str] = {}
+    self._verify_finding_id: str | None = None
+    self._last_run_status: str | None = None
+    self._last_run_error: str | None = None
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def _reset_run_tracking(self, mode: str) -> None:
+    """Resets invocation-scoped task and status metadata at run start."""
+    self._last_run_mode = mode
+    self._attempted_task_ids = []
+    self._task_commands = {}
+    self._task_finding_ids = {}
+    self._task_fingerprints = {}
+    self._verify_finding_id = None
+    self._last_run_status = None
+    self._last_run_error = None
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def _record_attempted_task(
+      self,
+      task_id: str,
+      command: str,
+      *,
+      finding_id: str | None = None,
+      fingerprint: str | None = None,
+  ) -> None:
+    """Records a task ID and metadata immediately before launcher dispatch."""
+    if task_id not in self._attempted_task_ids:
+      self._attempted_task_ids.append(task_id)
+    self._task_commands[task_id] = command
+    if finding_id is not None:
+      self._task_finding_ids[task_id] = finding_id
+    if fingerprint is not None:
+      self._task_fingerprints[task_id] = fingerprint
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def export_artifacts(self, out_dir: str | Path | None) -> None:
+    """Exports mode outputs and the bounded `cm-logs/` bundle for the last run.
+
+    Returns without creating `out_dir` or `cm-logs/` when neither `run_find()`
+    nor `run_verify()` has been entered on this instance.
+    """
+    if self._last_run_mode is None:
+      return
+    export_artifacts(
+        getattr(self.launcher, "cache", None),
+        out_dir,
+        mode=self._last_run_mode,
+        task_ids=self._attempted_task_ids,
+        verify_finding_id=self._verify_finding_id,
+        task_commands=self._task_commands,
+        task_finding_ids=self._task_finding_ids,
+        task_fingerprints=self._task_fingerprints,
+        run_status=self._last_run_status,
+        run_error=self._last_run_error,
+    )
 
   def _rendered_cell_statuses(self) -> dict[str, str]:
     """Builds summary cell display strings, linking cells with valid URLs."""
@@ -530,9 +609,13 @@ class Workflow:
       logger.warning("Could not post or update sticky summary: %s", exc)
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0006
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
   def cancel(self) -> None:
     """Cancels active workflow execution, stops launcher, and marks gates."""
     self._cancelled = True
+    if self._last_run_mode is not None and self._last_run_status is None:
+      self._last_run_status = "CANCELLED"
+      self._last_run_error = "Run was cancelled or interrupted."
     try:
       self.launcher.stop()
     except Exception as e:  # pylint: disable=broad-exception-caught
@@ -1190,6 +1273,14 @@ class Workflow:
     posted_fixes: list[Workflow._PostedFix] = []
 
     try:
+      if novel_task_ids:
+        for tid in novel_task_ids:
+          self._record_attempted_task(
+              f"fix-{tid}",
+              "fix",
+              finding_id=tid,
+              fingerprint=task_to_fp.get(tid, tid),
+          )
       fix_generator = self.launcher.fix(
           finding_ids=novel_task_ids,
           max_workers=self.config.max_parallel,
@@ -1244,6 +1335,7 @@ class Workflow:
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0002
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0003
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
   def run_find(self) -> WorkflowFindOutcome:
     """Orchestrates differential find and parallel remediation.
 
@@ -1251,6 +1343,25 @@ class Workflow:
       `WorkflowFindOutcome` summarizing find status, findings, published
       security gate state, and any fatal error.
     """
+    self._reset_run_tracking("scan")
+    try:
+      outcome = self._run_find_impl()
+    except KeyboardInterrupt:
+      self._last_run_status = "CANCELLED"
+      self._last_run_error = "Run was cancelled or interrupted."
+      raise
+    except BaseException as exc:
+      if self._last_run_status is None:
+        self._last_run_status = "ERROR"
+        self._last_run_error = str(exc) or type(exc).__name__
+      raise
+    if self._last_run_status is None:
+      self._last_run_status = outcome.status.value
+      self._last_run_error = outcome.error
+    return outcome
+
+  def _run_find_impl(self) -> WorkflowFindOutcome:
+    """Executes differential find and remediation within tracked run state."""
     if self._cancelled:
       return self._cancelled_find_outcome()
 
@@ -1288,6 +1399,7 @@ class Workflow:
       )
 
     try:
+      self._record_attempted_task("find", "find-diff")
       find_outcome = self.launcher.find(
           repo_dir=self.config.workspace_dir,
           base_ref=ctx.base_sha,
@@ -1434,11 +1546,7 @@ class Workflow:
       sarif_data: Mapping[str, Any] | None,
   ) -> str:
     """Computes a cache-safe ID and stages finding SARIF into launcher cache."""
-    if finding_id_error(finding_id) is None:
-      cache_id = finding_id
-    else:
-      digest = hashlib.sha256(finding_id.encode("utf-8")).hexdigest()[:16]
-      cache_id = f"verify_{digest}"
+    cache_id = verify_cache_id(finding_id)
 
     cache = getattr(self.launcher, "cache", None)
     if cache is not None and sarif_data is not None:
@@ -1630,6 +1738,7 @@ class Workflow:
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
   def run_verify(
       self,
       comment_id: str,
@@ -1650,6 +1759,33 @@ class Workflow:
       `WorkflowVerifyOutcome` recording verification verdict, `dismissed` flag,
       and optional reason or error.
     """
+    self._reset_run_tracking("verify")
+    try:
+      outcome = self._run_verify_impl(
+          comment_id, finding_id, verify_reply_id=verify_reply_id
+      )
+    except KeyboardInterrupt:
+      self._last_run_status = "CANCELLED"
+      self._last_run_error = "Run was cancelled or interrupted."
+      raise
+    except BaseException as exc:
+      if self._last_run_status is None:
+        self._last_run_status = "ERROR"
+        self._last_run_error = str(exc) or type(exc).__name__
+      raise
+    if self._last_run_status is None:
+      self._last_run_status = outcome.status.value
+      self._last_run_error = outcome.error
+    return outcome
+
+  def _run_verify_impl(
+      self,
+      comment_id: str,
+      finding_id: str,
+      *,
+      verify_reply_id: str | None = None,
+  ) -> WorkflowVerifyOutcome:
+    """Executes on-demand verification within tracked run state."""
     if not comment_id:
       self._safe_emit_ci_outputs({"dismissed": "false"})
       return WorkflowVerifyOutcome(
@@ -1668,6 +1804,8 @@ class Workflow:
       return self._fail_verify(
           comment_id, finding_id or "", err, tag_state=None
       )
+
+    self._verify_finding_id = finding_id
 
     if not (verify_reply_id or "").strip():
       try:
@@ -1724,6 +1862,12 @@ class Workflow:
     verify_outcome: VerifyOutcome | None = None
     try:
       cache_id = self._stage_verify_sarif(finding_id, sarif_data)
+      self._record_attempted_task(
+          f"verify-{cache_id}",
+          "verify",
+          finding_id=finding_id,
+          fingerprint=finding_id,
+      )
       outcomes = self.launcher.verify(
           repo_dir=self.config.workspace_dir,
           finding_ids=[cache_id],
@@ -2140,6 +2284,7 @@ class Workflow:
 
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0001
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 # Governing: docs/openspec/specs/tech/components/runner-attribution/spec.md#req-0002
 def create_cloudrun_launcher(
     *,
@@ -2148,7 +2293,7 @@ def create_cloudrun_launcher(
     job_name: str,
     region: str,
     cache: ArtifactCache,
-    log_level: str = "info",
+    log_level: str = DEFAULT_LOG_LEVEL,
     max_parallel: int = DEFAULT_MAX_PARALLEL,
     team_id: str | None = None,
 ) -> Launcher:
@@ -2234,26 +2379,169 @@ def _export_cached_file(
     logger.warning("Could not export %s: %s", relative_destination, error)
 
 
-# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
-def export_scan_artifacts(
-    cache: ArtifactCache | None,
-    out_dir: str | Path | None,
-) -> None:
-  """Exports `report.sarif`, `report.md`, `findings/*.sarif`, `fixes/*.diff`."""
-  if cache is None or not out_dir or not str(out_dir).strip():
-    return
-  out_root = Path(out_dir).expanduser()
-  if out_root.is_symlink():
-    logger.warning(
-        "Refusing symlinked artifact output directory: %s", out_root
-    )
-    return
-  try:
-    out_root.mkdir(parents=True, exist_ok=True)
-  except OSError as error:
-    logger.warning("Could not create artifact output directory: %s", error)
-    return
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+def verify_cache_id(finding_id: str) -> str:
+  """Computes the cache-safe verify identifier matching `Workflow` staging."""
+  if finding_id_error(finding_id) is None:
+    return finding_id
+  digest = hashlib.sha256(finding_id.encode("utf-8")).hexdigest()[:16]
+  return f"verify_{digest}"
 
+
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+@dataclasses.dataclass
+class _TaskBundleState:
+  """In-memory inspection and export state for one task in `cm-logs/`."""
+
+  task_id: str
+  receipt_entry: dict[str, Any]
+  log_entry: dict[str, Any]
+  raw_receipt_bytes: bytes | None = None
+  command: str | None = None
+  status: str | None = None
+  exit_code: int | None = None
+  duration_seconds: int | float | None = None
+  error: str | None = None
+  parse_error: bool = False
+  artifacts: Mapping[str, Any] | None = None
+  receipt_oversized: bool = False
+
+  @property
+  def is_failed_or_missing(self) -> bool:
+    """Returns True when the receipt is unavailable, invalid, or failed."""
+    return (
+        self.raw_receipt_bytes is None
+        or self.parse_error
+        or self.status == "FAILURE"
+        or (self.exit_code is not None and self.exit_code != 0)
+    )
+
+
+def _check_non_negative_int(value: Any, name: str) -> int:
+  """Validates that `value` is a non-negative `int` (rejecting `bool`)."""
+  if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    raise ValueError(f"{name} must be a non-negative integer, got {value!r}.")
+  return value
+
+
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+def _read_task_receipt(
+    cache: ArtifactCache,
+    task_id: str,
+    max_receipt_bytes: int,
+) -> _TaskBundleState:
+  """Reads a bounded `receipt.json` and leniently parses metadata for summary."""
+  receipt_entry: dict[str, Any] = {
+      "path": None,
+      "bytes": 0,
+      "total_bytes": None,
+      "status": "missing",
+      "parse_error": False,
+  }
+  log_entry: dict[str, Any] = {
+      "path": None,
+      "bytes": 0,
+      "total_bytes": None,
+      "truncated": False,
+      "status": "missing",
+  }
+  state = _TaskBundleState(
+      task_id=task_id, receipt_entry=receipt_entry, log_entry=log_entry
+  )
+  receipt_key = f"tasks/{task_id}/output/receipt.json"
+  try:
+    data, total_bytes = cache.get_tail_bytes(receipt_key, max_receipt_bytes + 1)
+  except ArtifactNotFoundError:
+    return state
+  except ArtifactCacheError as error:
+    logger.warning("Could not read %s: %s", receipt_key, error)
+    receipt_entry["status"] = "error"
+    return state
+
+  receipt_entry["total_bytes"] = total_bytes
+  if total_bytes > max_receipt_bytes:
+    receipt_entry["status"] = "oversized"
+    state.receipt_oversized = True
+    return state
+
+  state.raw_receipt_bytes = data
+  try:
+    parsed = json.loads(data.decode("utf-8"))
+  except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    state.parse_error = True
+    receipt_entry["parse_error"] = True
+    return state
+
+  if not isinstance(parsed, dict):
+    state.parse_error = True
+    receipt_entry["parse_error"] = True
+    return state
+
+  raw_command = parsed.get("command")
+  if isinstance(raw_command, str) and raw_command:
+    state.command = raw_command
+  raw_status = parsed.get("status")
+  if isinstance(raw_status, str):
+    state.status = raw_status
+  raw_exit_code = parsed.get("exit_code")
+  if isinstance(raw_exit_code, int) and not isinstance(raw_exit_code, bool):
+    state.exit_code = raw_exit_code
+  raw_duration = parsed.get("duration_seconds")
+  if (
+      isinstance(raw_duration, (int, float))
+      and not isinstance(raw_duration, bool)
+      and math.isfinite(raw_duration)
+  ):
+    state.duration_seconds = raw_duration
+  raw_error = parsed.get("error")
+  if isinstance(raw_error, str):
+    state.error = raw_error
+  raw_artifacts = parsed.get("artifacts")
+  if isinstance(raw_artifacts, Mapping):
+    state.artifacts = raw_artifacts
+  return state
+
+
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+def _truncation_banner(kept: int, total_bytes: int) -> bytes:
+  """Formats the leading banner prepended to truncated `runner.log` exports."""
+  return (
+      f"[cm-logs] truncated: kept last {kept} of {total_bytes} bytes"
+      " (dropped leading bytes)\n"
+  ).encode("utf-8")
+
+
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+def _format_truncated_log(
+    data: bytes, total_bytes: int, cap: int
+) -> bytes | None:
+  """Trims a `runner.log` tail to a newline/UTF-8 boundary within `cap` bytes."""
+  worst_banner_len = len(
+      _truncation_banner(min(cap, total_bytes), total_bytes)
+  )
+  if cap <= worst_banner_len:
+    return None
+  body = data[-(cap - worst_banner_len) :]
+  newline_idx = body.find(b"\n")
+  if 0 <= newline_idx < len(body) - 1:
+    body = body[newline_idx + 1 :]
+  else:
+    start = 0
+    while start < len(body) and (body[start] & 0xC0) == 0x80:
+      start += 1
+    body = body[start:]
+  payload = _truncation_banner(len(body), total_bytes) + body
+  assert len(payload) <= cap
+  return payload
+
+
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+def _export_scan_mode_artifacts(
+    cache: ArtifactCache, out_root: Path
+) -> Any | None:
+  """Exports scan reports, finding SARIF slices, and non-blank fix diffs."""
   for cache_key, relative_destination in (
       ("tasks/find/output/report.sarif", "report.sarif"),
       ("tasks/find/output/report.md", "report.md"),
@@ -2264,13 +2552,13 @@ def export_scan_artifacts(
     scan_meta = cache.get_scan_meta()
   except ArtifactNotFoundError as error:
     logger.debug("No scan metadata to export per-finding files: %s", error)
-    return
+    return None
   except ArtifactCacheError as error:
     logger.warning(
         "Could not read scan metadata to export per-finding files: %s",
         error,
     )
-    return
+    return None
 
   for finding_id in scan_meta.finding_ids:
     _export_cached_file(
@@ -2286,6 +2574,398 @@ def export_scan_artifacts(
         f"tasks/fix-{finding_id}/output/{finding_id}.diff",
         f"fixes/{finding_id}.diff",
         skip_blank=True,
+    )
+  return scan_meta
+
+
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+def _export_verify_mode_artifacts(
+    cache: ArtifactCache,
+    out_root: Path,
+    verify_finding_id: str,
+    loaded_artifacts: Mapping[str, Mapping[str, Any] | None],
+    *,
+    max_receipt_bytes: int,
+) -> None:
+  """Exports `verified/finding-<cache_id>.sarif` when present and non-empty."""
+  cache_id = verify_cache_id(verify_finding_id)
+  v_task = f"verify-{cache_id}"
+  if v_task in loaded_artifacts:
+    artifacts = loaded_artifacts[v_task]
+  else:
+    artifacts = _read_task_receipt(cache, v_task, max_receipt_bytes).artifacts
+
+  sarif_key = ""
+  if isinstance(artifacts, Mapping):
+    candidate = artifacts.get("sarif")
+    if isinstance(candidate, str) and candidate.strip():
+      if relative_key_error(candidate) is None:
+        sarif_key = candidate
+      else:
+        logger.warning(
+            "Ignoring unsafe verify SARIF artifact key in %s receipt: %r",
+            v_task,
+            candidate,
+        )
+  if not sarif_key:
+    sarif_key = f"tasks/{v_task}/output/{cache_id}.sarif"
+
+  _export_cached_file(
+      cache, out_root, sarif_key, f"verified/finding-{cache_id}.sarif"
+  )
+
+
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+def _export_log_bundle(
+    cache: ArtifactCache,
+    out_root: Path,
+    *,
+    mode: str,
+    task_ids: Sequence[str],
+    scan_meta: Any | None,
+    task_commands: Mapping[str, str] | None,
+    task_finding_ids: Mapping[str, str] | None,
+    task_fingerprints: Mapping[str, str] | None,
+    run_status: str | None,
+    run_error: str | None,
+    max_log_bytes: int,
+    max_receipt_bytes: int,
+    max_total_bytes: int,
+    max_files: int,
+) -> dict[str, Mapping[str, Any] | None]:
+  """Exports bounded `cm-logs/` receipts, logs, and deterministic summary."""
+  bundle_dir = out_root / LOG_BUNDLE_DIR
+  if bundle_dir.is_symlink() or (
+      bundle_dir.exists() and not bundle_dir.is_dir()
+  ):
+    logger.warning(
+        "Refusing to export log bundle to symlink or non-directory: %s",
+        bundle_dir,
+    )
+    return {}
+
+  valid_task_ids: list[str] = []
+  seen_task_ids: set[str] = set()
+  for tid in task_ids:
+    if not isinstance(tid, str) or single_segment_error(tid) is not None:
+      logger.warning("Skipping invalid task ID during log export: %r", tid)
+      continue
+    if tid not in seen_task_ids:
+      seen_task_ids.add(tid)
+      valid_task_ids.append(tid)
+
+  # Pass 1: Read and leniently inspect receipts (bounded to max_receipt_bytes).
+  states: dict[str, _TaskBundleState] = {
+      tid: _read_task_receipt(cache, tid, max_receipt_bytes)
+      for tid in valid_task_ids
+  }
+  bundle_truncated = any(s.receipt_oversized for s in states.values())
+
+  prioritized = sorted(
+      states.values(),
+      key=lambda s: (
+          not s.is_failed_or_missing,
+          s.task_id != "find",
+          s.task_id,
+      ),
+  )
+
+  remaining_files = max(0, max_files - 1)
+  summary_reserve = min(_SUMMARY_RESERVE_MAX_BYTES, max_total_bytes // 4)
+  remaining_bytes = max(0, max_total_bytes - summary_reserve)
+  # (kind_rank, priority_idx, rel_dest, entry_dict, size)
+  # kind_rank 0 = receipt.json, 1 = runner.log so logs are evicted first.
+  exported_records: list[tuple[int, int, str, dict[str, Any], int]] = []
+  task_files = 0
+  task_bytes = 0
+
+  # Pass 2: Export raw receipt.json bytes in priority order.
+  for priority_idx, state in enumerate(prioritized):
+    if state.raw_receipt_bytes is None:
+      continue
+    raw_bytes = state.raw_receipt_bytes
+    size = len(raw_bytes)
+    if remaining_files < 1 or size > remaining_bytes:
+      state.receipt_entry["status"] = "omitted"
+      bundle_truncated = True
+      continue
+    rel_in_bundle = f"tasks/{state.task_id}/receipt.json"
+    rel_dest = f"{LOG_BUNDLE_DIR}/{rel_in_bundle}"
+    try:
+      write_artifact_bytes(out_root, rel_dest, raw_bytes)
+    except (OSError, ValueError) as error:
+      logger.warning("Could not export %s: %s", rel_dest, error)
+      state.receipt_entry["status"] = "error"
+      continue
+    remaining_files -= 1
+    remaining_bytes -= size
+    task_files += 1
+    task_bytes += size
+    state.receipt_entry["path"] = rel_in_bundle
+    state.receipt_entry["bytes"] = size
+    state.receipt_entry["status"] = "exported"
+    exported_records.append(
+        (0, priority_idx, rel_dest, state.receipt_entry, size)
+    )
+
+  # Pass 3: Export runner.log tails in priority order.
+  for priority_idx, state in enumerate(prioritized):
+    if remaining_files < 1:
+      state.log_entry["status"] = "omitted"
+      state.log_entry["truncated"] = True
+      bundle_truncated = True
+      continue
+    cap = min(max_log_bytes, remaining_bytes)
+    log_key = f"tasks/{state.task_id}/output/runner.log"
+    try:
+      data, total_bytes = cache.get_tail_bytes(log_key, cap)
+    except ArtifactNotFoundError:
+      state.log_entry["status"] = "missing"
+      continue
+    except ArtifactCacheError as error:
+      logger.warning("Could not read %s: %s", log_key, error)
+      state.log_entry["status"] = "error"
+      continue
+
+    state.log_entry["total_bytes"] = total_bytes
+    if total_bytes == 0:
+      payload: bytes | None = b""
+      log_truncated = False
+    elif total_bytes <= cap and len(data) == total_bytes:
+      payload = data
+      log_truncated = False
+    else:
+      payload = _format_truncated_log(data, total_bytes, cap)
+      log_truncated = True
+      if payload is None:
+        state.log_entry["status"] = "omitted"
+        state.log_entry["truncated"] = True
+        bundle_truncated = True
+        continue
+
+    rel_in_bundle = f"tasks/{state.task_id}/runner.log"
+    rel_dest = f"{LOG_BUNDLE_DIR}/{rel_in_bundle}"
+    try:
+      write_artifact_bytes(out_root, rel_dest, payload)
+    except (OSError, ValueError) as error:
+      logger.warning("Could not export %s: %s", rel_dest, error)
+      state.log_entry["status"] = "error"
+      continue
+    size = len(payload)
+    remaining_files -= 1
+    remaining_bytes -= size
+    task_files += 1
+    task_bytes += size
+    state.log_entry["path"] = rel_in_bundle
+    state.log_entry["bytes"] = size
+    state.log_entry["truncated"] = log_truncated
+    state.log_entry["status"] = "exported"
+    if log_truncated:
+      bundle_truncated = True
+    exported_records.append((1, priority_idx, rel_dest, state.log_entry, size))
+
+  # Pass 4: Serialize deterministic summary.json, evicting lowest-priority
+  # files if needed so max_total_bytes and max_files are strictly respected.
+  commands = task_commands or {}
+  finding_ids_map = task_finding_ids or {}
+  fingerprints_map = task_fingerprints or {}
+  meta_fingerprints = (
+      getattr(scan_meta, "fingerprints", None) if mode == "scan" else None
+  )
+
+  tasks_list: list[dict[str, Any]] = []
+  for state in sorted(
+      states.values(), key=lambda s: (s.task_id != "find", s.task_id)
+  ):
+    tid = state.task_id
+    finding_id = finding_ids_map.get(tid)
+    if finding_id is None and tid.startswith("fix-"):
+      finding_id = tid.removeprefix("fix-") or None
+    fingerprint = fingerprints_map.get(tid)
+    if (
+        fingerprint is None
+        and finding_id is not None
+        and isinstance(meta_fingerprints, Mapping)
+    ):
+      fingerprint = meta_fingerprints.get(finding_id)
+    tasks_list.append({
+        "task_id": tid,
+        "command": state.command or commands.get(tid),
+        "finding_id": finding_id,
+        "fingerprint": fingerprint,
+        "status": state.status,
+        "exit_code": state.exit_code,
+        "duration_seconds": state.duration_seconds,
+        "error": state.error,
+        "receipt": state.receipt_entry,
+        "log": state.log_entry,
+    })
+
+  summary: dict[str, Any] = {
+      "schema_version": _LOG_BUNDLE_SCHEMA_VERSION,
+      "mode": mode,
+      "generated_at": datetime.datetime.now(datetime.UTC).strftime(
+          "%Y-%m-%dT%H:%M:%SZ"
+      ),
+      "status": run_status,
+      "error": run_error,
+      "limits": {
+          "max_files": max_files,
+          "max_log_bytes": max_log_bytes,
+          "max_receipt_bytes": max_receipt_bytes,
+          "max_total_bytes": max_total_bytes,
+      },
+      "truncated": bundle_truncated,
+      "exported_files": 0,
+      "exported_bytes": 0,
+      "tasks": tasks_list,
+  }
+
+  def _serialize_summary() -> bytes:
+    summary["truncated"] = bundle_truncated
+    summary["exported_files"] = task_files + 1
+    summary["exported_bytes"] = task_bytes
+    encoded = b""
+    for _ in range(5):
+      encoded = (
+          json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n"
+      ).encode("utf-8")
+      expected_bytes = task_bytes + len(encoded)
+      if summary["exported_bytes"] == expected_bytes:
+        break
+      summary["exported_bytes"] = expected_bytes
+    return encoded
+
+  resolved_root = out_root.resolve()
+  summary_bytes = _serialize_summary()
+  while exported_records and task_bytes + len(summary_bytes) > max_total_bytes:
+    kind_rank, _, rel_dest, entry_dict, size = exported_records.pop()
+    target = resolved_root / rel_dest
+    if target.is_symlink():
+      logger.warning(
+          "Refusing to unlink symlink during bundle eviction: %s", target
+      )
+      continue
+    try:
+      target.unlink(missing_ok=True)
+    except OSError as error:
+      logger.warning(
+          "Could not evict %s to enforce bundle limit: %s", rel_dest, error
+      )
+      continue
+    with contextlib.suppress(OSError):
+      target.parent.rmdir()
+    with contextlib.suppress(OSError):
+      target.parent.parent.rmdir()
+    task_files -= 1
+    task_bytes -= size
+    entry_dict["status"] = "omitted"
+    entry_dict["path"] = None
+    entry_dict["bytes"] = 0
+    if kind_rank == 1:
+      entry_dict["truncated"] = True
+    bundle_truncated = True
+    summary_bytes = _serialize_summary()
+
+  if max_files >= 1 and task_bytes + len(summary_bytes) <= max_total_bytes:
+    summary_rel = f"{LOG_BUNDLE_DIR}/{LOG_BUNDLE_SUMMARY_FILE}"
+    try:
+      write_artifact_bytes(out_root, summary_rel, summary_bytes)
+    except (OSError, ValueError) as error:
+      logger.warning("Could not export %s: %s", summary_rel, error)
+  else:
+    logger.warning(
+        "Skipping %s/%s because it would exceed bundle limits"
+        " (max_files=%d, max_total_bytes=%d, required_bytes=%d).",
+        LOG_BUNDLE_DIR,
+        LOG_BUNDLE_SUMMARY_FILE,
+        max_files,
+        max_total_bytes,
+        task_bytes + len(summary_bytes),
+    )
+
+  return {tid: state.artifacts for tid, state in states.items()}
+
+
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+def export_artifacts(
+    cache: ArtifactCache | None,
+    out_dir: str | Path | None,
+    *,
+    mode: str = "scan",
+    task_ids: Sequence[str] = (),
+    verify_finding_id: str | None = None,
+    task_commands: Mapping[str, str] | None = None,
+    task_finding_ids: Mapping[str, str] | None = None,
+    task_fingerprints: Mapping[str, str] | None = None,
+    run_status: str | None = None,
+    run_error: str | None = None,
+    max_log_bytes: int = LOG_BUNDLE_MAX_LOG_BYTES,
+    max_receipt_bytes: int = LOG_BUNDLE_MAX_RECEIPT_BYTES,
+    max_total_bytes: int = LOG_BUNDLE_MAX_TOTAL_BYTES,
+    max_files: int = LOG_BUNDLE_MAX_FILES,
+) -> None:
+  """Exports mode artifacts and a bounded `cm-logs/` diagnostic bundle.
+
+  In `"scan"` mode, exports available `report.sarif`, `report.md`,
+  `findings/*.sarif`, and non-blank `fixes/*.diff`. In `"verify"` mode, exports
+  available `verified/finding-<cache_id>.sarif`. In both modes, exports the
+  bounded `cm-logs/` bundle scoped strictly to `task_ids`.
+
+  Raises:
+    ValueError: If `mode` is not `"scan"` or `"verify"`, or if any numeric
+      bundle limit is a `bool`, non-integer, or negative.
+  """
+  if mode not in ("scan", "verify"):
+    raise ValueError(
+        f"Invalid export mode {mode!r}; expected 'scan' or 'verify'."
+    )
+  _check_non_negative_int(max_log_bytes, "max_log_bytes")
+  _check_non_negative_int(max_receipt_bytes, "max_receipt_bytes")
+  _check_non_negative_int(max_total_bytes, "max_total_bytes")
+  _check_non_negative_int(max_files, "max_files")
+
+  if cache is None or not out_dir or not str(out_dir).strip():
+    return
+  out_root = Path(out_dir).expanduser()
+  if out_root.is_symlink():
+    logger.warning(
+        "Refusing symlinked artifact output directory: %s", out_root
+    )
+    return
+  try:
+    out_root.mkdir(parents=True, exist_ok=True)
+  except OSError as error:
+    logger.warning("Could not create artifact output directory: %s", error)
+    return
+
+  scan_meta = (
+      _export_scan_mode_artifacts(cache, out_root) if mode == "scan" else None
+  )
+  loaded_artifacts = _export_log_bundle(
+      cache,
+      out_root,
+      mode=mode,
+      task_ids=task_ids,
+      scan_meta=scan_meta,
+      task_commands=task_commands,
+      task_finding_ids=task_finding_ids,
+      task_fingerprints=task_fingerprints,
+      run_status=run_status,
+      run_error=run_error,
+      max_log_bytes=max_log_bytes,
+      max_receipt_bytes=max_receipt_bytes,
+      max_total_bytes=max_total_bytes,
+      max_files=max_files,
+  )
+  if mode == "verify" and verify_finding_id:
+    _export_verify_mode_artifacts(
+        cache,
+        out_root,
+        verify_finding_id,
+        loaded_artifacts,
+        max_receipt_bytes=max_receipt_bytes,
     )
 
 
