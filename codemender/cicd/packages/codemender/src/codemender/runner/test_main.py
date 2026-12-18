@@ -21,12 +21,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
+import logging
 from pathlib import Path
 import unittest
 from unittest import mock
 
 from codemender.cm import CmAdapter
+from codemender.log_format import CodeMenderFormatter
+from codemender.log_format import DEFAULT_LOG_LEVEL
+from codemender.log_format import LOG_LEVELS
+from codemender.log_format import PACKAGE_LOGGERS
+from codemender.log_format import restore_log_levels
+from codemender.log_format import snapshot_log_levels
 from codemender.runner import __main__ as cli_main
 from codemender.runner import exit_codes
 from codemender.runner.commands import find_diff
@@ -141,6 +149,65 @@ class TestDispatch(unittest.TestCase):
           exit_codes.USAGE,
       )
       mock_init.assert_not_called()
+
+
+class TestConfigureLogging(unittest.TestCase):
+  """Unit tests for `codemender.runner.__main__.configure_logging`."""
+
+  def setUp(self) -> None:
+    super().setUp()
+    self._root = logging.getLogger()
+    self._orig_handlers = list(self._root.handlers)
+    self._orig_levels = snapshot_log_levels()
+    self._root.handlers.clear()
+    self.addCleanup(self._restore_logging)
+
+  def _restore_logging(self) -> None:
+    for handler in list(self._root.handlers):
+      self._root.removeHandler(handler)
+      handler.close()
+    self._root.handlers[:] = self._orig_handlers
+    restore_log_levels(self._orig_levels)
+
+  def test_replaces_handlers_with_formatted_stderr_and_scopes_debug(
+      self,
+  ) -> None:
+    stray_stdout = io.StringIO()
+    stderr = io.StringIO()
+    stray_handler = logging.StreamHandler(stray_stdout)
+    self._root.addHandler(stray_handler)
+
+    with contextlib.redirect_stderr(stderr):
+      cli_main.configure_logging("debug")
+      self.assertEqual(len(self._root.handlers), 1)
+      self.assertIsNot(self._root.handlers[0], stray_handler)
+      self.assertIsInstance(
+          self._root.handlers[0].formatter, CodeMenderFormatter
+      )
+      self.assertEqual(self._root.level, logging.INFO)
+      for name in PACKAGE_LOGGERS:
+        self.assertEqual(logging.getLogger(name).level, logging.DEBUG)
+
+      logging.getLogger("codemender.runner.probe").debug("pkg debug")
+      logging.getLogger("thirdparty.probe").debug("third-party debug")
+      logging.getLogger("thirdparty.probe").info("third-party info")
+
+    self.assertEqual(stray_stdout.getvalue(), "")
+    output = stderr.getvalue()
+    self.assertIn("[DEBUG] codemender.runner.probe pkg debug", output)
+    self.assertNotIn("third-party debug", output)
+    self.assertIn("[INFO] thirdparty.probe third-party info", output)
+
+    cli_main.configure_logging(DEFAULT_LOG_LEVEL)
+    self.assertEqual(self._root.level, logging.INFO)
+    for name in PACKAGE_LOGGERS:
+      self.assertEqual(logging.getLogger(name).level, logging.NOTSET)
+
+  def test_parser_reuses_shared_log_levels_and_default(self) -> None:
+    self.assertEqual(cli_main._LOG_LEVELS, LOG_LEVELS)  # pylint: disable=protected-access
+    parser = cli_main.build_parser()
+    args = cli_main._apply_defaults(parser.parse_args(["version"]))  # pylint: disable=protected-access
+    self.assertEqual(args.log_level, DEFAULT_LOG_LEVEL)
 
 
 if __name__ == "__main__":
