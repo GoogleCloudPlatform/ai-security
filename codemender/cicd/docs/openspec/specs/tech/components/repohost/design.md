@@ -136,6 +136,30 @@ This design extracts that coordination state machine out of `gha_runner.py` and 
   - *Falling back to the rule-level score or to `level`:* Rejected because both can misstate a finding's severity; `Not reported` is explicit.
   - *Joining `cm report --format json` by finding ID:* Rejected because it needs a second report artifact on every find path for information the SARIF already carries.
 
+### Decision 7: Unified Artifact Export and Bounded `cm-logs/` Bundle {#decision-7}
+
+**Implements:** [REQ-0012](spec.md#req-0012)
+
+- **Choice:** Provide one shared export entrypoint on `Workflow` that writes mode outputs (`report.sarif`, `report.md`, `findings/*.sarif`, and non-blank `fixes/*.diff` for scan; `verified/finding-<cache_id>.sarif` for verify) alongside `cm-logs/` (`summary.json` and `tasks/<task_id>/{receipt.json,runner.log}`). `Workflow` records each attempted task ID in memory immediately before dispatch, exports `receipt.json` as raw bytes while parsing it leniently for `summary.json`, preserves empty `runner.log` files, rejects symlinked roots and targets without raising, and enforces the `5 MiB` per-log, `1 MiB` per-receipt, `50 MiB` total uncompressed, and `100`-file bounds in priority order (`summary.json`, then `receipt.json`, then `runner.log`, with failed or missing-receipt tasks first, `find` next, then sorted `task_id`).
+- **Rationale:**
+  - *Workflow-tracked task IDs:* Recording each task ID right before dispatch keeps export independent of `shared/scan-meta.json` (so failed scans still export `find` logs), prevents stale tasks on a shared `<pr>/<head-sha>` prefix from leaking into the bundle, and excludes untrusted Zone 2 directories. Retrying the same task ID on a shared prefix before it overwrites its output can still read the prior attempt's output until per-run prefixes exist.
+  - *Raw receipts vs. re-serialized receipts:* Copying `receipt.json` as raw bytes preserves unknown additive fields from newer workers and leaves corrupt receipts intact for debugging, while lenient parsing populates `summary.json` without failing export.
+- **Alternatives Considered:**
+  - *Adding a `list` primitive to `ArtifactCache` to scan `tasks/`:* Rejected because it widens the storage contract across local and GCS backends, sweeps stale cross-task outputs on shared prefixes, and lets untrusted Zone 2 directory names drive host-side export.
+  - *Re-serializing parsed `ExecutionReceipt` objects when exporting `receipt.json`:* Rejected because strict validation drops unknown additive fields and fails on malformed receipts, erasing the evidence needed to diagnose a worker failure.
+
+### Decision 8: Shared Plain-Text Logging and Package-Scoped `DEBUG` {#decision-8}
+
+**Implements:** [REQ-0013](spec.md#req-0013)
+
+- **Choice:** Share a single plain-text formatter (UTC ISO-8601 `Z` timestamp, level, logger name, optional `[task_id]`, and message) and canonical verbosity controls (`debug`, `info`, `warning`, `error`, default `info`) across Layer 1 host CLIs and Layer 2 workers via `codemender.log_format`, propagating verbosity through `RunManifest.log_level` without passing flags to `cm`. Modules acquire loggers via `logging.getLogger(__name__)`. When `debug` is active, only the repository's package logger roots (`codemender`, `launcher`, `repohost`, `artifactstore`) are set to `DEBUG`, while the root logger remains at `INFO`.
+- **Rationale:**
+  - *Module-scoped `__name__` loggers:* Using `__name__` replaces legacy host-specific logger names (such as `codemender-workflow` and `codemender-orchestrator`), identifies the exact emitting module in CI logs, and follows Python's standard logger hierarchy without extra registration boilerplate.
+  - *Package-scoped `DEBUG`:* Raising only the repository's package logger roots to `DEBUG` suppresses verbose HTTP and transport logs from third-party libraries (such as `urllib3`, `aiohttp`, `gcsfs`, and `google.auth`), keeping CI logs readable and avoiding premature `runner.log` truncation.
+- **Alternatives Considered:**
+  - *Custom logger hierarchy:* Rejected because every module would have to use a non-standard logger name and it diverges from Python's package layout without adding filtering benefit over package logger roots.
+  - *Setting the root logger to `DEBUG`:* Rejected because third-party dependency chatter overwhelms `runner.log` and host `stderr` output during debugging.
+
 ---
 
 ## Architecture

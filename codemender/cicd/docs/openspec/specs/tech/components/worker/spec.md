@@ -358,9 +358,14 @@ against the staged repository and output directories:
    [Verify](../verify/spec.md)):**
    - `cm-worker` itself MUST emit zero bytes to its own `sys.stdout`.
    - `Worker` MUST capture all `codemender` diagnostic log records during command
-     execution (temporarily applying `manifest.log_level` when specified and
-     restoring the prior logger level afterward) into both `sys.stderr` and
-     `work_dir / "out" / "runner.log"`.
+     execution into both `sys.stderr` and `work_dir / "out" / "runner.log"`. Both
+     streams MUST use the shared plain-text formatter carrying `task_id`
+     ([RepoHost REQ-0013](../repohost/spec.md#req-0013)). When `Worker` applies
+     `manifest.log_level`, it MUST map the value through a fixed allowlist that
+     clamps `critical` to `error` and falls back to `info` on unknown values. It
+     MUST apply package-scoped `DEBUG` (keeping the root logger at `INFO`) and
+     restore the prior logger levels afterward. Updated worker logging takes
+     effect when the worker container image is rebuilt.
    - For artifact-producing repository commands (`find-diff`, `fix`, `verify`),
      canonical output artifacts (`report.sarif`, `report.md`, `<finding>.diff`,
      `<finding>.sarif`) MUST be written strictly to `work_dir / "out"`, while

@@ -229,3 +229,76 @@ The sticky summary MUST display each finding's severity as a human-readable labe
 #### Scenario: Missing, invalid, or rule-only scores
 - **WHEN** a SARIF result has no `properties.security-severity`, has a value of `"high"`, `"0.0"`, `"11"`, or `true`, or carries a score only on its rule descriptor
 - **THEN** the summary Severity cell MUST read `Not reported`.
+
+---
+
+### REQ-0012: Unified Artifact & Bounded Log Bundle Export (`cm-logs/`) {#req-0012}
+
+`Workflow` MUST expose a single shared export entrypoint that unifies scan and verify artifact export and adds a bounded `cm-logs/` diagnostic directory for both modes:
+
+1. **Mode Artifacts & Best-Effort Symlink Safety:**
+   - For scan invocations, the entrypoint MUST export available `report.sarif`, `report.md`, `findings/*.sarif`, and non-blank `fixes/*.diff`.
+   - For verify invocations, it MUST export available `verified/finding-<cache_id>.sarif`.
+   - For both modes, it MUST also export the bounded `cm-logs/` directory described below when `run_find` or `run_verify` was entered.
+   - Export MUST run on a best-effort basis and MUST reject symlinked export roots and symlinked targets without raising.
+2. **Invocation-Scoped Task Selection:**
+   - For `cm-logs/`, `Workflow` MUST select only the task IDs attempted during that `Workflow` invocation, recorded immediately before dispatch.
+   - Restricting selection to recorded task IDs prevents stale cross-task bleed on shared `<pr>/<head-sha>` cache prefixes and keeps untrusted Zone 2 directories out of the export list.
+   - Known caveat: if a retry runs the same task ID on a shared prefix and fails before overwriting its output, export can still read the prior attempt's output until per-run prefixes exist.
+3. **Directory Layout:** `cm-logs/` MUST use the layout `cm-logs/summary.json` and `cm-logs/tasks/<task_id>/{receipt.json,runner.log}`.
+4. **Deterministic `summary.json` & Entry Conditions:**
+   - `cm-logs/summary.json` MUST be serialized as deterministic JSON containing `schema_version` (`1`), `mode` (`"scan"` or `"verify"`), `generated_at`, `limits`, `truncated`, `exported_files`, `exported_bytes`, optional run `status` and `error`, and `tasks`.
+   - Each entry in `tasks` MUST map `task_id`, `finding_id`, SARIF `fingerprint`, receipt metadata, and per-file `receipt` and `log` export status.
+   - When a `Workflow` scan or verify invocation exits before dispatching any task, export MUST write `cm-logs/summary.json` with `tasks: []`.
+   - If neither `run_find` nor `run_verify` was entered, export MUST skip writing `cm-logs/`.
+5. **Raw Receipts & Empty Logs:**
+   - Export MUST copy each `receipt.json` as raw bytes and parse it leniently when populating `summary.json` so corrupt receipts and unknown additive fields are preserved verbatim.
+   - Export MUST write empty (`0`-byte) `runner.log` files as empty files to distinguish them from missing logs.
+6. **Bundle Bounds & Priority Order:**
+   - Export MUST enforce these limits inside `cm-logs/`:
+
+     | Limit | Value | Behavior When Exceeded |
+     | :--- | :--- | :--- |
+     | Per `runner.log` | `5 MiB` | Keep the tail, trimmed to a newline boundary, prepend a truncation marker line, and set `truncated: true` in `summary.json`. |
+     | Per `receipt.json` | `1 MiB` | Skip the file and record its status as `oversized` rather than truncating mid-JSON. |
+     | Total bundle size | `50 MiB` uncompressed (including `summary.json`) | Enforce across `cm-logs/` in the priority order below; do not exceed `50 MiB`. |
+     | Total file count | `100` files max (including `summary.json`) | Skip files that exceed the remaining slot count. |
+
+   - Export MUST apply this priority order: reserve `summary.json` first, then export `receipt.json` files, then export `runner.log` files. Within each file kind, export MUST order tasks with failed or missing receipts first, then `find` before other tasks, then sorted `task_id`.
+
+#### Scenario: Failed scan without `scan-meta.json` still exports `find` log and summary
+- **GIVEN** `Workflow.run_find()` starts, records task `"find"` before dispatch, and fails before `shared/scan-meta.json` is written while `tasks/find/output/receipt.json` and `tasks/find/output/runner.log` exist in the cache
+- **WHEN** the shared export entrypoint runs
+- **THEN** it MUST still write `cm-logs/summary.json`, `cm-logs/tasks/find/receipt.json`, and `cm-logs/tasks/find/runner.log` without raising.
+
+#### Scenario: Bounds and priority order keep receipts and failed logs first
+- **GIVEN** a scan that attempted `find`, a passing `fix-finding-001`, and a failing `fix-finding-002` whose `runner.log` exceeds `5 MiB`, alongside a receipt larger than `1 MiB`
+- **WHEN** the shared export entrypoint runs
+- **THEN** it MUST reserve `cm-logs/summary.json` first, skip the oversized receipt with status `oversized` without truncating it mid-JSON, export remaining receipts before `runner.log` files, order failed or missing-receipt tasks ahead of `find` and other tasks, trim the oversized `runner.log` to its `5 MiB` tail on a newline boundary with a leading truncation marker line and `truncated: true` in `summary.json`, and stay within `50 MiB` uncompressed and `100` files total.
+
+#### Scenario: Shared cache prefix does not sweep unattempted tasks
+- **GIVEN** a shared `<pr>/<head-sha>` cache prefix containing outputs for `tasks/fix-stale-999` and an untrusted directory `tasks/rogue`
+- **WHEN** `Workflow.run_verify()` dispatches only `verify-finding-001` and the shared export entrypoint runs
+- **THEN** `cm-logs/summary.json` and `cm-logs/tasks/` MUST include only `verify-finding-001` and MUST NOT export `fix-stale-999` or `rogue`.
+
+---
+
+### REQ-0013: Shared Plain-Text Logging & Verbosity Control {#req-0013}
+
+Host and worker components MUST use a shared plain-text log formatter and canonical verbosity contract:
+
+1. **Plain-Text Format & Logger Names:**
+   - The shared formatter MUST emit a UTC ISO-8601 timestamp ending in `Z`, the log level, the logger name, an optional `[task_id]` prefix (omitted when unset), and the log message.
+   - Components MUST use module-scoped logger names rather than legacy host-specific names.
+2. **Canonical Verbosity Levels & Propagation:**
+   - Canonical verbosity levels MUST be `debug`, `info`, `warning`, and `error`, defaulting to `info`.
+   - The selected level MUST apply to Layer 1 host logging and MUST propagate to Layer 2 via `RunManifest.log_level` ([ArtifactCache REQ-0006](../artifact-cache/spec.md#req-0006), [Launcher REQ-0001](../launcher/spec.md#req-0001)) without passing verbosity flags to `cm`.
+3. **Package-Scoped `DEBUG`:**
+   - When `debug` is selected, `DEBUG` MUST apply to the repository's own package logger roots while keeping the root logger at `INFO` so third-party dependencies do not emit `DEBUG` chatter.
+
+#### Scenario: Debug mode emits package logs with `[task_id]` and suppresses third-party `DEBUG`
+- **GIVEN** host logging is configured at level `debug` and the active task logging context is `"fix-finding-001"`
+- **WHEN** a repository package logger emits a `DEBUG` message and a third-party dependency logger emits a `DEBUG` message
+- **THEN** the package record MUST be formatted in plain text with a UTC ISO-8601 `Z` timestamp, level, module-scoped logger name, `[fix-finding-001]`, and message
+- **AND** the third-party `DEBUG` record MUST be suppressed because the root logger stays at `INFO`
+- **AND** records emitted when no task logging context is set MUST omit the `[task_id]` token.

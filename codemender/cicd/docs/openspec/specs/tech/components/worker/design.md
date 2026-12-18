@@ -192,7 +192,13 @@ communicating exclusively through `ArtifactCache` ([ArtifactCache](../artifact-c
   (`find-diff`, `fix`, `verify`; `emitter=None` for `init`) while emitting zero
   bytes to `cm-worker`'s own `sys.stdout`, and trap `SIGTERM` (`143`) and
   `SIGINT` (`130`) via an internal preemption exception to unwind execution and flush a
-  failure `ExecutionReceipt` before exit.
+  failure `ExecutionReceipt` before exit. Both `sys.stderr` and the `runner.log`
+  `FileHandler` use the shared plain-text formatter carrying `task_id`
+  ([RepoHost REQ-0013](../repohost/spec.md#req-0013)). `Worker` maps
+  `manifest.log_level` through a fixed allowlist (clamping `critical` to `error`
+  and falling back to `info` on unknown values) with package-scoped `DEBUG`,
+  then restores the prior logger levels on exit; this takes effect when
+  `docker/runner.Dockerfile` is rebuilt.
 - **Rationale**:
   1. Both `packages/launcher` and `packages/codemender` are installed in the same
      Python virtual environment inside the sandbox container. Calling

@@ -40,8 +40,8 @@ sdd_extends: docs/openspec/specs/tech/components/repohost/spec.md
 
 ### Decision 2: Slim Job Image {#decision-2}
 
-- **Implements:** [REQ-0008](spec.md#req-0008).
-- **Choice:** `docker/gitlab.Dockerfile` is a digest-pinned slim Python image containing only `git` and `artifactstore`, `codemender`, `launcher[cloudrun]`, and `repohost[gitlab]` in an isolated virtualenv (no `cm`), avoiding pulling the multi-gigabyte runner image on every MR pipeline. `templates/codemender.yml` exports `report.sarif`, `report.md`, `findings/`, and `fixes/` from `codemender-scan` and `verified/` from `codemender-verify` (`access: developer`, `when: always`, `expire_in: 7 days`).
+- **Implements:** [REQ-0001](spec.md#req-0001), [REQ-0007](spec.md#req-0007), [REQ-0008](spec.md#req-0008).
+- **Choice:** `docker/gitlab.Dockerfile` is a digest-pinned slim Python image containing only `git` and `artifactstore`, `codemender`, `launcher[cloudrun]`, and `repohost[gitlab]` in an isolated virtualenv (no `cm`), avoiding pulling the multi-gigabyte runner image on every MR pipeline. `templates/codemender.yml` exports `report.sarif`, `report.md`, `findings/`, `fixes/`, and `cm-logs/` from `codemender-scan` and `verified/` and `cm-logs/` from `codemender-verify` (`access: developer`, `when: always`, `expire_in: 7 days`). For backward compatibility, `cm-gitlab` still accepts `critical` in `CODEMENDER_LOG_LEVEL` and clamps it to `error` for both host logging and `RunManifest.log_level` so `ERROR` diagnostics remain visible. Because `cm-gitlab` runs from a digest-pinned Layer 1 image, updating GitLab logging and `cm-logs/` staging requires rebuilding and re-pinning that image.
 
 ### Decision 3: Merged-Results Checkout & Git-Bundle/Override Hygiene {#decision-3}
 
