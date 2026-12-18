@@ -50,6 +50,11 @@ import time
 from typing import Any
 
 import attrs
+from codemender.log_format import (
+    DEFAULT_LOG_LEVEL,
+    parse_log_level,
+    task_log_context,
+)
 from codemender.runner import exit_codes
 from codemender.runner.commands.find_diff import MAX_DIFF_WORKERS
 from codemender.runner.commands.find_diff import MIN_DIFF_WORKERS
@@ -68,7 +73,7 @@ from launcher.cache import (
 )
 from launcher.validators import ValidationError
 
-logger = logging.getLogger("codemender-github-actions")
+logger = logging.getLogger(__name__)
 
 # cm-runner exit codes (ADR-0002). Frozen by the contract.
 EXIT_OK = exit_codes.OK
@@ -80,6 +85,9 @@ DEFAULT_MAX_PARALLEL = 4
 DEFAULT_FIND_TIMEOUT_SECONDS = _timeouts.FIND_DIFF_CONTAINER_TIMEOUT_SECONDS
 DEFAULT_FIX_TIMEOUT_SECONDS = _timeouts.FIX_CONTAINER_TIMEOUT_SECONDS
 DEFAULT_VERIFY_TIMEOUT_SECONDS = _timeouts.VERIFY_CONTAINER_TIMEOUT_SECONDS
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+CONSOLE_TAIL_MAX_BYTES = 64 * 1024
+CONSOLE_TAIL_MAX_LINES = 100
 
 _CODE_ARCHIVE_KEY = "shared/repo.bundle"
 _COMMIT_SHA_KEY = "shared/commit.sha"
@@ -348,20 +356,40 @@ def _synthesize_fallback_receipt(
   )
 
 
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
 def _spill_runner_log(cache: ArtifactCache, task_id: str) -> None:
-  """Tails bounded runner.log to stderr per REQ-0007 #3."""
+  """Tails bounded, framed runner.log to stderr per REQ-0007 #3."""
   log_key = f"tasks/{task_id}/output/runner.log"
   try:
-    if cache.exists(log_key):
-      log_bytes = cache.get_bytes(log_key)
-      bounded_bytes = (
-          log_bytes[-65536:] if len(log_bytes) > 65536 else log_bytes
+    bounded_bytes, total_bytes = cache.get_tail_bytes(
+        log_key, CONSOLE_TAIL_MAX_BYTES
+    )
+    if total_bytes > len(bounded_bytes):
+      newline_idx = bounded_bytes.find(b"\n")
+      if 0 <= newline_idx < len(bounded_bytes) - 1:
+        bounded_bytes = bounded_bytes[newline_idx + 1 :]
+      else:
+        start = 0
+        while (
+            start < len(bounded_bytes)
+            and (bounded_bytes[start] & 0xC0) == 0x80
+        ):
+          start += 1
+        bounded_bytes = bounded_bytes[start:]
+    lines = bounded_bytes.decode("utf-8", errors="replace").splitlines()
+    tail_lines = lines[-CONSOLE_TAIL_MAX_LINES:]
+    if tail_lines:
+      count = len(tail_lines)
+      line_word = "line" if count == 1 else "lines"
+      joined = "\n".join(tail_lines)
+      sys.stderr.write(
+          f"=== [runner.log tail: {task_id} (last {count} {line_word})] ===\n"
+          f"{joined}\n"
+          f"=== [end runner.log tail: {task_id}] ===\n"
       )
-      lines = bounded_bytes.decode("utf-8", errors="replace").splitlines()
-      tail_lines = lines[-100:]
-      if tail_lines:
-        sys.stderr.write("\n".join(tail_lines) + "\n")
-        sys.stderr.flush()
+      sys.stderr.flush()
+  except ArtifactNotFoundError:
+    return
   except Exception as exc:  # pylint: disable=broad-exception-caught
     logger.debug("Failed to spill runner.log for task %s: %s", task_id, exc)
 
@@ -377,13 +405,19 @@ class Launcher(abc.ABC):
   (docs/openspec/specs/tech/systems/security-and-trust-zones/spec.md#req-0001).
   """
 
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0001
   def __init__(
       self,
       cache: ArtifactCache | None = None,
       config: LauncherConfig | None = None,
       *,
       explicit_timeout_seconds: int | None = None,
+      log_level: str = DEFAULT_LOG_LEVEL,
   ) -> None:
+    try:
+      self.log_level: str = parse_log_level(log_level)
+    except ValueError as exc:
+      raise ValidationError(str(exc)) from exc
     self.cache: ArtifactCache | None = cache
     self._explicit_config: LauncherConfig | None = config
     self._explicit_timeout_seconds: int | None = explicit_timeout_seconds
@@ -504,125 +538,133 @@ class Launcher(abc.ABC):
 
     return _CODE_ARCHIVE_KEY
 
-  # Governing: docs/openspec/specs/launcher/spec.md#req-0007
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
   def run_worker(
       self,
       task_id: str,
       timeout_seconds: int | None = None,
   ) -> ExecutionReceipt:
     """Template method executing worker and guaranteeing an ExecutionReceipt."""
-    cache = self._require_cache()
-    start_monotonic = time.monotonic()
-    start_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    command = "unknown"
-    try:
-      manifest = cache.get_manifest(task_id)
-      command = manifest.command
-    except (ArtifactNotFoundError, ArtifactCacheError, ValidationError):
-      pass
+    with task_log_context(task_id):
+      cache = self._require_cache()
+      start_monotonic = time.monotonic()
+      start_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+      command = "unknown"
+      try:
+        manifest = cache.get_manifest(task_id)
+        command = manifest.command
+      except (ArtifactNotFoundError, ArtifactCacheError, ValidationError):
+        pass
 
-    dispatch_error: Exception | None = None
-    try:
-      exit_code = self._dispatch_worker(
-          task_id, timeout_seconds=timeout_seconds
-      )
-    except NotImplementedError:
-      raise
-    except (TimeoutError, subprocess.TimeoutExpired) as exc:
-      logger.warning("Worker dispatch timed out for task %s: %s", task_id, exc)
-      dispatch_error = exc
-      exit_code = 124
-    except Exception as exc:  # pylint: disable=broad-exception-caught
-      logger.exception("Worker dispatch raised exception for task %s", task_id)
-      dispatch_error = exc
-      exit_code = 1
+      dispatch_error: Exception | None = None
+      try:
+        exit_code = self._dispatch_worker(
+            task_id, timeout_seconds=timeout_seconds
+        )
+      except NotImplementedError:
+        raise
+      except (TimeoutError, subprocess.TimeoutExpired) as exc:
+        logger.warning(
+            "Worker dispatch timed out for task %s: %s", task_id, exc
+        )
+        dispatch_error = exc
+        exit_code = 124
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.exception(
+            "Worker dispatch raised exception for task %s", task_id
+        )
+        dispatch_error = exc
+        exit_code = 1
 
-    receipt: ExecutionReceipt | None = None
-    try:
-      candidate = cache.get_receipt(task_id)
-      is_consistent = False
-      if (
-          exit_code == EXIT_OK
-          and candidate.status == "SUCCESS"
-          and candidate.exit_code == EXIT_OK
-      ):
-        is_consistent = True
-      elif exit_code != EXIT_OK and candidate.status == "FAILURE":
-        if candidate.exit_code == exit_code or (
-            exit_code == 124 and candidate.exit_code in (124, 143)
+      receipt: ExecutionReceipt | None = None
+      try:
+        candidate = cache.get_receipt(task_id)
+        is_consistent = False
+        if (
+            exit_code == EXIT_OK
+            and candidate.status == "SUCCESS"
+            and candidate.exit_code == EXIT_OK
         ):
           is_consistent = True
+        elif exit_code != EXIT_OK and candidate.status == "FAILURE":
+          if candidate.exit_code == exit_code or (
+              exit_code == 124 and candidate.exit_code in (124, 143)
+          ):
+            is_consistent = True
 
-      if is_consistent:
-        receipt = candidate
-      else:
-        logger.warning(
-            "Worker exited with code %s but receipt has inconsistent status %s "
-            "and exit_code %s for %s",
-            exit_code,
-            candidate.status,
-            candidate.exit_code,
-            task_id,
-        )
-    except (
-        ArtifactNotFoundError,
-        ArtifactCacheError,
-        ValidationError,
-    ) as exc:
-      logger.warning(
-          "Worker exited with code %s but receipt unreadable for %s: %s",
-          exit_code,
-          task_id,
-          exc,
-      )
-
-    if receipt is None:
-      duration = max(0.0, round(time.monotonic() - start_monotonic, 3))
-      if dispatch_error is not None:
-        if exit_code == 124:
-          err_msg = f"Worker dispatch timed out: {dispatch_error}"
+        if is_consistent:
+          receipt = candidate
         else:
-          err_msg = f"Dispatch failure: {dispatch_error}"
-      elif exit_code == EXIT_OK:
-        err_msg = (
-            f"Worker exited with code {exit_code} without writing receipt."
-        )
-      elif exit_code == 124:
-        err_msg = f"Worker task timed out (exit {exit_code})."
-      else:
-        err_msg = (
-            f"Worker process terminated abnormally with exit code {exit_code}."
-        )
-
-      log_key = f"tasks/{task_id}/output/runner.log"
-      fallback_artifacts: dict[str, str] = {}
-      if cache.exists(log_key):
-        fallback_artifacts["log"] = log_key
-
-      receipt = _synthesize_fallback_receipt(
-          task_id=task_id,
-          exit_code=exit_code if exit_code != 0 else 1,
-          error_message=err_msg,
-          timestamp_start=start_iso,
-          duration_seconds=duration,
-          command=command,
-          artifacts=fallback_artifacts,
-      )
-      try:
-        cache.put_receipt(task_id, receipt)
-      except (ArtifactCacheError, ValidationError) as exc:
+          logger.warning(
+              "Worker exited with code %s but receipt has inconsistent status"
+              " %s and exit_code %s for %s",
+              exit_code,
+              candidate.status,
+              candidate.exit_code,
+              task_id,
+          )
+      except (
+          ArtifactNotFoundError,
+          ArtifactCacheError,
+          ValidationError,
+      ) as exc:
         logger.warning(
-            "Failed to writeback synthesized receipt for %s: %s", task_id, exc
+            "Worker exited with code %s but receipt unreadable for %s: %s",
+            exit_code,
+            task_id,
+            exc,
         )
 
-    # REQ-0007 #3: failure-spill runner.log to stderr on abnormal exit
-    is_clean_no_fix = (
-        command == "fix" or task_id.startswith("fix-")
-    ) and receipt.exit_code == 3
-    if receipt.exit_code != 0 and not is_clean_no_fix:
-      _spill_runner_log(cache, task_id)
+      if receipt is None:
+        duration = max(0.0, round(time.monotonic() - start_monotonic, 3))
+        if dispatch_error is not None:
+          if exit_code == 124:
+            err_msg = f"Worker dispatch timed out: {dispatch_error}"
+          else:
+            err_msg = f"Dispatch failure: {dispatch_error}"
+        elif exit_code == EXIT_OK:
+          err_msg = (
+              f"Worker exited with code {exit_code} without writing receipt."
+          )
+        elif exit_code == 124:
+          err_msg = f"Worker task timed out (exit {exit_code})."
+        else:
+          err_msg = (
+              "Worker process terminated abnormally with exit code"
+              f" {exit_code}."
+          )
 
-    return receipt
+        log_key = f"tasks/{task_id}/output/runner.log"
+        fallback_artifacts: dict[str, str] = {}
+        if cache.exists(log_key):
+          fallback_artifacts["log"] = log_key
+
+        receipt = _synthesize_fallback_receipt(
+            task_id=task_id,
+            exit_code=exit_code if exit_code != 0 else 1,
+            error_message=err_msg,
+            timestamp_start=start_iso,
+            duration_seconds=duration,
+            command=command,
+            artifacts=fallback_artifacts,
+        )
+        try:
+          cache.put_receipt(task_id, receipt)
+        except (ArtifactCacheError, ValidationError) as exc:
+          logger.warning(
+              "Failed to writeback synthesized receipt for %s: %s",
+              task_id,
+              exc,
+          )
+
+      # REQ-0007 #3: failure-spill runner.log to stderr on abnormal exit
+      is_clean_no_fix = (
+          command == "fix" or task_id.startswith("fix-")
+      ) and receipt.exit_code == 3
+      if receipt.exit_code != 0 and not is_clean_no_fix:
+        _spill_runner_log(cache, task_id)
+
+      return receipt
 
   @abc.abstractmethod
   def _dispatch_worker(
@@ -632,7 +674,7 @@ class Launcher(abc.ABC):
   ) -> int:
     """Executes the container worker and returns the process exit code."""
 
-  # Governing: docs/openspec/specs/launcher/spec.md#req-0003
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0003
   def find(
       self,
       repo_dir: Path | str,
@@ -670,6 +712,7 @@ class Launcher(abc.ABC):
         task_id=task_id,
         base_ref=base_ref,
         diff_workers=diff_workers,
+        log_level=self.log_level,
     )
     cache.put_manifest(task_id, manifest)
 
@@ -835,6 +878,7 @@ class Launcher(abc.ABC):
         timeout_seconds=timeout_seconds,
     )
 
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0004
   def _generate_fix_outcomes(
       self,
       selected: list[str],
@@ -852,6 +896,7 @@ class Launcher(abc.ABC):
           command="fix",
           task_id=task_id,
           finding_key=f"findings/{fid}.sarif",
+          log_level=self.log_level,
       )
       cache.put_manifest(task_id, manifest)
       tasks.append(ParallelTask(task_id=task_id, manifest=manifest, key=fid))
@@ -953,6 +998,7 @@ class Launcher(abc.ABC):
         timeout_seconds=timeout_seconds,
     )
 
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0005
   def _generate_verify_outcomes(
       self,
       selected: list[str],
@@ -970,6 +1016,7 @@ class Launcher(abc.ABC):
           command="verify",
           task_id=task_id,
           finding_key=f"findings/{fid}.sarif",
+          log_level=self.log_level,
       )
       cache.put_manifest(task_id, manifest)
       tasks.append(ParallelTask(task_id=task_id, manifest=manifest, key=fid))

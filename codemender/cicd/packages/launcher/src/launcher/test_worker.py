@@ -35,6 +35,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -46,6 +47,12 @@ import unittest
 from unittest import mock
 
 from codemender.cm import CmAdapter
+from codemender.log_format import (
+    PACKAGE_LOGGERS,
+    get_task_id,
+    restore_log_levels,
+    snapshot_log_levels,
+)
 from codemender.runner.commands import find_diff
 from codemender.runner.commands import fix
 from codemender.runner.commands import init
@@ -672,6 +679,116 @@ class TestWorkerTaskExecution(unittest.TestCase):
         self.assertEqual(receipt.exit_code, expected_rc)
         self.assertTrue(receipt.error)
         self.assertFalse(self.work_dir.exists())
+
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+  def test_run_task_formats_logs_with_task_id_and_scopes_debug_to_packages(
+      self,
+  ):
+    before = snapshot_log_levels()
+    self.addCleanup(restore_log_levels, before)
+    logging.getLogger().setLevel(logging.WARNING)
+    for pkg in PACKAGE_LOGGERS:
+      logging.getLogger(pkg).setLevel(logging.ERROR)
+
+    task_id = "find-ctx-1"
+    self.cache.put_manifest(
+        task_id,
+        RunManifest(command="init", task_id=task_id, log_level="debug"),
+    )
+    observed: dict[str, object] = {}
+
+    def _fake_init(cfg, adapter, emitter=None) -> int:
+      del cfg, adapter, emitter
+      observed["task_id"] = get_task_id()
+      observed["root_level"] = logging.getLogger().level
+      observed["pkg_levels"] = {
+          pkg: logging.getLogger(pkg).level for pkg in PACKAGE_LOGGERS
+      }
+      logging.getLogger("codemender.runner.commands.init").debug(
+          "pkg-debug-msg"
+      )
+      logging.getLogger("third_party.noisy").debug("third-party-debug")
+      logging.getLogger("third_party.noisy").info("third-party-info")
+      return EXIT_OK
+
+    worker = Worker(self.cache, work_dir=self.work_dir, adapter=self.adapter)
+    with mock.patch.object(init, "run", side_effect=_fake_init):
+      rc = worker.run_task(task_id)
+
+    self.assertEqual(rc, EXIT_OK)
+    self.assertEqual(observed["task_id"], task_id)
+    self.assertEqual(observed["root_level"], logging.INFO)
+    self.assertEqual(
+        observed["pkg_levels"], {pkg: logging.DEBUG for pkg in PACKAGE_LOGGERS}
+    )
+    # Context and all logger levels are restored after run_task exits.
+    self.assertIsNone(get_task_id())
+    self.assertEqual(logging.getLogger().level, logging.WARNING)
+    for pkg in PACKAGE_LOGGERS:
+      self.assertEqual(logging.getLogger(pkg).level, logging.ERROR)
+
+    log_text = self.cache.get_bytes(
+        f"tasks/{task_id}/output/runner.log"
+    ).decode("utf-8")
+    self.assertRegex(
+        log_text,
+        re.compile(
+            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[DEBUG\] "
+            r"codemender\.runner\.commands\.init \[find-ctx-1\] pkg-debug-msg$",
+            re.MULTILINE,
+        ),
+    )
+    self.assertNotIn("third-party-debug", log_text)
+    self.assertIn(
+        "[INFO] third_party.noisy [find-ctx-1] third-party-info", log_text
+    )
+
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+  def test_capture_runner_log_allowlist_fallback_clamping_and_restore_on_error(
+      self,
+  ):
+    before = snapshot_log_levels()
+    self.addCleanup(restore_log_levels, before)
+    worker = Worker(self.cache, work_dir=self.work_dir, adapter=self.adapter)
+    log_path = self.tmp_path / "runner.log"
+
+    # Unknown and attribute-name inputs fall back safely to INFO; critical is
+    # clamped to ERROR.
+    for raw, expected_root in (
+        ("getLogger", logging.INFO),
+        ("trace", logging.INFO),
+        ("critical", logging.ERROR),
+        ("warning", logging.WARNING),
+    ):
+      with self.subTest(raw=raw):
+        logging.getLogger().setLevel(logging.NOTSET)
+        for pkg in PACKAGE_LOGGERS:
+          logging.getLogger(pkg).setLevel(logging.WARNING)
+        with worker._capture_runner_log(log_path, raw):
+          self.assertEqual(logging.getLogger().level, expected_root)
+          for pkg in PACKAGE_LOGGERS:
+            self.assertEqual(logging.getLogger(pkg).level, logging.NOTSET)
+        self.assertEqual(logging.getLogger().level, logging.NOTSET)
+        for pkg in PACKAGE_LOGGERS:
+          self.assertEqual(logging.getLogger(pkg).level, logging.WARNING)
+
+    # log_level=None leaves prior levels untouched.
+    logging.getLogger().setLevel(logging.ERROR)
+    logging.getLogger("launcher").setLevel(logging.DEBUG)
+    with worker._capture_runner_log(log_path, None):
+      self.assertEqual(logging.getLogger().level, logging.ERROR)
+      self.assertEqual(logging.getLogger("launcher").level, logging.DEBUG)
+
+    # Levels and handlers are restored even when the body raises.
+    handlers_before = list(logging.getLogger().handlers)
+    with self.assertRaisesRegex(RuntimeError, "boom"):
+      with worker._capture_runner_log(log_path, "debug"):
+        self.assertEqual(logging.getLogger("codemender").level, logging.DEBUG)
+        raise RuntimeError("boom")
+    self.assertEqual(logging.getLogger().level, logging.ERROR)
+    self.assertEqual(logging.getLogger("launcher").level, logging.DEBUG)
+    self.assertEqual(logging.getLogger("codemender").level, logging.WARNING)
+    self.assertEqual(logging.getLogger().handlers, handlers_before)
 
 
 if __name__ == "__main__":

@@ -284,6 +284,62 @@ class ArtifactCache(ABC):
           exc, op="get_bytes", uri=self._uri, key=key
       ) from exc
 
+  # Governing: docs/openspec/specs/tech/components/artifact-cache/spec.md#req-0001
+  def get_tail_bytes(self, key: str, max_bytes: int) -> tuple[bytes, int]:
+    """Reads up to the last `max_bytes` bytes of `key` without full buffering.
+
+    Args:
+      key: Relative cache key to read.
+      max_bytes: Maximum number of trailing bytes to return (`>= 0`).
+
+    Returns:
+      A `(tail_bytes, total_size)` tuple where `tail_bytes` contains at most
+      `max_bytes` bytes from the end of the artifact and `total_size` is the
+      artifact's total byte length (at least `len(tail_bytes)`).
+
+    Raises:
+      ValueError: If `max_bytes` is a `bool`, not an `int`, or negative.
+      InvalidCacheKeyError: If `key` is invalid or escapes the cache root.
+      ArtifactNotFoundError: If `key` does not exist or is a directory/prefix.
+      ArtifactCacheError: If the backend read fails.
+    """
+    if (
+        isinstance(max_bytes, bool)
+        or not isinstance(max_bytes, int)
+        or max_bytes < 0
+    ):
+      raise ValueError(
+          f"max_bytes must be a non-negative integer, got {max_bytes!r}"
+      )
+    full_path = self._resolve_full_path(key, op="get_tail_bytes")
+    try:
+      with self._fs.open(full_path, "rb") as handle:
+        details = getattr(handle, "details", None)
+        if isinstance(details, Mapping) and details.get("type") == "directory":
+          raise IsADirectoryError(f"Cached key is a directory: {key}")
+        total_size = int(handle.seek(0, os.SEEK_END))
+        if max_bytes == 0:
+          return b"", total_size
+        start = max(0, total_size - max_bytes)
+        handle.seek(start, os.SEEK_SET)
+        chunks: list[bytes] = []
+        remaining = max_bytes
+        while remaining > 0:
+          chunk = handle.read(remaining)
+          if not chunk:
+            break
+          chunk_bytes = (
+              chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+          )
+          chunks.append(chunk_bytes)
+          remaining -= len(chunk_bytes)
+        tail_bytes = b"".join(chunks)
+        return tail_bytes, max(total_size, len(tail_bytes))
+    except Exception as exc:
+      raise translate_fs_error(
+          exc, op="get_tail_bytes", uri=self._uri, key=key
+      ) from exc
+
   def put_file(self, key: str, src: Path | str) -> None:
     """Atomically uploads a local regular file into the cache at `key`."""
     full_path = self._resolve_full_path(key, op="put_file")
