@@ -86,8 +86,6 @@ from repohost.formatting import (
     mark_summary_finding_dismissed,
     reconstruct_finding_sarif,
     same_lines_note,
-    split_line_segments,
-    update_fence_state,
     verify_tag,
 )
 from repohost.models import (
@@ -369,19 +367,6 @@ def _is_fresh_lock(
   return age_seconds < ttl_seconds
 
 
-# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
-# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
-_VERIFY_COMMAND_PATTERN = re.compile(
-    r"(?<!\w)@codemender[ \t]+verify(?!\w)",
-    re.IGNORECASE,
-)
-_INLINE_RAW_HTML_PATTERN = re.compile(
-    r"<!--.*?-->|"
-    r"<(pre|code|script|style|textarea)\b[^>]*>.*?</\1\s*>",
-    re.IGNORECASE | re.DOTALL,
-)
-
-
 @dataclasses.dataclass(frozen=True)
 class _VerifyTagEntry:
   """Parsed verification state tag extracted from a trusted bot comment."""
@@ -392,84 +377,6 @@ class _VerifyTagEntry:
   comment: Comment
   state: str
   status: str
-
-
-def _segment_has_verify_command(text: str) -> bool:
-  """Returns True if text contains a verify command outside inline code."""
-  segments, _ = split_line_segments(text)
-  for is_code_span, segment_text in segments:
-    if is_code_span:
-      continue
-    cleaned = (
-        _INLINE_RAW_HTML_PATTERN.sub(" ", segment_text)
-        if "<" in segment_text
-        else segment_text
-    )
-    if _VERIFY_COMMAND_PATTERN.search(cleaned):
-      return True
-  return False
-
-
-# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
-# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
-def _has_verify_command(comment_body: str) -> bool:
-  """Returns True if comment_body invokes verify outside code fences/spans."""
-  if not comment_body:
-    return False
-  active_fence_delimiter = ""
-  active_html_end_pattern: re.Pattern[str] | None = None
-  paragraph_lines: list[str] = []
-
-  def _flush_paragraph() -> bool:
-    if not paragraph_lines:
-      return False
-    paragraph = "\n".join(paragraph_lines)
-    paragraph_lines.clear()
-    return _segment_has_verify_command(paragraph)
-
-  normalized_text = comment_body.replace("\r\n", "\n").replace("\r", "\n")
-  for line in normalized_text.split("\n"):
-    prev_html_pattern = active_html_end_pattern
-    active_fence_delimiter, is_fence_line, active_html_end_pattern = (
-        update_fence_state(
-            line, active_fence_delimiter, active_html_end_pattern
-        )
-    )
-    if is_fence_line or active_fence_delimiter:
-      if _flush_paragraph():
-        return True
-      continue
-
-    is_raw_html = (
-        prev_html_pattern is not None
-        and prev_html_pattern.pattern != r"^\s*$"
-    ) or (
-        active_html_end_pattern is not None
-        and active_html_end_pattern.pattern != r"^\s*$"
-    )
-    if is_raw_html:
-      if _flush_paragraph():
-        return True
-      continue
-
-    if not line.strip():
-      if _flush_paragraph():
-        return True
-      continue
-
-    is_container_html = (
-        prev_html_pattern is not None or active_html_end_pattern is not None
-    )
-    if is_container_html:
-      if _flush_paragraph():
-        return True
-      if _segment_has_verify_command(line):
-        return True
-      continue
-
-    paragraph_lines.append(line)
-
-  return _flush_paragraph()
 
 
 # ---------------------------------------------------------------------------
@@ -1434,11 +1341,7 @@ class Workflow:
       sarif_data: Mapping[str, Any] | None,
   ) -> str:
     """Computes a cache-safe ID and stages finding SARIF into launcher cache."""
-    if finding_id_error(finding_id) is None:
-      cache_id = finding_id
-    else:
-      digest = hashlib.sha256(finding_id.encode("utf-8")).hexdigest()[:16]
-      cache_id = f"verify_{digest}"
+    cache_id = _verify_cache_id(finding_id)
 
     cache = getattr(self.launcher, "cache", None)
     if cache is not None and sarif_data is not None:
@@ -2024,8 +1927,9 @@ class Workflow:
           f"Unauthorized actor role: {role or 'NONE'}"
       )
 
-    if event.comment_body is not None and not _has_verify_command(
-        event.comment_body
+    if (
+        event.comment_body is not None
+        and not formatting.has_verify_command(event.comment_body)
     ):
       return self._reject_preflight(
           "Comment does not contain a verify command"
@@ -2285,6 +2189,65 @@ def export_scan_artifacts(
         out_root,
         f"tasks/fix-{finding_id}/output/{finding_id}.diff",
         f"fixes/{finding_id}.diff",
+        skip_blank=True,
+    )
+
+
+def _verify_cache_id(finding_id: str) -> str:
+  """Computes the cache-safe verify task ID for `finding_id`.
+
+  Args:
+    finding_id: Deterministic finding identifier to normalize for cache paths.
+
+  Returns:
+    Either `finding_id` when cache-safe, or `verify_<16-hex-sha256>`.
+  """
+  if finding_id_error(finding_id) is None:
+    return finding_id
+  digest = hashlib.sha256(finding_id.encode("utf-8")).hexdigest()[:16]
+  return f"verify_{digest}"
+
+
+def export_verify_artifacts(
+    cache: ArtifactCache | None,
+    finding_ids: Sequence[str],
+    out_dir: str | Path | None,
+) -> None:
+  """Exports `verified/finding-<cache_id>.sarif` from `ArtifactCache`.
+
+  Args:
+    cache: Transit `ArtifactCache` holding verify outputs, or `None`.
+    finding_ids: Finding identifiers whose verified SARIF files to export.
+    out_dir: Target output directory root, or `None` to skip export.
+  """
+  if (
+      cache is None
+      or not out_dir
+      or not str(out_dir).strip()
+      or not finding_ids
+  ):
+    return
+  out_root = Path(out_dir).expanduser()
+
+  for finding_id in dict.fromkeys(finding_ids):
+    if not finding_id:
+      continue
+    cache_id = _verify_cache_id(finding_id)
+    task_id = f"verify-{cache_id}"
+    sarif_key = ""
+    try:
+      receipt = cache.get_receipt(task_id)
+      if receipt.artifacts and isinstance(receipt.artifacts, Mapping):
+        sarif_key = str(receipt.artifacts.get("sarif") or "")
+    except (ArtifactNotFoundError, ArtifactCacheError, ValueError):
+      pass
+    if not sarif_key:
+      sarif_key = f"tasks/{task_id}/output/{cache_id}.sarif"
+    _export_cached_file(
+        cache,
+        out_root,
+        sarif_key,
+        f"verified/finding-{cache_id}.sarif",
         skip_blank=True,
     )
 

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0009
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0011
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0008
@@ -53,6 +54,7 @@ from repohost.formatting import (
     format_patch_comment,
     format_suggestion_block,
     format_suggestion_summary,
+    has_verify_command,
     join_blocks,
     mark_summary_finding_dismissed,
     neutralize_code_fences,
@@ -965,6 +967,120 @@ class TestWorkflowFormatting(unittest.TestCase):
         reply = default_render_verify_reply("f1", verify_status, long_reason)
         self.assertIn(expected_reason, reply)
         self.assertNotIn("D" * MAX_DESCRIPTION_LENGTH, reply)
+
+
+class TestVerifyCommandParsing(unittest.TestCase):
+  """Tests Markdown-aware verify command parsing in `has_verify_command`."""
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
+  def test_matches_codemender_verify_case_insensitively(self) -> None:
+    for body in (
+        "@codemender verify",
+        "@CODEMENDER VERIFY",
+        "@CodeMender Verify",
+        "@codemender   verify",
+        "@codemender\tverify",
+        "@codemender \t  verify",
+        "Please @codemender verify.",
+        "(@codemender verify)",
+        "> @codemender verify!",
+        "Looks fixed — @codemender verify please",
+    ):
+      with self.subTest(body=body):
+        self.assertTrue(has_verify_command(body))
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
+  def test_rejects_non_commands_legacy_aliases_emails_and_partial_words(
+      self,
+  ) -> None:
+    for body in (
+        "",
+        "   \n\t  ",
+        "Looks good to me!",
+        "@cm-runner verify",
+        "@CM-RUNNER VERIFY",
+        "@codemender-runner verify",
+        "@CodeMender-Runner VERIFY",
+        "foo@codemender verify",
+        "user_1@codemender verify",
+        "@codemender verifying",
+        "@codemender verify_now",
+        "@codemender verify2",
+        "@codemender\nverify",
+        "@codemender\r\nverify",
+        "@other-bot verify",
+        "codemender verify",
+    ):
+      with self.subTest(body=body):
+        self.assertFalse(has_verify_command(body))
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
+  def test_ignores_commands_inside_fenced_code_blocks(self) -> None:
+    for body in (
+        "```\n@codemender verify\n```",
+        "```bash\n@codemender verify\n```",
+        "~~~\n@codemender verify\n~~~",
+        "   ```\n@codemender verify\n   ```",
+        "```\n@codemender verify",
+        "````\n```\n@codemender verify\n````",
+        "```\r\n@codemender verify\r\n```",
+    ):
+      with self.subTest(fenced=body):
+        self.assertFalse(has_verify_command(body))
+
+    for body in (
+        "```\nexample\n```\n@codemender verify",
+        "@codemender verify\n```\nignored\n```",
+        "```\r\nexample\r\n```\r\n@codemender verify",
+    ):
+      with self.subTest(outside=body):
+        self.assertTrue(has_verify_command(body))
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
+  def test_handles_balanced_and_unclosed_inline_code_spans(self) -> None:
+    for body in (
+        "Please do not run `@codemender verify` yet.",
+        "Use `` `@codemender verify` `` in docs.",
+        "```@codemender verify```",
+        "Multi-line span `\n@codemender verify\n` stays code.",
+        "Double ``multi ` line\n@codemender verify`` stays code.",
+    ):
+      with self.subTest(ignored=body):
+        self.assertFalse(has_verify_command(body))
+
+    for body in (
+        "Example `@codemender verify` then actual @codemender verify",
+        "Stray ` backtick does not hide @codemender verify",
+        "Stray `\n\n@codemender verify\n\nAnother stray `",
+        "Stray `\nand `@codemender verify`",
+    ):
+      with self.subTest(matched=body):
+        self.assertTrue(has_verify_command(body))
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
+  def test_handles_commonmark_html_blocks_and_comments(self) -> None:
+    for body in (
+        "\n".join(["<div>", "```", "</div>", "", "@codemender verify", "```"]),
+        "\n".join(["<!--", "```", "-->", "@codemender verify"]),
+        "See `<!--` then @codemender verify and `-->`",
+        "<details><summary>Context</summary>\n@codemender verify\n</details>",
+        "@codemender verify\n<!-- trailing comment -->",
+        "@codemender verify\n<div>\nbody\n</div>",
+        "<div>\n@codemender verify\n</div>",
+    ):
+      with self.subTest(allowed=body):
+        self.assertTrue(has_verify_command(body))
+
+    for body in (
+        "<!--\n@codemender verify\n-->",
+        "<!-- @codemender verify -->",
+        "<pre>\n@codemender verify\n</pre>",
+        "<pre>@codemender verify</pre>",
+        "<code>@codemender verify</code>",
+        "<!--\n@codemender verify",
+    ):
+      with self.subTest(hidden=body):
+        self.assertFalse(has_verify_command(body))
 
 
 class TestSummaryParsingAndReconstruction(unittest.TestCase):

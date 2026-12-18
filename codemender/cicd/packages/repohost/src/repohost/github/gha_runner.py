@@ -77,7 +77,6 @@ Configuration comes from environment variables set by `action.yml`:
 """
 
 import contextlib
-import hashlib
 import json
 import logging
 import os
@@ -108,7 +107,6 @@ from launcher.base import (
 from launcher.cache import (
     ArtifactCache,
     ArtifactCacheError,
-    ArtifactNotFoundError,
     LocalArtifactCache,
     build_gcs_cache_uri,
     open_artifact_cache,
@@ -140,8 +138,8 @@ from repohost.workflow import (
     WorkflowConfig,
     create_cloudrun_launcher,
     export_scan_artifacts,
+    export_verify_artifacts,
     stop_on_signal,
-    write_artifact_bytes,
 )
 
 logger = logging.getLogger("codemender-github-actions")
@@ -950,8 +948,10 @@ def run_verify(
     print(f"::error::GitHub API error during CodeMender verification: {e}")
     return 1
   finally:
-    _export_verify_artifacts(
-        getattr(launcher, "cache", None), finding_id, resolved_out
+    export_verify_artifacts(
+        getattr(launcher, "cache", None),
+        [finding_id] if finding_id else (),
+        resolved_out,
     )
 
   if not outcome.ok:
@@ -1089,9 +1089,6 @@ def _build_verify_reply_renderer(env: Mapping[str, str]) -> Callable[..., str]:
   return _render
 
 
-_write_artifact_bytes = write_artifact_bytes
-
-
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
 def _export_scan_artifacts(
     cache: Optional[ArtifactCache], out_dir: Optional[str]
@@ -1109,55 +1106,6 @@ def _export_scan_artifacts(
     print(f"::warning::Could not create artifact output directory: {e}")
     return
   export_scan_artifacts(cache, out_root)
-
-
-def _verify_cache_id(finding_id: str) -> str:
-  """Computes the cache-safe verify task ID matching `Workflow.run_verify()`."""
-  if _launcher_validators.finding_id_error(finding_id) is None:
-    return finding_id
-  digest = hashlib.sha256(finding_id.encode("utf-8")).hexdigest()[:16]
-  return f"verify_{digest}"
-
-
-# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
-def _export_verify_artifacts(
-    cache: Optional[ArtifactCache],
-    finding_id: str,
-    out_dir: Optional[str],
-) -> None:
-  """Exports `verified/finding-<cache_id>.sarif` from `ArtifactCache`."""
-  if cache is None or not out_dir or not finding_id:
-    return
-  cache_id = _verify_cache_id(finding_id)
-  task_id = f"verify-{cache_id}"
-  sarif_key = ""
-  try:
-    receipt = cache.get_receipt(task_id)
-    if receipt.artifacts and isinstance(receipt.artifacts, Mapping):
-      sarif_key = str(receipt.artifacts.get("sarif") or "")
-  except (ArtifactNotFoundError, ArtifactCacheError, ValueError):
-    pass
-  if not sarif_key:
-    sarif_key = f"tasks/{task_id}/output/{cache_id}.sarif"
-
-  try:
-    verified_bytes = cache.get_bytes(sarif_key)
-  except ArtifactNotFoundError:
-    return
-  except ArtifactCacheError as e:
-    logger.warning("Could not read verified SARIF for %s: %s", finding_id, e)
-    return
-
-  if not verified_bytes:
-    return
-  out_root = Path(out_dir).expanduser()
-  try:
-    out_root.mkdir(parents=True, exist_ok=True)
-    _write_artifact_bytes(
-        out_root, f"verified/finding-{cache_id}.sarif", verified_bytes
-    )
-  except (OSError, ValueError) as e:
-    logger.warning("Could not export verified SARIF for %s: %s", finding_id, e)
 
 
 if __name__ == "__main__":
