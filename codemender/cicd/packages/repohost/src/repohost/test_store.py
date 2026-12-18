@@ -21,13 +21,13 @@
 from typing import Any, Mapping, Optional
 import unittest
 
+from artifactstore.testing import InMemoryArtifactStore
 from repohost.store import (
     ArtifactStore,
     ArtifactStoreAuthError,
     ArtifactStoreError,
     ArtifactStoreRateLimitError,
 )
-from repohost.testing import InMemoryArtifactStore
 
 
 class IncompleteStore(ArtifactStore):

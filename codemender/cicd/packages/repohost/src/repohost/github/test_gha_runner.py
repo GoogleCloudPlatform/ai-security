@@ -54,6 +54,7 @@ for _pkg in ("artifactstore", "codemender", "launcher", "repohost"):
   if os.path.isdir(_pkg_src) and _pkg_src not in sys.path:
     sys.path.insert(0, _pkg_src)
 
+from artifactstore.testing import InMemoryArtifactStore  # pylint: disable=g-import-not-at-top
 from launcher.base import Launcher  # pylint: disable=g-import-not-at-top
 from launcher.cache import (  # pylint: disable=g-import-not-at-top
     ExecutionReceipt,
@@ -72,7 +73,7 @@ from repohost.models import (  # pylint: disable=g-import-not-at-top
     SecurityGateState,
 )
 from repohost.store import ArtifactStoreError  # pylint: disable=g-import-not-at-top
-from repohost.testing import InMemoryArtifactStore, InMemoryRepoHost  # pylint: disable=g-import-not-at-top
+from repohost.testing import InMemoryRepoHost  # pylint: disable=g-import-not-at-top
 
 _BASE_SHA = "1" * 40
 _HEAD_SHA = "a" * 40
