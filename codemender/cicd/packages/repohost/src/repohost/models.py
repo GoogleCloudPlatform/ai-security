@@ -145,6 +145,14 @@ class Comment:
 class RepoHostError(Exception):
   """Base exception for repository host operations."""
 
+  def __init__(
+      self,
+      *args: object,
+      status_code: int | None = None,
+  ) -> None:
+    super().__init__(*args)
+    self.status_code = status_code
+
 
 class RepoHostAuthError(RepoHostError):
   """Authentication or credential failure when contacting the repo host."""
