@@ -52,6 +52,7 @@ from repohost.formatting import (
     finding_tag,
     format_patch_comment,
     format_suggestion_block,
+    has_verify_command,
     sanitize_markdown_commands_and_mentions,
     terminate_open_fence,
     truncate_markdown_comment,
@@ -97,6 +98,11 @@ _DISCUSSION_ID_RE = re.compile(r"^[0-9a-fA-F]{40}\Z")
 _NOTE_ID_RE = re.compile(r"^[1-9][0-9]*\Z")
 _AWARD_EMOJI_NAME_RE = re.compile(r"^[a-zA-Z0-9_+-]+\Z")
 _DIFF_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_GITLAB_BOT_USERNAME_RE = re.compile(
+    r"^(?:project|group)_[0-9]+_bot.*\Z",
+    re.IGNORECASE,
+)
+_COMPLETED_VERIFY_STATUSES = frozenset({"VERIFIED", "DISMISSED", "OPEN"})
 
 _SECURITY_GATE_STATE_TO_GITLAB: Mapping[SecurityGateState, str] = {
     SecurityGateState.PENDING: "pending",
@@ -210,18 +216,38 @@ class _GitLabDiffPositionIndex:
     return position
 
 
-def _parse_positive_integer(raw_value: Any) -> int | None:
-  """Returns `raw_value` if it is a positive integer (excluding bool).
+def is_fork_from_env(env: Mapping[str, str]) -> bool | None:
+  """Returns whether GitLab CI environment variables indicate a fork MR."""
+  # Fork MR jobs often run in the fork project itself, where CI_PROJECT_ID
+  # equals CI_MERGE_REQUEST_SOURCE_PROJECT_ID rather than the upstream repo.
+  # Use CI_MERGE_REQUEST_PROJECT_ID as the target repo (falling back to
+  # CI_PROJECT_ID when unset) and flag cross-project jobs as forks too.
+  source_project_id = env.get("CI_MERGE_REQUEST_SOURCE_PROJECT_ID", "").strip()
+  merge_request_project_id = env.get("CI_MERGE_REQUEST_PROJECT_ID", "").strip()
+  ci_project_id = env.get("CI_PROJECT_ID", "").strip()
+  target_project_id = merge_request_project_id or ci_project_id
+
+  if not source_project_id or not target_project_id:
+    return None
+
+  return source_project_id != target_project_id or (
+      bool(merge_request_project_id)
+      and bool(ci_project_id)
+      and merge_request_project_id != ci_project_id
+  )
+
+
+def _extract_gitlab_id(payload: Any) -> int | None:
+  """Returns the positive integer `id` field from a GitLab JSON mapping.
 
   In Python `bool` is a subclass of `int`, so `isinstance(True, int)` is True;
   explicitly reject booleans when validating numeric IDs from JSON responses.
   """
-  if (
-      isinstance(raw_value, int)
-      and not isinstance(raw_value, bool)
-      and raw_value > 0
-  ):
-    return raw_value
+  if not isinstance(payload, Mapping):
+    return None
+  raw_id = payload.get("id")
+  if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0:
+    return raw_id
   return None
 
 
@@ -244,7 +270,7 @@ def _parse_discussion_root_note(
   discussion_id = raw_id.strip() if isinstance(raw_id, str) else ""
   notes = _discussion_notes(discussion_data)
   root_note = notes[0] if notes and isinstance(notes[0], Mapping) else None
-  note_id = _parse_positive_integer(root_note.get("id")) if root_note else None
+  note_id = _extract_gitlab_id(root_note)
   if (
       not _DISCUSSION_ID_RE.match(discussion_id)
       or root_note is None
@@ -287,6 +313,41 @@ def _parse_note_id(raw_comment_id: str) -> str:
   if not _NOTE_ID_RE.match(cleaned):
     raise RepoHostError(f"Invalid GitLab comment_id: {raw_comment_id!r}")
   return cleaned
+
+
+def _is_bot_author(author: Mapping[str, Any], bot_user_id: int) -> bool:
+  """Returns True if a note author is CodeMender's token user or another bot."""
+  if _extract_gitlab_id(author) == bot_user_id:
+    return True
+  if author.get("bot") is True:
+    return True
+  username = str(author.get("username") or "").strip()
+  return bool(username and _GITLAB_BOT_USERNAME_RE.match(username))
+
+
+def _has_completed_verify_verdict(reply_body: str, finding_id: str) -> bool:
+  """Returns True if `reply_body` starts with a final verdict for `finding_id`.
+
+  Only `done` tags matching `finding_id` with `VERIFIED`, `DISMISSED`, or
+  `OPEN` count as final verdicts.
+  """
+  tag_match = VERIFY_TAG_RE.match(reply_body.lstrip())
+  if (
+      tag_match is None
+      or tag_match.group(1) != "done"
+      or tag_match.group(2) != finding_id
+  ):
+    return False
+  tag_status = (tag_match.group(3) or "").strip().upper()
+  return tag_status in _COMPLETED_VERIFY_STATUSES
+
+
+def _has_failed_verify_reply(reply_body: str, finding_id: str) -> bool:
+  """Returns True if `reply_body` starts with a `failed` tag for `finding_id`."""
+  tag_match = VERIFY_TAG_RE.match(reply_body.lstrip())
+  if tag_match is None:
+    return False
+  return tag_match.group(1) == "failed" and tag_match.group(2) == finding_id
 
 
 def _parse_diff_line_map(diff_text: str) -> dict[int, int | None]:
@@ -587,7 +648,7 @@ class GitLabRepoHost(RepoHost):
       raise RepoHostError(
           "Unexpected GitLab /user API response: expected JSON object"
       )
-    user_id = _parse_positive_integer(user_data.get("id"))
+    user_id = _extract_gitlab_id(user_data)
     if user_id is None:
       raise RepoHostError(
           "Unexpected GitLab /user API response: missing valid integer id"
@@ -632,22 +693,7 @@ class GitLabRepoHost(RepoHost):
         self._env.get("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME", "").strip()
         or self._env.get("CI_COMMIT_REF_NAME", "").strip()
     )
-    # Fork MR jobs often run in the fork project itself, where CI_PROJECT_ID
-    # equals CI_MERGE_REQUEST_SOURCE_PROJECT_ID rather than the upstream repo.
-    # Use CI_MERGE_REQUEST_PROJECT_ID as the target repo (falling back to
-    # CI_PROJECT_ID when unset) and flag cross-project jobs as forks too.
-    src_proj = self._env.get("CI_MERGE_REQUEST_SOURCE_PROJECT_ID", "").strip()
-    mr_proj = self._env.get("CI_MERGE_REQUEST_PROJECT_ID", "").strip()
-    ci_proj = self._env.get("CI_PROJECT_ID", "").strip()
-    tgt_proj = mr_proj or ci_proj
-    is_fork: bool | None = (
-        (
-            src_proj != tgt_proj
-            or (bool(mr_proj) and bool(ci_proj) and mr_proj != ci_proj)
-        )
-        if (src_proj and tgt_proj)
-        else None
-    )
+    is_fork = is_fork_from_env(self._env)
     return head_sha, base_sha, base_ref, head_ref, is_fork
 
   def _get_pages(self, url: str, context: str) -> list[dict[str, Any]]:
@@ -962,7 +1008,7 @@ class GitLabRepoHost(RepoHost):
           note_body.startswith(STICKY_SUMMARY_MARKER)
           and author_id == current_user_id
       ):
-        parsed_note_id = _parse_positive_integer(note_item.get("id"))
+        parsed_note_id = _extract_gitlab_id(note_item)
         if parsed_note_id is not None:
           existing_note_id = str(parsed_note_id)
           break
@@ -1010,7 +1056,7 @@ class GitLabRepoHost(RepoHost):
           f"Unexpected GitLab note API response for !{merge_request_iid}"
       )
 
-    parsed_response_id = _parse_positive_integer(response_data.get("id"))
+    parsed_response_id = _extract_gitlab_id(response_data)
     note_id = (
         str(parsed_response_id)
         if parsed_response_id is not None
@@ -1068,7 +1114,7 @@ class GitLabRepoHost(RepoHost):
     if not isinstance(note, Mapping) or note.get("system"):
       return None
     author = note.get("author")
-    parsed_id = _parse_positive_integer(note.get("id"))
+    parsed_id = _extract_gitlab_id(note)
     if (
         not isinstance(author, Mapping)
         or author.get("id") != user_id
@@ -1105,10 +1151,9 @@ class GitLabRepoHost(RepoHost):
       if not _DISCUSSION_ID_RE.match(disc_id):
         continue
       for note in _discussion_notes(discussion):
-        if isinstance(note, Mapping):
-          note_id = _parse_positive_integer(note.get("id"))
-          if note_id is not None:
-            self._note_to_discussion[str(note_id)] = disc_id
+        note_id = _extract_gitlab_id(note)
+        if note_id is not None:
+          self._note_to_discussion[str(note_id)] = disc_id
     return discussions
 
   def _comments_from_discussion(
@@ -1501,7 +1546,7 @@ class GitLabRepoHost(RepoHost):
     )
     context = f"replying to discussion {disc_id} on !{mr_iid}"
     data = self._post_json(notes_url, context, {"body": prepared})
-    parsed_id = _parse_positive_integer(data.get("id"))
+    parsed_id = _extract_gitlab_id(data)
     if parsed_id is None:
       raise RepoHostError(
           f"Invalid GitLab reply note ID in API response for !{mr_iid}"
@@ -1552,3 +1597,108 @@ class GitLabRepoHost(RepoHost):
     ):
       return
     check_response(response, context, self._tokens(), host_name="GitLab")
+
+  def list_verify_threads(self) -> list[Comment]:
+    """Discovers uncompleted bot finding threads requesting verification.
+
+    Returns:
+      Deduplicated list of eligible finding root `Comment` objects for current
+      MR finding discussions that have a non-bot `@codemender verify` reply
+      after any bot `failed` reply and no completed verdict.
+
+    Raises:
+      RepoHostAuthError: If `CODEMENDER_GITLAB_TOKEN` is missing or rejected.
+      RepoHostError: If fetching merge request discussions fails.
+    """
+    self._require_token("list_verify_threads")
+    change_context = self.get_change_context()
+    encoded_project_id = self._encoded_project_id(change_context.repo_id)
+    current_user_id = self._get_current_user_id()
+    threads: list[Comment] = []
+    seen_finding_ids: set[str] = set()
+    for discussion in self._fetch_discussions(
+        encoded_project_id, change_context.change_id
+    ):
+      thread = self._parse_verify_thread(
+          discussion,
+          merge_request_iid=change_context.change_id,
+          head_sha=change_context.head_sha,
+          current_user_id=current_user_id,
+          seen_finding_ids=seen_finding_ids,
+      )
+      if thread is not None and thread.finding_id:
+        seen_finding_ids.add(thread.finding_id)
+        threads.append(thread)
+    return threads
+
+  def _parse_verify_thread(
+      self,
+      discussion: Mapping[str, Any],
+      *,
+      merge_request_iid: str,
+      head_sha: str,
+      current_user_id: int,
+      seen_finding_ids: set[str],
+  ) -> Comment | None:
+    """Returns the root finding `Comment` if this thread should be verified.
+
+    Skips non-bot roots, outdated commits, threads with a completed bot
+    verdict, and threads lacking a non-bot `@codemender verify` reply after any
+    bot `failed` reply.
+    """
+    notes = _discussion_notes(discussion)
+    if not notes:
+      return None
+
+    root_note = notes[0]
+    root_comment_id = self._bot_note_id(root_note, current_user_id)
+    if root_comment_id is None:
+      return None
+
+    # Skip outdated threads before scanning replies.
+    if _is_diff_note_outdated(root_note, head_sha):
+      return None
+
+    root_body = str(root_note.get("body") or "")
+    finding_match = FINDING_TAG_RE.match(root_body.lstrip())
+    if finding_match is None:
+      return None
+
+    finding_id = finding_match.group(1)
+    if finding_id in seen_finding_ids:
+      return None
+
+    has_verify_request = False
+    for reply_note in notes[1:]:
+      if not isinstance(reply_note, Mapping) or reply_note.get("system"):
+        continue
+      author = reply_note.get("author")
+      author_mapping = author if isinstance(author, Mapping) else {}
+      author_id = _extract_gitlab_id(author_mapping)
+      reply_body = str(reply_note.get("body") or "")
+
+      if author_id == current_user_id:
+        if _has_completed_verify_verdict(reply_body, finding_id):
+          return None
+        if _has_failed_verify_reply(reply_body, finding_id):
+          has_verify_request = False
+        continue
+
+      if author_id is None or _is_bot_author(author_mapping, current_user_id):
+        continue
+
+      if not has_verify_request and has_verify_command(reply_body):
+        has_verify_request = True
+
+    if not has_verify_request:
+      return None
+
+    return self._comment_from_note(
+        root_note,
+        comment_id=root_comment_id,
+        mr_iid=merge_request_iid,
+        finding_id=finding_id,
+        outdated=False,
+        kind="suggestion" if "```suggestion" in root_body else "patch",
+        body=root_body,
+    )

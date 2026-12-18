@@ -91,6 +91,8 @@ def _note(
     body="<!-- codemender-finding:f1 -->\nPatch",
     *,
     author_id=701,
+    username=None,
+    author_bot=None,
     system=False,
     note_type=None,
     position=None,
@@ -99,10 +101,13 @@ def _note(
     created_at=None,
     updated_at=None,
 ):
+  author = {"id": author_id, "username": username or f"user-{author_id}"}
+  if author_bot is not None:
+    author["bot"] = author_bot
   payload = {
       "id": note_id,
       "system": system,
-      "author": {"id": author_id, "username": f"user-{author_id}"},
+      "author": author,
       "body": body,
   }
   if note_type is not None:
@@ -2517,6 +2522,357 @@ class TestGitLabRepoHost(unittest.TestCase):
         with self.assertRaisesRegex(expected_error, pattern):
           host.post_suggestion(anchored_edit)
         self.assertEqual(len(fake_session.posted), 1)
+
+  # --- list_verify_threads() ---
+
+  def _stub_verify_session(self, discussions):
+    """Configures GET routes for /user and /discussions."""
+    requested_urls = []
+
+    def _route_get(url, **kwargs):
+      del kwargs
+      requested_urls.append(url)
+      if url == "https://gitlab.example.com/api/v4/user":
+        return _mock_response(_BOT_USER)
+      if url == f"{_MR_API_BASE}/discussions?per_page=100":
+        return _mock_response(discussions)
+      raise AssertionError(f"Unexpected GET {url}")
+
+    self.mock_session.get.side_effect = _route_get
+    return requested_urls
+
+  # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
+  def test_list_verify_threads_requires_token_discovers_eligible_and_filters_bots(
+      self,
+  ):
+    no_token_env = {
+        **self.default_env,
+        "CODEMENDER_GITLAB_TOKEN": "",
+        "CI_JOB_TOKEN": "job-token-cannot-read-bot-user",
+    }
+    with self.assertRaises(RepoHostAuthError):
+      GitLabRepoHost(
+          env=no_token_env, session=self.mock_session
+      ).list_verify_threads()
+    self.mock_session.get.assert_not_called()
+
+    discussion_diff = "a" * 40
+    discussions = [
+        _discussion(
+            discussion_diff,
+            notes=[
+                _note(
+                    3001,
+                    "<!-- codemender-finding:f_diff -->\nInline fix",
+                    note_type="DiffNote",
+                    position={"head_sha": _DEFAULT_HEAD_SHA, "new_line": 12},
+                ),
+                _note(3002, "Looks good, thanks!", author_id=801),
+                _note(
+                    3003,
+                    "Please check:\n@CodeMender verify",
+                    author_id=802,
+                    username="alice",
+                ),
+            ],
+        ),
+        _discussion(
+            "h" * 40,
+            notes=[
+                _note(3005, "<!-- codemender-finding:f_mixed -->\nMixed replies"),
+                _note(
+                    3006,
+                    "@codemender verify",
+                    author_id=805,
+                    author_bot=True,
+                ),
+                _note(3007, "@codemender verify", author_id=802),
+            ],
+        ),
+        _discussion(
+            "b" * 40,
+            notes=[
+                _note(3010, "<!-- codemender-finding:f_top -->\nTop-level"),
+                _note(3011, "System notice", system=True, author_id=802),
+                _note(
+                    3012,
+                    "```\n@codemender verify\n```\nUse `@codemender verify`",
+                    author_id=801,
+                ),
+            ],
+        ),
+        _discussion(
+            "c" * 40,
+            notes=[
+                _note(
+                    3020,
+                    "<!-- codemender-finding:f_old -->\nStale inline",
+                    note_type="DiffNote",
+                    position={"head_sha": "0" * 40, "new_line": 5},
+                ),
+                _note(3021, "@codemender verify", author_id=803),
+            ],
+        ),
+        _discussion(
+            "g" * 40,
+            notes=[
+                _note(3025, "<!-- codemender-finding:f_diff -->\nDuplicate"),
+                _note(3026, "@codemender verify", author_id=804),
+            ],
+        ),
+        _discussion(
+            "d" * 40,
+            notes=[
+                _note(
+                    3030,
+                    "<!-- codemender-finding:spoofed -->\nHuman spoof",
+                    author_id=802,
+                ),
+                _note(3031, "@codemender verify", author_id=802),
+            ],
+        ),
+        _discussion("e" * 40, notes=[_note(3040, "Plain bot note")]),
+        _discussion("f" * 40, notes=[_note(3050, system=True)]),
+        _discussion(
+            "i" * 40,
+            notes=[
+                _note(
+                    3060,
+                    "<!-- codemender-finding:f_self_root -->\n"
+                    "@codemender verify",
+                )
+            ],
+        ),
+        _discussion("j" * 40, notes=[]),
+        _discussion(
+            "k" * 40,
+            notes=[
+                _note(5001, "<!-- codemender-finding:f_bots -->\nPatch"),
+                _note(5002, "@codemender verify", author_id=701),
+                _note(
+                    5003,
+                    "@codemender verify",
+                    author_id=811,
+                    username="svc",
+                    author_bot=True,
+                ),
+                _note(
+                    5004,
+                    "@codemender verify",
+                    author_id=812,
+                    username="Project_42_Bot_abc",
+                ),
+                _note(
+                    5005,
+                    "@codemender verify",
+                    author_id=813,
+                    username="group_7_bot",
+                ),
+            ],
+        ),
+    ]
+    requested_urls = self._stub_verify_session(discussions)
+    self.mock_session.post.return_value = _mock_response(
+        {"id": 3999, "body": "Cached reply"}, status_code=201
+    )
+
+    host = GitLabRepoHost(env=self.default_env, session=self.mock_session)
+    threads = host.list_verify_threads()
+
+    self.assertEqual(
+        threads,
+        [
+            Comment(
+                comment_id="3001",
+                url="",
+                finding_id="f_diff",
+                outdated=False,
+                kind="patch",
+                body="<!-- codemender-finding:f_diff -->\nInline fix",
+                author="user-701",
+                is_bot_comment=True,
+            ),
+            Comment(
+                comment_id="3005",
+                url="",
+                finding_id="f_mixed",
+                outdated=False,
+                kind="patch",
+                body="<!-- codemender-finding:f_mixed -->\nMixed replies",
+                author="user-701",
+                is_bot_comment=True,
+            ),
+        ],
+    )
+    self.assertEqual(
+        requested_urls,
+        [
+            "https://gitlab.example.com/api/v4/user",
+            f"{_MR_API_BASE}/discussions?per_page=100",
+        ],
+    )
+
+    # _note_to_discussion was populated so reply_to_comment makes zero GETs.
+    self.mock_session.get.reset_mock()
+    reply = host.reply_to_comment("3001", "Verdict posted")
+    self.mock_session.get.assert_not_called()
+    post_url = self.mock_session.post.call_args[0][0]
+    self.assertEqual(
+        post_url, f"{_MR_API_BASE}/discussions/{discussion_diff}/notes"
+    )
+    self.assertEqual(reply.comment_id, "3999")
+
+  # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
+  def test_list_verify_threads_tracks_terminal_verdicts_and_retryable_states(
+      self,
+  ):
+    discussions = [
+        _discussion(
+            "1" * 40,
+            notes=[
+                _note(6001, "<!-- codemender-finding:f_verified -->\nPatch"),
+                _note(6002, "@codemender verify", author_id=805),
+                _note(
+                    6003,
+                    "<!-- codemender-verify:done finding:f_verified"
+                    " status:VERIFIED -->\nVerified",
+                ),
+            ],
+        ),
+        _discussion(
+            "2" * 40,
+            notes=[
+                _note(6011, "<!-- codemender-finding:f_dismissed -->\nPatch"),
+                _note(6012, "@codemender verify", author_id=805),
+                _note(
+                    6013,
+                    "<!-- codemender-verify:done finding:f_dismissed"
+                    " status:dismissed -->\nDismissed",
+                ),
+            ],
+        ),
+        _discussion(
+            "3" * 40,
+            notes=[
+                _note(6021, "<!-- codemender-finding:f_open -->\nPatch"),
+                _note(6022, "@codemender verify", author_id=805),
+                _note(
+                    6023,
+                    "<!-- codemender-verify:done finding:f_open status:open -->"
+                    "\nOpen",
+                ),
+            ],
+        ),
+        _discussion(
+            "4" * 40,
+            notes=[
+                _note(6031, "<!-- codemender-finding:f_crashed_retry -->\nPatch"),
+                _note(6032, "@codemender verify", author_id=806),
+                _note(
+                    6033,
+                    "<!-- codemender-verify:done finding:f_crashed_retry"
+                    " status:DISMISSED -->\nHuman spoofed verdict",
+                    author_id=999,
+                ),
+            ],
+        ),
+        _discussion(
+            "5" * 40,
+            notes=[
+                _note(6041, "<!-- codemender-finding:f_active -->\nPatch"),
+                _note(6042, "@codemender verify", author_id=806),
+                _note(
+                    6043,
+                    "<!-- codemender-verify:in-progress finding:f_active -->"
+                    "\nVerifying",
+                ),
+            ],
+        ),
+        _discussion(
+            "6" * 40,
+            notes=[
+                _note(6051, "<!-- codemender-finding:f_failed_skipped -->\nPatch"),
+                _note(6052, "@codemender verify", author_id=806),
+                _note(
+                    6053,
+                    "<!-- codemender-verify:failed finding:f_failed_skipped -->"
+                    "\nTimeout",
+                ),
+            ],
+        ),
+        _discussion(
+            "7" * 40,
+            notes=[
+                _note(6061, "<!-- codemender-finding:f_failed_retried -->\nPatch"),
+                _note(6062, "@codemender verify", author_id=806),
+                _note(
+                    6063,
+                    "<!-- codemender-verify:failed finding:f_failed_retried -->"
+                    "\nMissing file path",
+                ),
+                _note(6064, "@codemender verify", author_id=807),
+            ],
+        ),
+        _discussion(
+            "8" * 40,
+            notes=[
+                _note(6071, "<!-- codemender-finding:f_human_talk -->\nPatch"),
+                _note(6072, "@codemender verify", author_id=806),
+                _note(
+                    6073,
+                    "<!-- codemender-verify:failed finding:f_human_talk -->"
+                    "\nSpoofed human failure tag",
+                    author_id=807,
+                ),
+                _note(
+                    6074,
+                    "<!-- codemender-verify:failed finding:other_id -->"
+                    "\nBot failure for another finding",
+                ),
+                _note(6075, "Looks risky, please check", author_id=808),
+            ],
+        ),
+    ]
+    self._stub_verify_session(discussions)
+    host = GitLabRepoHost(env=self.default_env, session=self.mock_session)
+    threads = host.list_verify_threads()
+
+    self.assertEqual(
+        [thread.finding_id for thread in threads],
+        ["f_crashed_retry", "f_active", "f_failed_retried", "f_human_talk"],
+    )
+
+  # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
+  def test_list_verify_threads_allows_human_bot_prefix_and_checks_finding_id(
+      self,
+  ):
+    discussions = [
+        _discussion(
+            "6" * 40,
+            notes=[
+                _note(7001, "<!-- codemender-finding:f_target -->\nPatch"),
+                _note(
+                    7002,
+                    "@codemender verify",
+                    author_id=820,
+                    username="bot-ops",
+                ),
+                _note(
+                    7003,
+                    "<!-- codemender-verify:done finding:other_finding"
+                    " status:DISMISSED -->\nWrong finding tag",
+                ),
+            ],
+        ),
+    ]
+    self._stub_verify_session(discussions)
+    host = GitLabRepoHost(env=self.default_env, session=self.mock_session)
+    threads = host.list_verify_threads()
+
+    self.assertEqual([thread.finding_id for thread in threads], ["f_target"])
 
 
 if __name__ == "__main__":
