@@ -106,22 +106,26 @@ def check_response(
   safe_context = scrub(context, tokens)
   if is_rate_limit(response):
     raise RepoHostRateLimitError(
-        f"{host_name} API rate limit exceeded for {safe_context}: {safe_text}"
+        f"{host_name} API rate limit exceeded for {safe_context}: {safe_text}",
+        status_code=response.status_code,
     )
   if response.status_code in (401, 403):
     raise RepoHostAuthError(
         f"{host_name} API authentication failed ({response.status_code}) for "
-        f"{safe_context}: {safe_text}"
+        f"{safe_context}: {safe_text}",
+        status_code=response.status_code,
     )
   if response.status_code >= 400:
     raise RepoHostError(
         f"{host_name} API error {response.status_code} for {safe_context}: "
-        f"{safe_text}"
+        f"{safe_text}",
+        status_code=response.status_code,
     )
   if 300 <= response.status_code < 400:
     raise RepoHostError(
         f"{host_name} API unexpected redirect ({response.status_code}) for "
-        f"{safe_context}: {safe_text}"
+        f"{safe_context}: {safe_text}",
+        status_code=response.status_code,
     )
 
 
