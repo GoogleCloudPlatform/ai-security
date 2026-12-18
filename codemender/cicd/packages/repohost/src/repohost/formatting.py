@@ -1291,6 +1291,8 @@ def default_render_verify_reply(
     finding_id: str,
     status: VerifyReplyStatus,
     reason: str | None = None,
+    *,
+    retry_hint: str | None = None,
 ) -> str:
   """Default portable verification reply comment formatter (REQ-0007).
 
@@ -1299,6 +1301,8 @@ def default_render_verify_reply(
     status: `VerifyReplyStatus` aligned with `cm verify` wire tokens
       (`IN_PROGRESS`, `VERIFIED`, `DISMISSED`, `OPEN`, `CANCELLED`, `FAILED`).
     reason: Optional explanation or error detail (truncated and sanitized).
+    retry_hint: Optional custom retry instruction appended on `CANCELLED` and
+      `FAILED` replies instead of the default comment retry prompt.
 
   Returns:
     Human-readable Markdown reply message for the verification thread.
@@ -1342,16 +1346,22 @@ def default_render_verify_reply(
         f" refute finding {safe_fid}.{detail} Review the finding and proposed"
         " fix manually."
     )
+  effective_retry_hint = (
+      "You can retry verification by commenting again."
+      if retry_hint is None
+      else retry_hint.strip()
+  )
+  hint_suffix = f" {effective_retry_hint}" if effective_retry_hint else ""
   if resolved is VerifyReplyStatus.CANCELLED:
     detail = f" ({safe_reason})" if safe_reason else ""
     return (
         f"⚠️ **Verification cancelled** for finding {safe_fid}{detail}."
-        " You can retry verification by commenting again."
+        f"{hint_suffix}"
     )
   error_detail = safe_reason or "Unknown error"
   return (
       f"⚠️ **Verification failed** for finding {safe_fid}: {error_detail}."
-      " You can retry verification by commenting again."
+      f"{hint_suffix}"
   )
 
 

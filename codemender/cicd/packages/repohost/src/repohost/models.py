@@ -131,7 +131,7 @@ class Comment:
   """
 
   comment_id: str
-  url: str
+  url: str = ""
   finding_id: str | None = None
   outdated: bool = False
   kind: str = "suggestion"
