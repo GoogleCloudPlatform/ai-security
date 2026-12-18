@@ -208,6 +208,7 @@ class TestCodemenderTemplateHeaderAndScan(unittest.TestCase):
     self.assertEqual(inputs["git_depth"]["default"], "0")
     self.assertEqual(inputs["git_depth"]["regex"], r"^[0-9]+$")
 
+  # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0008
   def test_codemender_scan_job_contract(self) -> None:
     _, jobs_doc = _load_template_documents()
     self.assertIn("codemender-scan", jobs_doc)
@@ -247,7 +248,13 @@ class TestCodemenderTemplateHeaderAndScan(unittest.TestCase):
             "access": "developer",
             "when": "always",
             "expire_in": "7 days",
-            "paths": ["report.sarif", "report.md", "findings/", "fixes/"],
+            "paths": [
+                "report.sarif",
+                "report.md",
+                "findings/",
+                "fixes/",
+                "cm-logs/",
+            ],
             "reports": {"sarif": "report.sarif"},
         },
     )
@@ -256,6 +263,7 @@ class TestCodemenderTemplateHeaderAndScan(unittest.TestCase):
 class TestCodemenderVerifyJob(unittest.TestCase):
   """Tests for REQ-GL-0223 codemender-verify manual job contract."""
 
+  # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0008
   def test_codemender_verify_job_contract(self) -> None:
     _, jobs_doc = _load_template_documents()
     self.assertIn("codemender-verify", jobs_doc)
@@ -306,7 +314,7 @@ class TestCodemenderVerifyJob(unittest.TestCase):
             "access": "developer",
             "when": "always",
             "expire_in": "7 days",
-            "paths": ["verified/"],
+            "paths": ["verified/", "cm-logs/"],
         },
     )
 
