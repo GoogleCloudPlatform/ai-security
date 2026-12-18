@@ -15,7 +15,7 @@ own subdirectories.
 
 | Toolkit | Description |
 | --- | --- |
-| *(Coming soon)* | Initial red-teaming sandboxes and harnesses are being onboarded. |
+| [`pentest-sandbox/`](pentest-sandbox/) | Isolated GCP Terraform reference sandbox and example harness for authorized autonomous AI pentesting validation. |
 
 ## Security & Terms of Service
 
