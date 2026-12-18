@@ -16,6 +16,7 @@
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0006
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0008
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 """GitLab CI startup validation and Google Cloud WIF setup.
 
 This module runs in two stages before any Cloud Run job starts:
@@ -36,6 +37,7 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Self
 
+from codemender import log_format
 from launcher import validators
 from launcher.cache.errors import InvalidCacheKeyError
 from launcher.cache.gcs import parse_gcs_uri
@@ -46,7 +48,7 @@ from repohost.models import RepoHostError
 logger = logging.getLogger(__name__)
 
 # --- Defaults and validation patterns ---
-DEFAULT_LOG_LEVEL = "info"
+DEFAULT_LOG_LEVEL = log_format.DEFAULT_LOG_LEVEL
 DEFAULT_FAIL_ON_FINDINGS = True
 DEFAULT_FIX_ENABLED = True
 DEFAULT_MAX_WORKERS = 4

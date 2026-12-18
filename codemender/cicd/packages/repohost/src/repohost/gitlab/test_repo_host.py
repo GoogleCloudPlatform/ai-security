@@ -657,7 +657,7 @@ class TestGitLabRepoHost(unittest.TestCase):
     env["CODEMENDER_GITLAB_TOKEN"] = ""
     host = GitLabRepoHost(env=env, session=self.mock_session)
     gate = SecurityGate(state=SecurityGateState.SUCCESS)
-    with self.assertLogs("codemender-gitlab-repohost", level="WARNING") as cm:
+    with self.assertLogs("repohost.gitlab.repo_host", level="WARNING") as cm:
       host.set_security_gate(gate)
     self.mock_session.post.assert_not_called()
     self.assertTrue(any("token" in msg.lower() for msg in cm.output))
@@ -670,7 +670,7 @@ class TestGitLabRepoHost(unittest.TestCase):
     )
     host = GitLabRepoHost(env=self.default_env, session=self.mock_session)
     gate = SecurityGate(state=SecurityGateState.SUCCESS)
-    with self.assertLogs("codemender-gitlab-repohost", level="WARNING") as cm:
+    with self.assertLogs("repohost.gitlab.repo_host", level="WARNING") as cm:
       host.set_security_gate(gate)
     self.mock_session.post.assert_called_once()
     self.assertTrue(any("403" in msg for msg in cm.output))
@@ -2406,7 +2406,7 @@ class TestGitLabRepoHost(unittest.TestCase):
                 status_code,
             )
         ]
-        with self.assertLogs("codemender-gitlab-repohost", level="INFO") as log:
+        with self.assertLogs("repohost.gitlab.repo_host", level="INFO") as log:
           comment = host.post_suggestion(
               SuggestedEdit(
                   finding_id=f"f_{label}", patch=_SAMPLE_PATCH,
@@ -2446,7 +2446,7 @@ class TestGitLabRepoHost(unittest.TestCase):
     # Moved MR head logs fallback, skips /diffs, caches miss, posts Tier 2b.
     moved_session = _FakeGitLabSession(head_sha="9" * 40)
     moved_host = GitLabRepoHost(env=self.default_env, session=moved_session)
-    with self.assertLogs("codemender-gitlab-repohost", level="INFO") as log:
+    with self.assertLogs("repohost.gitlab.repo_host", level="INFO") as log:
       for finding_id in ("f_moved_1", "f_moved_2"):
         moved_comment = moved_host.post_suggestion(
             SuggestedEdit(

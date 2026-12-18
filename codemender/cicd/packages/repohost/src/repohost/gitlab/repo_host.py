@@ -18,6 +18,7 @@
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0009
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0006
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0007
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
@@ -77,7 +78,8 @@ from repohost.rest import (
     scrub,
 )
 
-logger = logging.getLogger("codemender-gitlab-repohost")
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+logger = logging.getLogger(__name__)
 
 GITLAB_API_URL = "https://gitlab.com/api/v4"
 

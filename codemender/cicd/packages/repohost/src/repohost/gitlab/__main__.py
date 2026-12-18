@@ -17,6 +17,7 @@
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0004
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0008
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 """CLI entrypoint and composition root for `cm-gitlab`.
 
 Parses CLI flags, stages short-lived WIF credentials, constructs concrete
@@ -27,7 +28,7 @@ GitLab/Cloud Run collaborators, and maps all errors to exit code `1` on
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 import contextlib
 import dataclasses
 import logging
@@ -39,6 +40,7 @@ from typing import Self
 # Disable GCE metadata probing before any Google Cloud SDK can be imported.
 os.environ["NO_GCE_CHECK"] = "true"
 
+from codemender import log_format  # noqa: E402
 from launcher import base as launcher_base  # noqa: E402
 from launcher import cache as launcher_cache  # noqa: E402
 from repohost import models  # noqa: E402
@@ -95,22 +97,6 @@ class GitLabCliCommand:
     return parser
 
 
-@contextlib.contextmanager
-def _stderr_log_handler() -> Iterator[None]:
-  """Attaches a `sys.stderr` handler to the root logger during `main()`."""
-  root_logger = logging.getLogger()
-  previous_level = root_logger.level
-  handler = logging.StreamHandler(sys.stderr)
-  handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
-  root_logger.addHandler(handler)
-  root_logger.setLevel(logging.INFO)
-  try:
-    yield
-  finally:
-    root_logger.removeHandler(handler)
-    root_logger.setLevel(previous_level)
-
-
 def _load_config(
     cli_command: GitLabCliCommand,
     env: Mapping[str, str],
@@ -123,14 +109,14 @@ def _load_config(
   return config
 
 
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 def _apply_log_level(config: runner.GitLabRunnerConfig) -> None:
-  """Sets the root log level while keeping ERROR diagnostics visible."""
-  configured_level = getattr(logging, config.log_level.upper(), logging.INFO)
-  # Keep ERROR logs visible even if `CODEMENDER_LOG_LEVEL=critical`.
-  logging.getLogger().setLevel(min(configured_level, logging.ERROR))
+  """Applies host verbosity with ERROR preserved and DEBUG package-scoped."""
+  log_format.apply_log_level(log_format.effective_log_level(config.log_level))
 
 
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0008
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 def _open_scan_resources(
     config: runner.GitLabRunnerConfig,
     *,
@@ -163,7 +149,7 @@ def _open_scan_resources(
       job_name=config.cloud_run_job_name,
       region=config.gcp_region,
       cache=scan_cache,
-      log_level=config.log_level,
+      log_level=log_format.effective_log_level(config.log_level),
       max_parallel=config.max_workers,
   )
   return launcher, scan_cache
@@ -246,7 +232,10 @@ def main(
     This entrypoint catches all expected and unexpected exceptions and converts
     them into diagnostic `stderr` logs with exit code `1`.
   """
-  with contextlib.redirect_stdout(sys.stderr), _stderr_log_handler():
+  with (
+      contextlib.redirect_stdout(sys.stderr),
+      log_format.scoped_stderr_logging(log_format.DEFAULT_LOG_LEVEL),
+  ):
     active_env: Mapping[str, str] = os.environ if env is None else env
     try:
       cli_command = GitLabCliCommand.from_cli(argv)
