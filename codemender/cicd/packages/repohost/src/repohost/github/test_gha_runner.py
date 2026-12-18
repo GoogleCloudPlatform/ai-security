@@ -22,6 +22,8 @@
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0009
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0007
@@ -34,6 +36,7 @@
 import datetime
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -54,17 +57,27 @@ for _pkg in ("artifactstore", "codemender", "launcher", "repohost"):
   if os.path.isdir(_pkg_src) and _pkg_src not in sys.path:
     sys.path.insert(0, _pkg_src)
 
+from codemender.log_format import (  # pylint: disable=g-import-not-at-top
+    CodeMenderFormatter,
+    PACKAGE_LOGGERS,
+    restore_log_levels,
+    snapshot_log_levels,
+)
 from launcher.base import Launcher  # pylint: disable=g-import-not-at-top
 from launcher.cache import (  # pylint: disable=g-import-not-at-top
     ExecutionReceipt,
     LocalArtifactCache,
-    ScanMetadata,
 )
 from launcher.cloudrun import CloudRunLauncher  # pylint: disable=g-import-not-at-top
 from launcher.local import LocalDockerLauncher  # pylint: disable=g-import-not-at-top
 from repohost.formatting import finding_tag, verify_tag  # pylint: disable=g-import-not-at-top
 from repohost.github import __main__ as github_main  # pylint: disable=g-import-not-at-top
+from repohost.github import branches as github_branches  # pylint: disable=g-import-not-at-top
+from repohost.github import client as github_client  # pylint: disable=g-import-not-at-top
+from repohost.github import fix_comments as github_fix_comments  # pylint: disable=g-import-not-at-top
 from repohost.github import gha_runner  # pylint: disable=g-import-not-at-top
+from repohost.github import repo_host as github_repo_host  # pylint: disable=g-import-not-at-top
+from repohost.github import store as github_store  # pylint: disable=g-import-not-at-top
 from repohost.models import (  # pylint: disable=g-import-not-at-top
     ChangeContext,
     Comment,
@@ -236,6 +249,7 @@ class _SimulatedLauncher(Launcher):
       fail_find=False,
       raise_on_find=None,
       fail_verify=False,
+      runner_logs=None,
   ):
     super().__init__(cache=cache)
     self._sarif = sarif if sarif is not None else _SARIF_CLEAN
@@ -244,6 +258,7 @@ class _SimulatedLauncher(Launcher):
     self._fail_find = fail_find
     self._raise_on_find = raise_on_find
     self._fail_verify = fail_verify
+    self._runner_logs = dict(runner_logs or {})
     self.find_calls = []
     self.fix_calls = []
     self.verify_calls = []
@@ -279,6 +294,10 @@ class _SimulatedLauncher(Launcher):
 
   def _dispatch_worker(self, task_id, timeout_seconds=None):
     del timeout_seconds
+    if task_id in self._runner_logs:
+      self.cache.put_bytes(
+          f"tasks/{task_id}/output/runner.log", self._runner_logs[task_id]
+      )
     now = "2026-11-24T00:00:00Z"
     if task_id == "find":
       if self._raise_on_find is not None:
@@ -548,6 +567,102 @@ class TestRunPr(unittest.TestCase):
         self._host.latest_security_gate.state, SecurityGateState.ERROR
     )
 
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def test_run_pr_exports_cm_logs_and_mode_artifacts_without_stale_tasks(self):
+    self._cache.put_bytes("tasks/fix-stale-999/output/runner.log", b"stale\n")
+    patch_text = (
+        "--- a/src/archive/unpack.py\n"
+        "+++ b/src/archive/unpack.py\n"
+        "@@ -18,1 +18,1 @@\n"
+        "-os.system(cmd)\n"
+        "+subprocess.run(cmd, check=True)\n"
+    )
+    launcher = _SimulatedLauncher(
+        self._cache,
+        sarif=_SARIF_WITH_FINDINGS,
+        diff_by_fp={"fp-cwe-78-001": patch_text},
+        runner_logs={
+            "find": b"find output\n",
+            "fix-finding-001": b"fix 1 output\n",
+            "fix-finding-002": b"fix 2 output\n",
+        },
+    )
+    out_dir = Path(self._temp_dir) / "out"
+    rc = gha_runner.run_pr(
+        self._event,
+        dict(self._env, CODEMENDER_FIX="true"),
+        launcher,
+        host=self._host,
+        out_dir=str(out_dir),
+    )
+    self.assertEqual(rc, 0)
+    self.assertTrue((out_dir / "report.sarif").is_file())
+    self.assertTrue((out_dir / "report.md").is_file())
+    self.assertTrue((out_dir / "findings" / "finding-001.sarif").is_file())
+    self.assertEqual(
+        (out_dir / "fixes" / "finding-001.diff").read_text(encoding="utf-8"),
+        patch_text,
+    )
+    summary = json.loads(
+        (out_dir / "cm-logs" / "summary.json").read_text(encoding="utf-8")
+    )
+    self.assertEqual(summary["schema_version"], 1)
+    self.assertEqual(summary["mode"], "scan")
+    task_ids = {t["task_id"] for t in summary["tasks"]}
+    self.assertEqual(task_ids, {"find", "fix-finding-001", "fix-finding-002"})
+    self.assertEqual(
+        (out_dir / "cm-logs" / "tasks" / "find" / "runner.log").read_bytes(),
+        b"find output\n",
+    )
+    self.assertTrue(
+        (out_dir / "cm-logs" / "tasks" / "find" / "receipt.json").is_file()
+    )
+    self.assertEqual(
+        (
+            out_dir / "cm-logs" / "tasks" / "fix-finding-001" / "runner.log"
+        ).read_bytes(),
+        b"fix 1 output\n",
+    )
+    self.assertTrue(
+        (
+            out_dir / "cm-logs" / "tasks" / "fix-finding-001" / "receipt.json"
+        ).is_file()
+    )
+    self.assertFalse(
+        (out_dir / "cm-logs" / "tasks" / "fix-stale-999").exists()
+    )
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def test_failed_scan_still_exports_cm_logs_and_find_receipt(self):
+    launcher = _SimulatedLauncher(
+        self._cache,
+        fail_find=True,
+        runner_logs={"find": b"find failed boom\n"},
+    )
+    out_dir = Path(self._temp_dir) / "out-fail"
+    rc = gha_runner.run_pr(
+        self._event, self._env, launcher, host=self._host, out_dir=str(out_dir)
+    )
+    self.assertEqual(rc, 1)
+    self.assertFalse((out_dir / "report.sarif").exists())
+    summary = json.loads(
+        (out_dir / "cm-logs" / "summary.json").read_text(encoding="utf-8")
+    )
+    self.assertEqual(summary["schema_version"], 1)
+    self.assertEqual(summary["mode"], "scan")
+    self.assertEqual(summary.get("status"), "ERROR")
+    self.assertEqual([t["task_id"] for t in summary["tasks"]], ["find"])
+    receipt = json.loads(
+        (out_dir / "cm-logs" / "tasks" / "find" / "receipt.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    self.assertEqual(receipt["exit_code"], 2)
+    self.assertEqual(
+        (out_dir / "cm-logs" / "tasks" / "find" / "runner.log").read_bytes(),
+        b"find failed boom\n",
+    )
+
 
 class TestMain(unittest.TestCase):
 
@@ -613,6 +728,318 @@ class TestMain(unittest.TestCase):
     self.assertFalse(observed["cache_dir"].exists())
     self.assertEqual(observed["out_dir"], out_dir)
     self.assertEqual(buf.getvalue().count("Invalid max_parallel_fixes"), 1)
+
+  # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  def test_create_launcher_log_level_defaults_and_normalizes(self):
+    fake_cache = LocalArtifactCache(os.path.join(self._temp_dir, "fake_gcs"))
+    cases = (
+        (None, "info"),
+        ("", "info"),
+        ("   ", "info"),
+        (" DEBUG ", "debug"),
+        ("Warning", "warning"),
+        ("ERROR", "error"),
+    )
+    for backend in ("local", "cloudrun"):
+      for raw, expected in cases:
+        with self.subTest(backend=backend, raw=raw):
+          env = self._env(
+              CODEMENDER_BACKEND=backend,
+              GITHUB_SHA=self._head_sha,
+              GITHUB_REF_NAME="main",
+          )
+          if raw is None:
+            env.pop("CODEMENDER_LOG_LEVEL", None)
+          else:
+            env["CODEMENDER_LOG_LEVEL"] = raw
+          with (
+              patch("launcher.cloudrun.CloudRunClient"),
+              patch.object(
+                  gha_runner, "open_artifact_cache", return_value=fake_cache
+              ),
+          ):
+            launcher = gha_runner.create_launcher(
+                env, local_cache_dir=self._temp_dir
+            )
+          self.assertEqual(launcher.log_level, expected)
+
+  # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  def test_create_launcher_rejects_invalid_log_level(self):
+    for backend in ("local", "cloudrun"):
+      for invalid in ("trace", "critical", "CRITICAL", "verbose", "info\x00"):
+        with self.subTest(backend=backend, invalid=invalid):
+          env = self._env(
+              CODEMENDER_BACKEND=backend,
+              CODEMENDER_LOG_LEVEL=invalid,
+              GITHUB_SHA=self._head_sha,
+              GITHUB_REF_NAME="main",
+          )
+          with patch.object(gha_runner, "open_artifact_cache") as mock_open:
+            with self.assertRaisesRegex(ValueError, "CODEMENDER_LOG_LEVEL"):
+              gha_runner.create_launcher(env, local_cache_dir=self._temp_dir)
+          mock_open.assert_not_called()
+
+  # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  def test_main_log_level_default_and_debug_scoping_and_manifest(self):
+    root = logging.getLogger()
+    for raw in (None, ""):
+      with self.subTest(default_raw=raw):
+        observed = {}
+
+        def _capture_default(event, env, launcher, **kwargs):
+          del event, env, kwargs
+          observed["root_level"] = root.level
+          observed["pkg_levels"] = {
+              name: logging.getLogger(name).level for name in PACKAGE_LOGGERS
+          }
+          observed["log_level"] = launcher.log_level
+          observed["has_formatter"] = any(
+              isinstance(h.formatter, CodeMenderFormatter)
+              for h in root.handlers
+          )
+          return 0
+
+        env = self._env()
+        if raw is None:
+          env.pop("CODEMENDER_LOG_LEVEL", None)
+        else:
+          env["CODEMENDER_LOG_LEVEL"] = raw
+        with patch.object(gha_runner, "run_pr", side_effect=_capture_default):
+          rc = gha_runner.main(env, argv=[])
+        self.assertEqual(rc, 0)
+        self.assertEqual(observed["root_level"], logging.INFO)
+        self.assertEqual(
+            observed["pkg_levels"], {name: logging.NOTSET for name in PACKAGE_LOGGERS}
+        )
+        self.assertEqual(observed["log_level"], "info")
+        self.assertTrue(observed["has_formatter"])
+
+    observed_debug = {}
+    stderr_buf = io.StringIO()
+
+    def _fake_dispatch(launcher_self, task_id, timeout_seconds=None):
+      del timeout_seconds
+      if task_id == "find":
+        observed_debug["manifest_log_level"] = (
+            launcher_self.cache.get_manifest("find").log_level
+        )
+        observed_debug["launcher_log_level"] = launcher_self.log_level
+        observed_debug["root_level"] = root.level
+        observed_debug["pkg_levels"] = {
+            name: logging.getLogger(name).level for name in PACKAGE_LOGGERS
+        }
+        gha_runner.logger.debug("package-debug-visible")
+        logging.getLogger("urllib3.connectionpool").debug("third-party-hidden")
+        launcher_self.cache.put_bytes(
+            "tasks/find/output/report.sarif",
+            json.dumps(_SARIF_CLEAN).encode("utf-8"),
+        )
+        launcher_self.cache.put_receipt(
+            "find",
+            ExecutionReceipt(
+                status="SUCCESS",
+                exit_code=0,
+                command="find-diff",
+                task_id="find",
+                started_at="2026-11-24T00:00:00Z",
+                completed_at="2026-11-24T00:00:00Z",
+                duration_seconds=0.1,
+                finding_count=0,
+                artifacts={"sarif": "tasks/find/output/report.sarif"},
+            ),
+        )
+      return 0
+
+    host = _in_memory_host(
+        _pr_event(base_sha=self._base_sha, head_sha=self._head_sha)
+    )
+    with (
+        patch("sys.stderr", stderr_buf),
+        patch.object(LocalDockerLauncher, "_dispatch_worker", _fake_dispatch),
+    ):
+      rc = gha_runner.main(
+          self._env(CODEMENDER_LOG_LEVEL=" DEBUG "),
+          argv=[],
+          host=host,
+          store=InMemoryArtifactStore(),
+      )
+    self.assertEqual(rc, 0)
+    self.assertEqual(observed_debug["root_level"], logging.INFO)
+    self.assertEqual(
+        observed_debug["pkg_levels"],
+        {name: logging.DEBUG for name in PACKAGE_LOGGERS},
+    )
+    self.assertEqual(observed_debug["launcher_log_level"], "debug")
+    self.assertEqual(observed_debug["manifest_log_level"], "debug")
+    stderr_text = stderr_buf.getvalue()
+    self.assertRegex(
+        stderr_text,
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[DEBUG\]"
+        r" repohost\.github\.gha_runner \[find\] package-debug-visible",
+    )
+    self.assertNotIn("third-party-hidden", stderr_text)
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  def test_main_restores_logger_levels_and_preserves_existing_handlers(self):
+    root = logging.getLogger()
+    original = snapshot_log_levels()
+    self.addCleanup(restore_log_levels, original)
+
+    root.setLevel(logging.WARNING)
+    logging.getLogger("repohost").setLevel(logging.ERROR)
+    logging.getLogger("codemender").setLevel(logging.CRITICAL)
+    sentinel_snapshot = snapshot_log_levels()
+    handlers_before = list(root.handlers)
+
+    def _emit_info(*args, **kwargs):
+      del args, kwargs
+      gha_runner.logger.info("inside-main-info")
+      return 0
+
+    with self.assertLogs(gha_runner.__name__, level="INFO") as captured:
+      with patch.object(gha_runner, "run_pr", side_effect=_emit_info):
+        rc = gha_runner.main(self._env(CODEMENDER_LOG_LEVEL=" DEBUG "), argv=[])
+    self.assertEqual(rc, 0)
+    self.assertTrue(any("inside-main-info" in m for m in captured.output))
+    self.assertEqual(snapshot_log_levels(), sentinel_snapshot)
+    self.assertEqual(list(root.handlers), handlers_before)
+
+    with patch.object(gha_runner, "run_pr", side_effect=RuntimeError("boom")):
+      with self.assertRaisesRegex(RuntimeError, "boom"):
+        gha_runner.main(self._env(CODEMENDER_LOG_LEVEL="debug"), argv=[])
+    self.assertEqual(snapshot_log_levels(), sentinel_snapshot)
+    self.assertEqual(list(root.handlers), handlers_before)
+
+  # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  def test_main_rejects_invalid_log_level_before_preflight_or_run(self):
+    creds_file = os.path.join(self._temp_dir, "creds.json")
+    Path(creds_file).write_text("{}", encoding="utf-8")
+    os.chmod(creds_file, 0o600)
+    before_levels = snapshot_log_levels()
+
+    for invalid in ("trace", "critical"):
+      with self.subTest(mode="run", invalid=invalid):
+        host = InMemoryRepoHost()
+        buf = io.StringIO()
+        with (
+            patch("sys.stdout", buf),
+            patch.object(gha_runner, "run_pr") as mock_run_pr,
+            patch.object(gha_runner, "run_preflight") as mock_preflight,
+        ):
+          rc = gha_runner.main(
+              self._env(
+                  CODEMENDER_LOG_LEVEL=invalid,
+                  GOOGLE_GHA_CREDS_PATH=creds_file,
+              ),
+              argv=[],
+              host=host,
+          )
+        self.assertEqual(rc, 1)
+        self.assertIn("::error::", buf.getvalue())
+        self.assertIn("CODEMENDER_LOG_LEVEL", buf.getvalue())
+        self.assertEqual(host.emitted_outputs, {})
+        self.assertEqual(os.stat(creds_file).st_mode & 0o777, 0o600)
+        self.assertEqual(snapshot_log_levels(), before_levels)
+        mock_run_pr.assert_not_called()
+        mock_preflight.assert_not_called()
+
+      for label, argv, extra_env in (
+          ("flag", ["--preflight"], {}),
+          ("env", [], {"CODEMENDER_PREFLIGHT": "1"}),
+      ):
+        with self.subTest(mode=f"preflight-{label}", invalid=invalid):
+          host = InMemoryRepoHost()
+          buf = io.StringIO()
+          with (
+              patch("sys.stdout", buf),
+              patch.object(gha_runner, "run_preflight") as mock_preflight,
+          ):
+            rc = gha_runner.main(
+                self._env(CODEMENDER_LOG_LEVEL=invalid, **extra_env),
+                argv=argv,
+                host=host,
+            )
+          self.assertEqual(rc, 1)
+          self.assertIn("::error::", buf.getvalue())
+          self.assertIn("CODEMENDER_LOG_LEVEL", buf.getvalue())
+          self.assertEqual(host.emitted_outputs.get("should_run"), "false")
+          mock_preflight.assert_not_called()
+
+    out_file = os.path.join(self._temp_dir, "gh_output.txt")
+    rc = gha_runner.main(
+        self._env(CODEMENDER_LOG_LEVEL="trace", GITHUB_OUTPUT=out_file),
+        argv=["--preflight"],
+    )
+    self.assertEqual(rc, 1)
+    self.assertEqual(
+        Path(out_file).read_text(encoding="utf-8").strip(), "should_run=false"
+    )
+
+    for exc in (RepoHostError("boom"), OSError("io"), ValueError("bad")):
+      with self.subTest(emit_exc=type(exc).__name__):
+        host = InMemoryRepoHost()
+        with patch.object(host, "emit_ci_outputs", side_effect=exc):
+          rc = gha_runner.main(
+              self._env(CODEMENDER_LOG_LEVEL="critical"),
+              argv=["--preflight"],
+              host=host,
+          )
+        self.assertEqual(rc, 1)
+
+  # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  def test_run_preflight_rejects_invalid_log_level_for_all_events(self):
+    for event_name in ("pull_request", "pull_request_review_comment", "push"):
+      for invalid in ("trace", "critical"):
+        with self.subTest(event_name=event_name, invalid=invalid):
+          host = InMemoryRepoHost()
+          buf = io.StringIO()
+          with (
+              patch("sys.stdout", buf),
+              patch.object(gha_runner, "safe_git_run") as mock_git,
+              patch.object(host, "list_existing_comments") as mock_list,
+          ):
+            rc = gha_runner.run_preflight(
+                self._env(
+                    GITHUB_EVENT_NAME=event_name,
+                    CODEMENDER_LOG_LEVEL=invalid,
+                ),
+                host=host,
+            )
+          self.assertEqual(rc, 1)
+          self.assertIn("::error::", buf.getvalue())
+          self.assertIn("CODEMENDER_LOG_LEVEL", buf.getvalue())
+          self.assertEqual(host.emitted_outputs.get("should_run"), "false")
+          mock_git.assert_not_called()
+          mock_list.assert_not_called()
+
+    host_err = InMemoryRepoHost()
+    with patch.object(
+        host_err, "emit_ci_outputs", side_effect=RepoHostError("boom")
+    ):
+      self.assertEqual(
+          gha_runner.run_preflight(
+              self._env(CODEMENDER_LOG_LEVEL="trace"), host=host_err
+          ),
+          1,
+      )
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  def test_github_modules_use_module_scoped_logger_names(self):
+    for mod in (
+        github_branches,
+        github_client,
+        github_fix_comments,
+        gha_runner,
+        github_repo_host,
+        github_store,
+    ):
+      with self.subTest(module=mod.__name__):
+        self.assertEqual(mod.logger.name, mod.__name__)
 
   @patch.object(gha_runner, "run_pr")
   def test_invalid_diff_workers_fails_before_running(self, mock_run_pr):
@@ -1338,6 +1765,53 @@ class TestM3OnDemandVerify(unittest.TestCase):
     )
     self.assertIn("Input is sanitized upstream.", host.replies[0][1])
 
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def test_run_verify_exports_cm_logs_alongside_verified_sarif(self):
+    event = self._write_event()
+    parent = Comment(
+        comment_id="100",
+        url="https://github.com/o/r/pull/7#discussion_r100",
+        finding_id=_FP_SAMPLE,
+        kind="suggestion",
+        body=f"{finding_tag(_FP_SAMPLE)}\nFix for CWE-78",
+        is_bot_comment=True,
+    )
+    host = _in_memory_host(event, existing_comments=[parent])
+    task_id = f"verify-{_FP_SAMPLE}"
+    self._cache.put_bytes("tasks/fix-stale-999/output/runner.log", b"stale\n")
+    launcher = _SimulatedLauncher(
+        self._cache, runner_logs={task_id: b"verify worker log\n"}
+    )
+    out_dir = Path(self._temp_dir) / "verify-out"
+    rc = gha_runner.run_verify(
+        event,
+        self._env(CODEMENDER_VERIFY_REPLY_ID="301"),
+        launcher,
+        out_dir=str(out_dir),
+        host=host,
+        store=InMemoryArtifactStore(),
+    )
+    self.assertEqual(rc, 0)
+    self.assertTrue(
+        (out_dir / "verified" / f"finding-{_FP_SAMPLE}.sarif").is_file()
+    )
+    summary = json.loads(
+        (out_dir / "cm-logs" / "summary.json").read_text(encoding="utf-8")
+    )
+    self.assertEqual(summary["schema_version"], 1)
+    self.assertEqual(summary["mode"], "verify")
+    self.assertEqual([t["task_id"] for t in summary["tasks"]], [task_id])
+    self.assertTrue(
+        (out_dir / "cm-logs" / "tasks" / task_id / "receipt.json").is_file()
+    )
+    self.assertEqual(
+        (out_dir / "cm-logs" / "tasks" / task_id / "runner.log").read_bytes(),
+        b"verify worker log\n",
+    )
+    self.assertFalse(
+        (out_dir / "cm-logs" / "tasks" / "fix-stale-999").exists()
+    )
+
   def test_run_verify_handled_failure_and_cancellation_release_lock_and_exit_0(
       self,
   ):
@@ -1901,47 +2375,52 @@ class TestGhaRunnerRepoHostWiring(unittest.TestCase):
     self.assertEqual(store._repo, "custom-owner/custom-repo")
     self.assertEqual(store._pr_number, 123)
 
-  def test_export_scan_artifacts_exports_per_finding_bundle_and_warns(self):
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def test_run_pr_export_refuses_symlink_and_logs_mkdir_failure(self):
+    self.assertFalse(hasattr(gha_runner, "_export_scan_artifacts"))
+    self.assertFalse(hasattr(gha_runner, "_export_verify_artifacts"))
+    self.assertFalse(hasattr(gha_runner, "_verify_cache_id"))
+
     with tempfile.TemporaryDirectory() as tmp_str:
       root = Path(tmp_str)
-      cache = LocalArtifactCache(root / "cache")
-      cache.put_bytes("tasks/find/output/report.sarif", b'{"runs":[{}]}')
-      cache.put_bytes("tasks/find/output/report.md", b"# Summary\n")
-      cache.put_scan_meta(
-          ScanMetadata(
-              base_ref="a" * 40,
-              head_sha="b" * 40,
-              finding_ids=("finding-001",),
-              fingerprints={"finding-001": "fp1"},
-          )
-      )
-      cache.put_bytes("findings/finding-001.sarif", b'{"finding":1}')
-      cache.put_bytes("tasks/fix-finding-001/output/finding-001.diff", b"+ok\n")
-
-      out_dir = root / "out"
-      gha_runner._export_scan_artifacts(cache, str(out_dir))
-      self.assertEqual(
-          (out_dir / "findings" / "finding-001.sarif").read_bytes(),
-          b'{"finding":1}',
-      )
-      self.assertEqual(
-          (out_dir / "fixes" / "finding-001.diff").read_bytes(), b"+ok\n"
-      )
+      event = _pr_event(base_sha=self._base_sha, head_sha=self._head_sha)
+      host = _in_memory_host(event)
 
       outside = root / "outside"
       outside.mkdir()
       sym_out = root / "sym_out"
       sym_out.symlink_to(outside)
-      gha_runner._export_scan_artifacts(cache, str(sym_out))
+      with self.assertLogs("repohost.workflow", level="WARNING") as sym_logs:
+        rc_sym = gha_runner.run_pr(
+            event,
+            self._env,
+            _SimulatedLauncher(LocalArtifactCache(root / "cache1")),
+            host=host,
+            out_dir=str(sym_out),
+        )
+      self.assertEqual(rc_sym, 0)
       self.assertFalse((outside / "report.sarif").exists())
+      self.assertFalse((outside / "cm-logs").exists())
+      self.assertTrue(
+          any("symlinked" in line.lower() for line in sym_logs.output)
+      )
 
       file_blocker = root / "blocker"
       file_blocker.write_text("x", encoding="utf-8")
-      buf = io.StringIO()
-      with patch("sys.stdout", buf):
-        gha_runner._export_scan_artifacts(cache, str(file_blocker / "sub"))
-      self.assertIn(
-          "::warning::Could not create artifact output", buf.getvalue()
+      with self.assertLogs("repohost.workflow", level="WARNING") as mkdir_logs:
+        rc_block = gha_runner.run_pr(
+            event,
+            self._env,
+            _SimulatedLauncher(LocalArtifactCache(root / "cache2")),
+            host=host,
+            out_dir=str(file_blocker / "sub"),
+        )
+      self.assertEqual(rc_block, 0)
+      self.assertTrue(
+          any(
+              "Could not create artifact output directory" in line
+              for line in mkdir_logs.output
+          )
       )
 
 
