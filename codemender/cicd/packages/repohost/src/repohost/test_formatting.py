@@ -927,7 +927,36 @@ class TestWorkflowFormatting(unittest.TestCase):
     )
     self.assertIn("Verification failed", failed_reply)
     self.assertIn("timeout", failed_reply)
-    self.assertIn("retry", failed_reply)
+    self.assertIn(
+        "You can retry verification by commenting again.", failed_reply
+    )
+    self.assertIn(
+        "You can retry verification by commenting again.", cancelled_reply
+    )
+
+    custom_hint = "You can retry by re-running the codemender-verify job."
+    custom_failed = default_render_verify_reply(
+        "f1", VerifyReplyStatus.FAILED, "timeout", retry_hint=custom_hint
+    )
+    custom_cancelled = default_render_verify_reply(
+        "f1", VerifyReplyStatus.CANCELLED, retry_hint=custom_hint
+    )
+    self.assertIn(custom_hint, custom_failed)
+    self.assertNotIn("commenting again", custom_failed)
+    self.assertIn(custom_hint, custom_cancelled)
+    self.assertNotIn("commenting again", custom_cancelled)
+    for status, reason, expected_body in (
+        (VerifyReplyStatus.VERIFIED, "PoC reproduced SQLi", verified_reply),
+        (VerifyReplyStatus.DISMISSED, None, dismissed_plain),
+        (VerifyReplyStatus.OPEN, "Insufficient build context", open_reply),
+    ):
+      with self.subTest(verdict_status=status):
+        self.assertEqual(
+            default_render_verify_reply(
+                "f1", status, reason, retry_hint=custom_hint
+            ),
+            expected_body,
+        )
 
     # Unknown or legacy inverted status strings raise ValueError
     for bad_status in ("verified", "unverified", "inconclusive", "unknown"):
