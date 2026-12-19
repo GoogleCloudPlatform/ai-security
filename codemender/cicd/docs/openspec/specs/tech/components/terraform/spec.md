@@ -86,12 +86,15 @@ This specification is governed by and references:
 
 ### REQ-0001: Root `terraform/` Entrypoint, Repo-Host-Agnostic `terraform/modules/wif/`, and Dedicated `terraform/modules/github/` & `terraform/modules/gcp/` Child Hierarchy {#req-0001}
 
-`terraform/` MUST stay the single root entrypoint. It composes shared Google
-Cloud modules (`terraform/modules/wif/` and `terraform/modules/gcp/`) with
-per-platform modules under `terraform/modules/<platform>/`:
+`terraform/` MUST remain the unified multi-host root entrypoint for integrated
+platforms, composing shared Google Cloud modules (`terraform/modules/wif/` and
+`terraform/modules/gcp/`) with per-platform modules under
+`terraform/modules/<platform>/`. Standalone platform example roots under
+`terraform/examples/<platform>/` MAY compose the same child modules when
+isolating a platform's provider from unrelated root runs:
 
 1. **Root & Child Module Directory Hierarchy:**
-   - `terraform/` MUST be the single root Terraform module containing
+   - `terraform/` MUST be the unified root Terraform module containing
      `main.tf`, `gcp.tf`, `gcp_override.tf`, `variables.tf`, `outputs.tf`,
      `provider.tf`, `terraform.tfvars.example`, `.terraform.lock.hcl`,
      `tests/root_test.tftest.hcl`, and `tests/root_gcp_test.tftest.hcl`.
@@ -113,7 +116,8 @@ per-platform modules under `terraform/modules/<platform>/`:
    - Child modules under `terraform/modules/*` MUST NOT declare concrete
      `provider` blocks; they MUST declare only `required_version` (`>= 1.9.0`)
      and `required_providers`. Concrete `provider` blocks MUST live only in
-     root `terraform/provider.tf`.
+     root `terraform/provider.tf` or in standalone example roots under
+     `terraform/examples/<platform>/`.
 1. **Automatic Host Activation:**
    - Root `terraform/` MUST activate each repository host strictly from its
      configured input variables:
@@ -129,21 +133,27 @@ per-platform modules under `terraform/modules/<platform>/`:
        Identity Pool, OIDC Provider, and coordinator service account.
      - When zero repository platforms are configured, `terraform plan` MUST
        fail with a clear error stating that at least one host is required.
-1. **Default Resource IDs in `terraform/modules/wif`:**
-   - `var.gcp_service_account_id` MUST default to `"codemender-wif-sa"`.
-   - `var.gcp_wif_pool_id` MUST default to `"codemender-wif-pool"`.
-   - `var.gcp_wif_provider_id` MUST default to `"codemender-wif-provider"`.
+1. **Default Resource IDs & Length Limits in `terraform/modules/wif`:**
+   - `var.gcp_service_account_id` MUST default to `"codemender-wif-sa"` and be
+     validated at plan time to at most `30` characters.
+   - `var.gcp_wif_pool_id` MUST default to `"codemender-wif-pool"` and be
+     validated at plan time to at most `32` characters.
+   - `var.gcp_wif_provider_id` MUST default to `"codemender-wif-provider"` and
+     be validated at plan time to at most `32` characters.
 1. **Repo-Host-Agnostic OIDC Pool, Provider & Principal Binding in
    `terraform/modules/wif`:**
    - `terraform/modules/wif` MUST accept generic OIDC and principal binding
      inputs:
      - `var.oidc_issuer_uri` (`string`)
+     - `var.oidc_allowed_audiences` (`list(string)`, `default = []`, resolving
+       to `null` when empty so Google Cloud's default audience is preserved)
      - `var.oidc_attribute_mapping` (`map(string)`)
      - `var.oidc_attribute_condition` (`string`, validated as non-empty CEL)
      - `var.wif_principal_subpaths` (`list(string)`, `default = []`, validated
        as `attribute.<name>/<value>` entries without `*` wildcards or whitespace)
    - `terraform/modules/wif` MUST provision a Workload Identity Pool and OIDC
      Provider configured with `var.oidc_issuer_uri`,
+     `var.oidc_allowed_audiences` (when non-empty),
      `var.oidc_attribute_mapping`, and `var.oidc_attribute_condition`, bind
      `roles/iam.workloadIdentityUser` on the WIF Service Account to
      `principalSet://iam.googleapis.com/<pool_name>/<subpath>` for each unique
@@ -250,8 +260,11 @@ GitHub provider authentication variables:
      `"org"` or `"user"`, or whenever `var.github_repositories` contains short
      repository names without an explicit `"owner/"` prefix.
 1. **Additional Platform Inputs & Mode Rules:**
-   - Each repository platform added beyond GitHub MUST use one nullable object
-     variable that defaults to `null` (such as `var.gitlab`).
+   - Each repository platform integrated into root `terraform/` beyond GitHub
+     MUST use one nullable object variable that defaults to `null` (such as
+     `var.gitlab`). Platforms composed via standalone example roots under
+     `terraform/examples/<platform>/` declare their inputs in those roots while
+     still enforcing their required `execution_mode`.
    - When multiple platforms are active, `var.execution_mode` MUST satisfy the
      strictest active platform. For example, activating any Cloud Run-only
      platform requires `execution_mode = "cloud_run"`.
