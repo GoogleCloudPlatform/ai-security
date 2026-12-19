@@ -107,14 +107,15 @@ When differential scanning detects findings and remediation is enabled (`config.
 ### REQ-0004: On-Demand Verification Lifecycle (`run_verify`) {#req-0004}
 
 The workflow MUST provide a `run_verify(comment_id: str, finding_id: str)` entrypoint that executes on-demand verification and returns a typed `WorkflowVerifyOutcome`:
-1. **Two-Phase Trigger, Auth & Lock TTL:** Interactive triggers (`@codemender verify` matched case-insensitively outside code fences/spans, or host manual triggers) on trusted bot finding threads MUST require collaborator authorization, non-empty `comment_id`, validated `finding_id` ([Launcher REQ-0004](../launcher/spec.md#req-0004)), and bounded per-change concurrency with stale `in-progress` lock TTL recovery (`<!-- codemender-verify:(in-progress|done|failed) finding:<id>[ status:<status>] -->`).
-2. **Reaction & In-Progress Acknowledgment:** It MUST add a best-effort `eyes` reaction via `RepoHost.add_reaction()`, post an immediate `⏳ Verifying...` reply via `RepoHost.reply_to_comment(comment_id, ...)`, and update it in place on completion (or post a follow-up thread reply) after hydrating SARIF ([REQ-0010](#req-0010)).
+1. **Two-Phase Trigger, Auth & Lock TTL:** Interactive triggers (`@codemender verify` matched case-insensitively outside code fences and spans, or host manual triggers) on trusted bot finding threads MUST enforce collaborator authorization, non-empty `comment_id`, and validated `finding_id` ([Launcher REQ-0004](../launcher/spec.md#req-0004)). Comment-webhook triggers MUST also enforce bounded per-change concurrency with stale `in-progress` lock TTL recovery (`<!-- codemender-verify:(in-progress|done|failed) finding:<id>[ status:<status>] -->`).
+2. **Reaction & In-Progress Acknowledgment:** On comment-webhook triggers, the workflow MUST add a best-effort `eyes` reaction via `RepoHost.add_reaction()` and post an immediate `⏳ Verifying...` reply via `RepoHost.reply_to_comment(comment_id, ...)`. After hydrating SARIF ([REQ-0010](#req-0010)), it MUST update that reply in place or post a follow-up thread reply.
 3. **Execution Delegation:** It MUST invoke `Launcher.verify(repo_dir=config.workspace_dir, finding_ids=[finding_id], max_workers=1)` and consume the yielded `VerifyOutcome`.
 4. **Verify Semantic Alignment:** Verification outcomes MUST adhere to [Verify](../verify/spec.md), [Launcher REQ-0005](../launcher/spec.md#req-0005), and [PR On-Demand Verify REQ-0003](../../../journeys/pr-on-demand-verify/spec.md#req-0003):
    - **Dismissed (`DISMISSED`)**: Finding is demonstrated not exploitable on the head commit. The workflow MUST notify the reviewer that the finding was dismissed, reflect dismissal in the sticky summary when supported by the host, and emit `dismissed=true`.
    - **Confirmed Exploitable (`VERIFIED`)**: Finding is confirmed exploitable. The workflow MUST notify the reviewer that the finding remains exploitable and emit `dismissed=false`.
    - **Inconclusive (`OPEN`)**: Verification could neither confirm nor refute exploitability. The workflow MUST notify the reviewer that the result is inconclusive and emit `dismissed=false` (remaining unresolved for merge gating; failures/timeouts MUST record a retryable `failed` lock state).
 5. **Thread-Scoped Lock Release:** Verification execution MUST NOT mutate the commit-level `SecurityGate` status. In the event of cancellation or error, the workflow MUST reply to `comment_id` with retry guidance to release the thread's active verification state.
+6. **Parallel Batch Verification:** `Workflow` MAY verify a caller-supplied batch of authorized, deduplicated finding threads in parallel, bounded by `config.max_parallel` workers. Callers (or the host's manual job permissions) MUST enforce fork, collaborator, bot, and completed-verdict gating before dispatching batch verification. Batch runs MUST validate finding identifiers, hydrate SARIF per [REQ-0010](#req-0010), post verdict or failure replies, and mark `DISMISSED` findings in the sticky summary. When the host serializes jobs per change, batch runs MAY omit `eyes` reactions, comment-based `in-progress` replies and locks, and lock TTL recovery.
 
 #### Scenario: Verification refutes finding as not exploitable (DISMISSED)
 - **WHEN** `Launcher.verify()` yields a `VerifyOutcome` with status `DISMISSED`
@@ -181,7 +182,7 @@ All review summaries, comments, and replies posted to `RepoHost` MUST adhere to 
 ### REQ-0008: Preflight Trigger Evaluation (`run_preflight`) {#req-0008}
 
 The workflow MUST provide a lightweight `run_preflight(event: TriggerEvent) -> PreflightOutcome` entrypoint for review comment webhooks:
-1. **Actor Authorization:** The actor MUST be verified as an authorized collaborator (`OWNER`, `MEMBER`, `COLLABORATOR` on GitHub; `Reporter`, `Developer`, `Maintainer` on GitLab) invoking `@codemender verify` outside code fences/spans on a trusted bot finding thread. Requests from untrusted actors or without the `@codemender verify` command MUST be rejected.
+1. **Actor Authorization:** The actor MUST be verified as an authorized collaborator (`OWNER`, `MEMBER`, `COLLABORATOR` on GitHub, or host-equivalent permissions on webhook-driven hosts) invoking `@codemender verify` outside code fences/spans on a trusted bot finding thread. Requests from untrusted actors or without the `@codemender verify` command MUST be rejected.
 2. **Fork Guard:** Requests originating from untrusted forks MUST be rejected unless fork evaluation is explicitly configured.
 3. **Bot Guard:** Comments authored by bot identities MUST be rejected to prevent recursive trigger loops.
 4. **Concurrency & Lock Guard:** The workflow MUST skip already-completed thread verifications, enforce the per-change active verify concurrency cap (recovering stale `in-progress` locks after TTL expiry), react with `eyes`, post/reuse the `⏳` `in-progress` reply, and emit `should_run` (plus `verify_reply_id` when supported).
@@ -209,8 +210,10 @@ The workflow MUST provide a lightweight `run_preflight(event: TriggerEvent) -> P
 
 Delayed `verify` jobs MUST consume `ArtifactStore.get_finding_sarif(finding_id, *, change_id=None)` (re-exported from standalone `artifactstore` alongside `ArtifactStoreError`, `ArtifactStoreAuthError`, `ArtifactStoreRateLimitError`, and `InMemoryArtifactStore` without `repohost` owning `artifactstore`), attempting primary artifact lookup first and degrading cleanly on `None` or `ArtifactStoreError` (with a `stderr`/log warning) to deterministic 1-result SARIF 2.1.0 reconstruction from the trusted bot finding comment (`<!-- codemender-finding:<id> -->`) and sticky summary (`<!-- codemender-summary -->`).
 
+Before staging SARIF or starting a worker, orchestration MUST confirm the hydrated finding has a non-empty source path. If the primary artifact lacks one, it MUST fall back to trusted bot comments. When neither source yields a path, orchestration MUST skip starting a worker for that finding, post a `failed` reply explaining why, and continue verifying valid siblings in a batch.
+
 #### Scenario: Comment fallback on missing or errored artifact store lookup
-- **WHEN** `ArtifactStore.get_finding_sarif()` returns `None` or raises `ArtifactStoreError` in an `InMemoryArtifactStore` test or live `verify` run
+- **WHEN** `ArtifactStore.get_finding_sarif()` returns `None` or raises `ArtifactStoreError` while trusted bot comments carry the finding's source path
 - **THEN** orchestration MUST emit a warning, synthesize a valid 1-result SARIF 2.1.0 slice from trusted bot comments, and proceed with verification.
 
 ---

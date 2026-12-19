@@ -86,8 +86,6 @@ from repohost.formatting import (
     mark_summary_finding_dismissed,
     reconstruct_finding_sarif,
     same_lines_note,
-    split_line_segments,
-    update_fence_state,
     verify_tag,
 )
 from repohost.models import (
@@ -109,6 +107,11 @@ logger = logging.getLogger("codemender-workflow")
 
 DEFAULT_VERIFY_LOCK_TTL_SECONDS = 45 * 60
 DEFAULT_MAX_CONCURRENT_VERIFIES = 4
+_MISSING_VERIFY_SOURCE_PATH_REASON = (
+    "Could not find this finding's source file path in the scan report or"
+    " summary comment; if the scan report expired or the summary is missing,"
+    " re-run the scan first"
+)
 
 _HEX_SHA_PATTERN = re.compile(r"^[0-9a-fA-F]{40,64}\Z")
 _FINDING_ID_PATTERN = formatting.SAFE_FINDING_ID_RE
@@ -245,6 +248,21 @@ class WorkflowVerifyOutcome:
 
 
 @dataclasses.dataclass(frozen=True)
+class WorkflowBatchVerifyOutcome:
+  """Domain outcome returned by `Workflow.run_verify_batch()`.
+
+  Attributes:
+    outcomes: Per-finding verification outcomes produced during the batch.
+    fatal_error: Optional batch-level failure or launcher error message.
+    cancelled: True when batch verification was interrupted by cancellation.
+  """
+
+  outcomes: tuple[WorkflowVerifyOutcome, ...] = ()
+  fatal_error: str | None = None
+  cancelled: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
 class TriggerEvent:
   """Inbound webhook event metadata for preflight authorization.
 
@@ -304,6 +322,15 @@ def _safe_git_env() -> dict[str, str]:
       "GIT_CONFIG_GLOBAL": "/dev/null",
       "GIT_OPTIONAL_LOCKS": "0",
   }
+
+
+def _has_finding_source_path(sarif_data: Mapping[str, Any]) -> bool:
+  """Returns True when `sarif_data` has a result with a source file path."""
+  try:
+    findings = SarifDocument.from_dict(dict(sarif_data)).to_findings()
+  except SarifError:
+    return False
+  return any(finding.file_path for finding in findings)
 
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0002
@@ -369,19 +396,6 @@ def _is_fresh_lock(
   return age_seconds < ttl_seconds
 
 
-# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
-# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
-_VERIFY_COMMAND_PATTERN = re.compile(
-    r"(?<!\w)@codemender[ \t]+verify(?!\w)",
-    re.IGNORECASE,
-)
-_INLINE_RAW_HTML_PATTERN = re.compile(
-    r"<!--.*?-->|"
-    r"<(pre|code|script|style|textarea)\b[^>]*>.*?</\1\s*>",
-    re.IGNORECASE | re.DOTALL,
-)
-
-
 @dataclasses.dataclass(frozen=True)
 class _VerifyTagEntry:
   """Parsed verification state tag extracted from a trusted bot comment."""
@@ -392,84 +406,6 @@ class _VerifyTagEntry:
   comment: Comment
   state: str
   status: str
-
-
-def _segment_has_verify_command(text: str) -> bool:
-  """Returns True if text contains a verify command outside inline code."""
-  segments, _ = split_line_segments(text)
-  for is_code_span, segment_text in segments:
-    if is_code_span:
-      continue
-    cleaned = (
-        _INLINE_RAW_HTML_PATTERN.sub(" ", segment_text)
-        if "<" in segment_text
-        else segment_text
-    )
-    if _VERIFY_COMMAND_PATTERN.search(cleaned):
-      return True
-  return False
-
-
-# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
-# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
-def _has_verify_command(comment_body: str) -> bool:
-  """Returns True if comment_body invokes verify outside code fences/spans."""
-  if not comment_body:
-    return False
-  active_fence_delimiter = ""
-  active_html_end_pattern: re.Pattern[str] | None = None
-  paragraph_lines: list[str] = []
-
-  def _flush_paragraph() -> bool:
-    if not paragraph_lines:
-      return False
-    paragraph = "\n".join(paragraph_lines)
-    paragraph_lines.clear()
-    return _segment_has_verify_command(paragraph)
-
-  normalized_text = comment_body.replace("\r\n", "\n").replace("\r", "\n")
-  for line in normalized_text.split("\n"):
-    prev_html_pattern = active_html_end_pattern
-    active_fence_delimiter, is_fence_line, active_html_end_pattern = (
-        update_fence_state(
-            line, active_fence_delimiter, active_html_end_pattern
-        )
-    )
-    if is_fence_line or active_fence_delimiter:
-      if _flush_paragraph():
-        return True
-      continue
-
-    is_raw_html = (
-        prev_html_pattern is not None
-        and prev_html_pattern.pattern != r"^\s*$"
-    ) or (
-        active_html_end_pattern is not None
-        and active_html_end_pattern.pattern != r"^\s*$"
-    )
-    if is_raw_html:
-      if _flush_paragraph():
-        return True
-      continue
-
-    if not line.strip():
-      if _flush_paragraph():
-        return True
-      continue
-
-    is_container_html = (
-        prev_html_pattern is not None or active_html_end_pattern is not None
-    )
-    if is_container_html:
-      if _flush_paragraph():
-        return True
-      if _segment_has_verify_command(line):
-        return True
-      continue
-
-    paragraph_lines.append(line)
-
-  return _flush_paragraph()
 
 
 # ---------------------------------------------------------------------------
@@ -1434,11 +1370,7 @@ class Workflow:
       sarif_data: Mapping[str, Any] | None,
   ) -> str:
     """Computes a cache-safe ID and stages finding SARIF into launcher cache."""
-    if finding_id_error(finding_id) is None:
-      cache_id = finding_id
-    else:
-      digest = hashlib.sha256(finding_id.encode("utf-8")).hexdigest()[:16]
-      cache_id = f"verify_{digest}"
+    cache_id = _verify_cache_id(finding_id)
 
     cache = getattr(self.launcher, "cache", None)
     if cache is not None and sarif_data is not None:
@@ -1454,9 +1386,11 @@ class Workflow:
       finding_id: str,
       *,
       existing_comments: Sequence[Comment] | None = None,
-  ) -> None:
+      sticky_body: str | None = None,
+      finding_body: str = "",
+  ) -> str | None:
     """Marks the matching sticky summary row as dismissed (best-effort)."""
-    if existing_comments is None:
+    if existing_comments is None and (not sticky_body or not finding_body):
       try:
         existing_comments = self.host.list_existing_comments()
       except RepoHostError as e:
@@ -1465,78 +1399,93 @@ class Workflow:
             finding_id,
             e,
         )
-        return
+        return sticky_body
 
     finding_comment, sticky_comment = self._find_bot_verify_comments(
-        existing_comments, finding_id
+        existing_comments or (), finding_id
     )
-    if sticky_comment is None or not sticky_comment.body:
-      return
+    resolved_sticky = sticky_body or (
+        sticky_comment.body if sticky_comment is not None else ""
+    )
+    if not resolved_sticky:
+      return None
 
-    finding_body = (
-        (finding_comment.body or "") if finding_comment is not None else ""
+    resolved_finding_body = finding_body or (
+        finding_comment.body if finding_comment is not None else ""
     )
-    row_index = extract_finding_index(finding_body)
+    row_index = extract_finding_index(resolved_finding_body)
     updated_summary = mark_summary_finding_dismissed(
-        sticky_comment.body, finding_id, row_index=row_index
+        resolved_sticky, finding_id, row_index=row_index
     )
     if updated_summary is None:
-      return
+      return resolved_sticky
 
     try:
       self.host.upsert_summary(updated_summary)
+      return updated_summary
     except RepoHostError as e:
       logger.warning(
           "Could not update sticky summary to dismissed for %s: %s",
           finding_id,
           e,
       )
+      return resolved_sticky
+
+  def _resolve_change_id(self) -> str | None:
+    """Resolves the pull/merge request change ID for verify lookups."""
+    try:
+      context = self.host.get_change_context()
+      return context.change_id if context else None
+    except RepoHostError as error:
+      logger.warning(
+          "Could not resolve change context during verify: %s", error
+      )
+      return None
 
   def _hydrate_verify_sarif(
-      self, finding_id: str
-  ) -> tuple[Mapping[str, Any], Sequence[Comment] | None]:
+      self,
+      finding_id: str,
+      *,
+      change_id: str | None = None,
+      existing_comments: Sequence[Comment] | None = None,
+      finding_body: str = "",
+  ) -> tuple[Mapping[str, Any] | None, Sequence[Comment] | None]:
     """Hydrates finding SARIF from `ArtifactStore` or trusted bot comments."""
-    change_id = None
-    try:
-      ctx = self.host.get_change_context()
-      change_id = ctx.change_id if ctx else None
-    except RepoHostError as e:
-      logger.warning(
-          "Could not resolve change context during verify for %s: %s",
-          finding_id,
-          e,
-      )
-
-    sarif_data: Mapping[str, Any] | None = None
-    if self.artifact_store is not None:
-      try:
-        sarif_data = self.artifact_store.get_finding_sarif(
-            finding_id, change_id=change_id
-        )
-      except ArtifactStoreError as e:
-        logger.warning(
-            "Primary ArtifactStore lookup failed for finding %s: %s;"
-            " falling back to trusted bot comments",
-            finding_id,
-            e,
-        )
-        sarif_data = None
-      else:
-        if not sarif_data:
-          logger.warning(
-              "ArtifactStore returned no SARIF for finding %s;"
-              " falling back to trusted bot comments",
-              finding_id,
-          )
-    else:
+    if self.artifact_store is None:
       logger.warning(
           "No ArtifactStore configured for finding %s;"
           " falling back to trusted bot comments",
           finding_id,
       )
+    else:
+      try:
+        sarif_data = self.artifact_store.get_finding_sarif(
+            finding_id, change_id=change_id
+        )
+      except ArtifactStoreError as error:
+        logger.warning(
+            "Primary ArtifactStore lookup failed for finding %s: %s;"
+            " falling back to trusted bot comments",
+            finding_id,
+            error,
+        )
+      else:
+        if sarif_data and _has_finding_source_path(sarif_data):
+          return sarif_data, existing_comments
+        if sarif_data:
+          logger.warning(
+              "ArtifactStore SARIF for finding %s has no source file path;"
+              " falling back to trusted bot comments",
+              finding_id,
+          )
+        else:
+          logger.warning(
+              "ArtifactStore returned no SARIF for finding %s;"
+              " falling back to trusted bot comments",
+              finding_id,
+          )
 
-    existing_comments: Sequence[Comment] | None = None
-    if not sarif_data:
+    if existing_comments is None:
       try:
         existing_comments = self.host.list_existing_comments()
       except RepoHostError as e:
@@ -1545,18 +1494,28 @@ class Workflow:
             finding_id,
             e,
         )
-      finding_comment, sticky_comment = self._find_bot_verify_comments(
-          existing_comments or (), finding_id
+        existing_comments = ()
+
+    finding_comment, sticky_comment = self._find_bot_verify_comments(
+        existing_comments or (), finding_id
+    )
+    resolved_finding_body = finding_body or (
+        (finding_comment.body or "") if finding_comment is not None else ""
+    )
+    sticky_body = (
+        (sticky_comment.body or "") if sticky_comment is not None else ""
+    )
+    sarif_data = reconstruct_finding_sarif(
+        finding_id, resolved_finding_body, sticky_body
+    )
+    if not _has_finding_source_path(sarif_data):
+      logger.warning(
+          "Could not determine source file path for finding %s from scan"
+          " artifacts or trusted bot comments",
+          finding_id,
       )
-      finding_body = (
-          (finding_comment.body or "") if finding_comment is not None else ""
-      )
-      sticky_body = (
-          (sticky_comment.body or "") if sticky_comment is not None else ""
-      )
-      sarif_data = reconstruct_finding_sarif(
-          finding_id, finding_body, sticky_body
-      )
+      return None, existing_comments
+
     return sarif_data, existing_comments
 
   _VERIFY_VERDICTS: Mapping[
@@ -1592,15 +1551,19 @@ class Workflow:
       tag_state: str | None = "failed",
       reply_reason: str | None = None,
       fallback_reply: str = "Verification failed.",
+      emit_ci_outputs: bool = True,
   ) -> WorkflowVerifyOutcome:
-    """Posts a failure reply, emits dismissed=false, and returns ERROR."""
-    display_fid = finding_id or "invalid"
+    """Posts a failure reply, optionally emits dismissed=false, returns ERROR."""
+    display_finding_id = finding_id or "invalid"
     if reply_status is VerifyReplyStatus.CANCELLED and reply_reason is None:
-      rendered = self.render_verify_reply(display_fid, reply_status)
+      rendered = (
+          self.render_verify_reply(display_finding_id, reply_status)
+          or fallback_reply
+      )
     else:
       reason_arg = err if reply_reason is None else reply_reason
       rendered = (
-          self.render_verify_reply(display_fid, reply_status, reason_arg)
+          self.render_verify_reply(display_finding_id, reply_status, reason_arg)
           or fallback_reply
       )
     body = (
@@ -1611,21 +1574,121 @@ class Workflow:
     reply_posted = True
     try:
       self.host.reply_to_comment(comment_id, body)
-    except RepoHostError as e:
+    except RepoHostError as error:
       reply_posted = False
       logger.warning(
           "Could not post verify failure reply on comment %s for %s: %s",
           comment_id,
           finding_id,
-          e,
+          error,
       )
-    self._safe_emit_ci_outputs({"dismissed": "false"})
+    if emit_ci_outputs:
+      self._safe_emit_ci_outputs({"dismissed": "false"})
     return WorkflowVerifyOutcome(
         status=VerifyStatus.ERROR,
         dismissed=False,
         finding_id=finding_id or "",
         error=err,
         reply_posted=reply_posted,
+    )
+
+  def _publish_verify_outcome(
+      self,
+      comment_id: str,
+      finding_id: str,
+      verify_outcome: VerifyOutcome | None,
+      *,
+      existing_comments: Sequence[Comment] | None = None,
+      sticky_body: str | None = None,
+      finding_body: str = "",
+      emit_ci_outputs: bool = False,
+  ) -> tuple[WorkflowVerifyOutcome, str | None]:
+    """Publishes one worker's verify result to the finding thread and summary.
+
+    Posts a retryable failure reply on worker errors or unknown statuses, or a
+    final verdict reply (`VERIFIED`, `DISMISSED`, `OPEN`). On `DISMISSED`, marks
+    the row dismissed in the sticky summary and returns the updated summary text
+    alongside the outcome so batch runs do not overwrite earlier dismissals.
+    """
+    if verify_outcome is None or not verify_outcome.ok:
+      err = (
+          (verify_outcome.error if verify_outcome is not None else "")
+          or "Verification worker failed"
+      )
+      return (
+          self._fail_verify(
+              comment_id,
+              finding_id,
+              err,
+              fallback_reply="Verification worker failed.",
+              emit_ci_outputs=emit_ci_outputs,
+          ),
+          sticky_body,
+      )
+
+    dismiss_reason = (verify_outcome.dismiss_reason or "").strip()
+    status_str = (verify_outcome.status or "").upper()
+    verdict_spec = self._VERIFY_VERDICTS.get(status_str)
+    if verdict_spec is None:
+      return (
+          self._fail_verify(
+              comment_id,
+              finding_id,
+              f"Unexpected status: {status_str}",
+              reply_reason=f"Status: {status_str}",
+              fallback_reply="Unexpected verification status.",
+              emit_ci_outputs=emit_ci_outputs,
+          ),
+          sticky_body,
+      )
+
+    verify_status, tag_status, reply_status, default_reason = verdict_spec
+    reason = dismiss_reason or default_reason
+    dismissed = verify_status == VerifyStatus.DISMISSED
+    body = (
+        f"{verify_tag('done', finding_id, tag_status)}\n"
+        + self.render_verify_reply(finding_id, reply_status, reason=reason)
+    )
+    try:
+      self.host.reply_to_comment(comment_id, body)
+    except RepoHostError as error:
+      logger.error(
+          "Could not post verify verdict reply on comment %s for %s: %s",
+          comment_id,
+          finding_id,
+          error,
+      )
+      if emit_ci_outputs:
+        self._safe_emit_ci_outputs({"dismissed": "false"})
+      return (
+          WorkflowVerifyOutcome(
+              status=VerifyStatus.ERROR,
+              dismissed=False,
+              finding_id=finding_id,
+              error=f"Failed to post verification reply: {error}",
+              reply_posted=False,
+          ),
+          sticky_body,
+      )
+
+    updated_sticky = sticky_body
+    if dismissed:
+      updated_sticky = self._update_summary_dismissed(
+          finding_id,
+          existing_comments=existing_comments,
+          sticky_body=sticky_body,
+          finding_body=finding_body,
+      )
+    if emit_ci_outputs:
+      self._safe_emit_ci_outputs({"dismissed": "true" if dismissed else "false"})
+    return (
+        WorkflowVerifyOutcome(
+            status=verify_status,
+            dismissed=dismissed,
+            finding_id=finding_id,
+            reason=reason,
+        ),
+        updated_sticky,
     )
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
@@ -1700,7 +1763,9 @@ class Workflow:
         )
 
     try:
-      sarif_data, existing_comments = self._hydrate_verify_sarif(finding_id)
+      sarif_data, existing_comments = self._hydrate_verify_sarif(
+          finding_id, change_id=self._resolve_change_id()
+      )
     except KeyboardInterrupt:
       self.launcher.stop()
       return self._fail_verify(
@@ -1720,6 +1785,14 @@ class Workflow:
           fallback_reply="Verification failed.",
       )
       raise
+
+    if sarif_data is None:
+      return self._fail_verify(
+          comment_id,
+          finding_id,
+          _MISSING_VERIFY_SOURCE_PATH_REASON,
+          fallback_reply="Verification failed.",
+      )
 
     verify_outcome: VerifyOutcome | None = None
     try:
@@ -1747,65 +1820,168 @@ class Workflow:
           fallback_reply="Verification failed.",
       )
 
-    if verify_outcome is None or not verify_outcome.ok:
-      err = (
-          (verify_outcome.error if verify_outcome is not None else "")
-          or "Verification worker failed"
-      )
-      return self._fail_verify(
-          comment_id,
-          finding_id,
-          err,
-          fallback_reply="Verification worker failed.",
-      )
-
-    dismiss_reason = (verify_outcome.dismiss_reason or "").strip()
-    status_str = (verify_outcome.status or "").upper()
-    verdict_spec = self._VERIFY_VERDICTS.get(status_str)
-    if verdict_spec is None:
-      return self._fail_verify(
-          comment_id,
-          finding_id,
-          f"Unexpected status: {status_str}",
-          reply_reason=f"Status: {status_str}",
-          fallback_reply="Unexpected verification status.",
-      )
-
-    verify_status, tag_status, reply_status, default_reason = verdict_spec
-    reason = dismiss_reason or default_reason
-    dismissed = verify_status == VerifyStatus.DISMISSED
-    try:
-      self.host.reply_to_comment(
-          comment_id,
-          f"{verify_tag('done', finding_id, tag_status)}\n"
-          + self.render_verify_reply(finding_id, reply_status, reason=reason),
-      )
-    except RepoHostError as e:
-      logger.error(
-          "Could not post verify verdict reply on comment %s for %s: %s",
-          comment_id,
-          finding_id,
-          e,
-      )
-      self._safe_emit_ci_outputs({"dismissed": "false"})
-      return WorkflowVerifyOutcome(
-          status=VerifyStatus.ERROR,
-          dismissed=False,
-          finding_id=finding_id,
-          error=f"Failed to post verification reply: {e}",
-          reply_posted=False,
-      )
-    if dismissed:
-      self._update_summary_dismissed(
-          finding_id, existing_comments=existing_comments
-      )
-    self._safe_emit_ci_outputs({"dismissed": "true" if dismissed else "false"})
-    return WorkflowVerifyOutcome(
-        status=verify_status,
-        dismissed=dismissed,
-        finding_id=finding_id,
-        reason=reason,
+    outcome, _ = self._publish_verify_outcome(
+        comment_id,
+        finding_id,
+        verify_outcome,
+        existing_comments=existing_comments,
+        emit_ci_outputs=True,
     )
+    return outcome
+
+  def _abort_batch_verify(
+      self,
+      outcomes: Sequence[WorkflowVerifyOutcome],
+      unfinished: Mapping[str, Comment],
+      *,
+      reason: str,
+      cancelled: bool,
+  ) -> WorkflowBatchVerifyOutcome:
+    """Stops the launcher and posts failure replies on unfinished threads."""
+    try:
+      self.launcher.stop()
+    except Exception as stop_error:  # pylint: disable=broad-exception-caught
+      logger.warning(
+          "Error stopping launcher during batch verify abort: %s", stop_error
+      )
+    reply_status = (
+        VerifyReplyStatus.CANCELLED if cancelled else VerifyReplyStatus.FAILED
+    )
+    fallback_reply = (
+        "Verification cancelled." if cancelled else "Verification failed."
+    )
+    for thread in unfinished.values():
+      if not thread.comment_id or not thread.finding_id:
+        continue
+      self._fail_verify(
+          thread.comment_id,
+          thread.finding_id,
+          reason,
+          reply_status=reply_status,
+          fallback_reply=fallback_reply,
+          emit_ci_outputs=False,
+      )
+    return WorkflowBatchVerifyOutcome(
+        outcomes=tuple(outcomes),
+        fatal_error=reason,
+        cancelled=cancelled,
+    )
+
+  def run_verify_batch(
+      self,
+      threads: Sequence[Comment],
+  ) -> WorkflowBatchVerifyOutcome:
+    """Runs parallel verification across caller-filtered finding threads.
+
+    Args:
+      threads: Authorized, uncompleted finding thread root comments to verify.
+
+    Returns:
+      `WorkflowBatchVerifyOutcome` summarizing per-finding outcomes and any
+      batch-level failure or cancellation.
+    """
+    unfinished: dict[str, Comment] = {}
+    finding_ids_by_cache_id: dict[str, str] = {}
+    seen_finding_ids: set[str] = set()
+    for thread in threads:
+      finding_id = thread.finding_id
+      if (
+          not thread.comment_id
+          or not finding_id
+          or _FINDING_ID_PATTERN.match(finding_id) is None
+          or finding_id in seen_finding_ids
+      ):
+        continue
+      seen_finding_ids.add(finding_id)
+      cache_id = _verify_cache_id(finding_id)
+      unfinished[cache_id] = thread
+      finding_ids_by_cache_id[cache_id] = finding_id
+    if not unfinished:
+      return WorkflowBatchVerifyOutcome()
+
+    change_id = self._resolve_change_id()
+    existing_comments: Sequence[Comment] | None = None
+
+    outcomes: list[WorkflowVerifyOutcome] = []
+    sticky_body: str | None = None
+    try:
+      cache_ids: list[str] = []
+      for cache_id, thread in list(unfinished.items()):
+        finding_id = finding_ids_by_cache_id[cache_id]
+        sarif_data, existing_comments = self._hydrate_verify_sarif(
+            finding_id,
+            change_id=change_id,
+            existing_comments=existing_comments,
+            finding_body=thread.body,
+        )
+        if sarif_data is None:
+          unfinished.pop(cache_id)
+          outcomes.append(
+              self._fail_verify(
+                  thread.comment_id,
+                  finding_id,
+                  _MISSING_VERIFY_SOURCE_PATH_REASON,
+                  fallback_reply="Verification failed.",
+                  emit_ci_outputs=False,
+              )
+          )
+          continue
+        cache_ids.append(
+            self._stage_verify_sarif(finding_id, sarif_data)
+        )
+      if not cache_ids:
+        return WorkflowBatchVerifyOutcome(outcomes=tuple(outcomes))
+
+      for verify_outcome in self.launcher.verify(
+          repo_dir=self.config.workspace_dir,
+          finding_ids=cache_ids,
+          max_workers=self.config.max_parallel,
+      ):
+        matched_thread = unfinished.pop(verify_outcome.finding_id, None)
+        if matched_thread is None:
+          logger.warning(
+              "Ignoring unexpected verify outcome for unknown finding %s",
+              verify_outcome.finding_id,
+          )
+          continue
+        matched_finding_id = finding_ids_by_cache_id[verify_outcome.finding_id]
+        outcome, sticky_body = self._publish_verify_outcome(
+            matched_thread.comment_id,
+            matched_finding_id,
+            verify_outcome,
+            existing_comments=existing_comments,
+            sticky_body=sticky_body,
+            finding_body=matched_thread.body,
+            emit_ci_outputs=False,
+        )
+        outcomes.append(outcome)
+    except KeyboardInterrupt:
+      return self._abort_batch_verify(
+          outcomes,
+          unfinished,
+          reason="Verification was cancelled.",
+          cancelled=True,
+      )
+    except Exception as error:  # pylint: disable=broad-exception-caught
+      logger.error("Batch verification failed: %s", error)
+      return self._abort_batch_verify(
+          outcomes,
+          unfinished,
+          reason=str(error),
+          cancelled=False,
+      )
+
+    missing_reason = "Verification worker did not produce a result."
+    for cache_id, thread in unfinished.items():
+      outcomes.append(
+          self._fail_verify(
+              thread.comment_id,
+              finding_ids_by_cache_id[cache_id],
+              missing_reason,
+              emit_ci_outputs=False,
+          )
+      )
+    return WorkflowBatchVerifyOutcome(outcomes=tuple(outcomes))
 
   @staticmethod
   def _collect_verify_tags(
@@ -2024,8 +2200,9 @@ class Workflow:
           f"Unauthorized actor role: {role or 'NONE'}"
       )
 
-    if event.comment_body is not None and not _has_verify_command(
-        event.comment_body
+    if (
+        event.comment_body is not None
+        and not formatting.has_verify_command(event.comment_body)
     ):
       return self._reject_preflight(
           "Comment does not contain a verify command"
@@ -2285,6 +2462,65 @@ def export_scan_artifacts(
         out_root,
         f"tasks/fix-{finding_id}/output/{finding_id}.diff",
         f"fixes/{finding_id}.diff",
+        skip_blank=True,
+    )
+
+
+def _verify_cache_id(finding_id: str) -> str:
+  """Computes the cache-safe verify task ID for `finding_id`.
+
+  Args:
+    finding_id: Deterministic finding identifier to normalize for cache paths.
+
+  Returns:
+    Either `finding_id` when cache-safe, or `verify_<16-hex-sha256>`.
+  """
+  if finding_id_error(finding_id) is None:
+    return finding_id
+  digest = hashlib.sha256(finding_id.encode("utf-8")).hexdigest()[:16]
+  return f"verify_{digest}"
+
+
+def export_verify_artifacts(
+    cache: ArtifactCache | None,
+    finding_ids: Sequence[str],
+    out_dir: str | Path | None,
+) -> None:
+  """Exports `verified/finding-<cache_id>.sarif` from `ArtifactCache`.
+
+  Args:
+    cache: Transit `ArtifactCache` holding verify outputs, or `None`.
+    finding_ids: Finding identifiers whose verified SARIF files to export.
+    out_dir: Target output directory root, or `None` to skip export.
+  """
+  if (
+      cache is None
+      or not out_dir
+      or not str(out_dir).strip()
+      or not finding_ids
+  ):
+    return
+  out_root = Path(out_dir).expanduser()
+
+  for finding_id in dict.fromkeys(finding_ids):
+    if not finding_id:
+      continue
+    cache_id = _verify_cache_id(finding_id)
+    task_id = f"verify-{cache_id}"
+    sarif_key = ""
+    try:
+      receipt = cache.get_receipt(task_id)
+      if receipt.artifacts and isinstance(receipt.artifacts, Mapping):
+        sarif_key = str(receipt.artifacts.get("sarif") or "")
+    except (ArtifactNotFoundError, ArtifactCacheError, ValueError):
+      pass
+    if not sarif_key:
+      sarif_key = f"tasks/{task_id}/output/{cache_id}.sarif"
+    _export_cached_file(
+        cache,
+        out_root,
+        sarif_key,
+        f"verified/finding-{cache_id}.sarif",
         skip_blank=True,
     )
 

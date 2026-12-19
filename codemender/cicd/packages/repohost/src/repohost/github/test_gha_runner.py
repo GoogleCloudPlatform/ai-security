@@ -73,6 +73,7 @@ from repohost.models import (  # pylint: disable=g-import-not-at-top
     SecurityGateState,
 )
 from repohost.store import ArtifactStoreError  # pylint: disable=g-import-not-at-top
+from repohost.test_workflow_helpers import make_sticky_summary_comment  # pylint: disable=g-import-not-at-top
 from repohost.testing import InMemoryRepoHost  # pylint: disable=g-import-not-at-top
 
 _BASE_SHA = "1" * 40
@@ -1299,7 +1300,14 @@ class TestM3OnDemandVerify(unittest.TestCase):
         ),
         is_bot_comment=True,
     )
-    host = _in_memory_host(event, existing_comments=[parent])
+    summary = make_sticky_summary_comment(
+        _FP_SAMPLE,
+        rule_id="`CWE-78`",
+        location="app.py:12",
+        title="Cmd Inj",
+        comment_id="101",
+    )
+    host = _in_memory_host(event, existing_comments=[parent, summary])
     verified_doc = {
         "version": "2.1.0",
         "runs": [{
@@ -1359,7 +1367,10 @@ class TestM3OnDemandVerify(unittest.TestCase):
         self._env(CODEMENDER_VERIFY_REPLY_ID="301"),
         _SimulatedLauncher(self._cache, fail_verify=True),
         host=host_fail,
-        store=InMemoryArtifactStore(),
+        store=InMemoryArtifactStore(
+            findings_sarif={_FP_SAMPLE: _SARIF_WITH_FINDINGS},
+            default_change_id="7",
+        ),
     )
     self.assertEqual(rc_fail, 0)
     self.assertEqual(host_fail.emitted_outputs.get("dismissed"), "false")
@@ -1420,7 +1431,10 @@ class TestM3OnDemandVerify(unittest.TestCase):
           self._env(CODEMENDER_VERIFY_REPLY_ID="301"),
           _SimulatedLauncher(self._cache, fail_verify=True),
           host=host_reply_err,
-          store=InMemoryArtifactStore(),
+          store=InMemoryArtifactStore(
+              findings_sarif={_FP_SAMPLE: _SARIF_WITH_FINDINGS},
+              default_change_id="7",
+          ),
       )
     self.assertEqual(rc_reply_err, 1)
 
@@ -1753,9 +1767,16 @@ class TestGhaRunnerRepoHostWiring(unittest.TestCase):
         body=f"{finding_tag(_FP_SAMPLE)}\n**CodeMender fix for finding 1:** `CWE-78`",
         is_bot_comment=True,
     )
+    summary = make_sticky_summary_comment(
+        _FP_SAMPLE,
+        rule_id="`CWE-78`",
+        location="app.py:10",
+        title="Cmd",
+        comment_id="101",
+    )
     host = _in_memory_host(
         _pr_event(base_sha=self._base_sha, head_sha=self._head_sha),
-        existing_comments=[parent],
+        existing_comments=[parent, summary],
     )
     event = {
         "action": "created",
@@ -1805,6 +1826,12 @@ class TestGhaRunnerRepoHostWiring(unittest.TestCase):
                 "level": "error",
                 "message": {"text": "Canonical SARIF finding"},
                 "partialFingerprints": {"primaryLocationLineHash": _FP_SAMPLE},
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": "app.py"},
+                        "region": {"startLine": 10},
+                    }
+                }],
             }],
         }],
     }
@@ -1840,9 +1867,16 @@ class TestGhaRunnerRepoHostWiring(unittest.TestCase):
         ),
         is_bot_comment=True,
     )
+    summary = make_sticky_summary_comment(
+        _FP_SAMPLE,
+        rule_id="`CWE-78`",
+        location="app.py:10",
+        title="Cmd",
+        comment_id="101",
+    )
     host = _in_memory_host(
         _pr_event(base_sha=self._base_sha, head_sha=self._head_sha),
-        existing_comments=[parent],
+        existing_comments=[parent, summary],
     )
     mock_store = MagicMock()
     mock_store.get_finding_sarif.side_effect = ArtifactStoreError(

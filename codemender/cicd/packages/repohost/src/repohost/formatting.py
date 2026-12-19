@@ -14,6 +14,7 @@
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0009
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0011
@@ -97,6 +98,15 @@ _GENERIC_FIX_HEADER_RE = re.compile(
 _TABLE_SEP_CELL_RE = re.compile(r"^:?-+:?\Z")
 _MD_LINK_RE = re.compile(r"^\[([^\]]+)\]\([^)]*\)\Z")
 _LINE_RANGE_RE = re.compile(r"^(\d+)(?:-(\d+))?\Z")
+_VERIFY_COMMAND_PATTERN = re.compile(
+    r"(?<!\w)@codemender[ \t]+verify(?!\w)",
+    re.IGNORECASE,
+)
+_INLINE_RAW_HTML_PATTERN = re.compile(
+    r"<!--.*?-->|"
+    r"<(pre|code|script|style|textarea)\b[^>]*>.*?</\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
 
 # CommonMark Type 6 block-level HTML tags.
 # Note: <details> and <summary> are handled as Markdown container elements in
@@ -1193,10 +1203,96 @@ def default_render_summary(
   return "\n".join(lines) + "\n"
 
 
+def _segment_has_verify_command(text: str) -> bool:
+  """Returns True if `text` contains a verify command outside inline code."""
+  segments, _ = split_line_segments(text)
+  for is_code_span, segment_text in segments:
+    if is_code_span:
+      continue
+    cleaned = (
+        _INLINE_RAW_HTML_PATTERN.sub(" ", segment_text)
+        if "<" in segment_text
+        else segment_text
+    )
+    if _VERIFY_COMMAND_PATTERN.search(cleaned):
+      return True
+  return False
+
+
+def has_verify_command(comment_body: str) -> bool:
+  """Returns True if `comment_body` invokes verify outside code blocks.
+
+  Args:
+    comment_body: Raw Markdown comment body to inspect.
+
+  Returns:
+    True when `@codemender verify` appears in prose outside code fences,
+    inline code spans, and raw HTML blocks.
+  """
+  if not comment_body:
+    return False
+  active_fence_delimiter = ""
+  active_html_end_pattern: re.Pattern[str] | None = None
+  paragraph_lines: list[str] = []
+
+  def _flush_paragraph() -> bool:
+    if not paragraph_lines:
+      return False
+    paragraph = "\n".join(paragraph_lines)
+    paragraph_lines.clear()
+    return _segment_has_verify_command(paragraph)
+
+  normalized_text = comment_body.replace("\r\n", "\n").replace("\r", "\n")
+  for line in normalized_text.split("\n"):
+    prev_html_pattern = active_html_end_pattern
+    active_fence_delimiter, is_fence_line, active_html_end_pattern = (
+        update_fence_state(
+            line, active_fence_delimiter, active_html_end_pattern
+        )
+    )
+    if is_fence_line or active_fence_delimiter:
+      if _flush_paragraph():
+        return True
+      continue
+
+    is_raw_html = (
+        prev_html_pattern is not None
+        and prev_html_pattern.pattern != r"^\s*$"
+    ) or (
+        active_html_end_pattern is not None
+        and active_html_end_pattern.pattern != r"^\s*$"
+    )
+    if is_raw_html:
+      if _flush_paragraph():
+        return True
+      continue
+
+    if not line.strip():
+      if _flush_paragraph():
+        return True
+      continue
+
+    is_container_html = (
+        prev_html_pattern is not None or active_html_end_pattern is not None
+    )
+    if is_container_html:
+      if _flush_paragraph():
+        return True
+      if _segment_has_verify_command(line):
+        return True
+      continue
+
+    paragraph_lines.append(line)
+
+  return _flush_paragraph()
+
+
 def default_render_verify_reply(
     finding_id: str,
     status: VerifyReplyStatus,
     reason: str | None = None,
+    *,
+    retry_hint: str | None = None,
 ) -> str:
   """Default portable verification reply comment formatter (REQ-0007).
 
@@ -1205,6 +1301,8 @@ def default_render_verify_reply(
     status: `VerifyReplyStatus` aligned with `cm verify` wire tokens
       (`IN_PROGRESS`, `VERIFIED`, `DISMISSED`, `OPEN`, `CANCELLED`, `FAILED`).
     reason: Optional explanation or error detail (truncated and sanitized).
+    retry_hint: Optional custom retry instruction appended on `CANCELLED` and
+      `FAILED` replies instead of the default comment retry prompt.
 
   Returns:
     Human-readable Markdown reply message for the verification thread.
@@ -1248,16 +1346,22 @@ def default_render_verify_reply(
         f" refute finding {safe_fid}.{detail} Review the finding and proposed"
         " fix manually."
     )
+  effective_retry_hint = (
+      "You can retry verification by commenting again."
+      if retry_hint is None
+      else retry_hint.strip()
+  )
+  hint_suffix = f" {effective_retry_hint}" if effective_retry_hint else ""
   if resolved is VerifyReplyStatus.CANCELLED:
     detail = f" ({safe_reason})" if safe_reason else ""
     return (
         f"⚠️ **Verification cancelled** for finding {safe_fid}{detail}."
-        " You can retry verification by commenting again."
+        f"{hint_suffix}"
     )
   error_detail = safe_reason or "Unknown error"
   return (
       f"⚠️ **Verification failed** for finding {safe_fid}: {error_detail}."
-      " You can retry verification by commenting again."
+      f"{hint_suffix}"
   )
 
 

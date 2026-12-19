@@ -131,7 +131,7 @@ class Comment:
   """
 
   comment_id: str
-  url: str
+  url: str = ""
   finding_id: str | None = None
   outdated: bool = False
   kind: str = "suggestion"
@@ -144,6 +144,14 @@ class Comment:
 
 class RepoHostError(Exception):
   """Base exception for repository host operations."""
+
+  def __init__(
+      self,
+      *args: object,
+      status_code: int | None = None,
+  ) -> None:
+    super().__init__(*args)
+    self.status_code = status_code
 
 
 class RepoHostAuthError(RepoHostError):

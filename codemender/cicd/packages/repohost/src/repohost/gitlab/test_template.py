@@ -272,11 +272,12 @@ class TestCodemenderVerifyJob(unittest.TestCase):
     self.assertIs(verify["allow_failure"], True)
     self.assertIs(verify["interruptible"], True)
     self.assertEqual(verify["timeout"], "60 minutes")
-    self.assertEqual(
-        verify["needs"],
-        [{"job": "codemender-scan", "artifacts": False}],
-    )
+    self.assertEqual(verify["needs"], [])
     self.assertEqual(verify["dependencies"], [])
+    self.assertEqual(
+        verify["resource_group"],
+        "codemender-verify-$CI_MERGE_REQUEST_IID",
+    )
     self.assertEqual(
         verify["id_tokens"],
         {
@@ -295,10 +296,7 @@ class TestCodemenderVerifyJob(unittest.TestCase):
     )
     self.assertEqual(
         verify["script"],
-        [(
-            "/usr/local/bin/cm-gitlab verify --findings"
-            ' "${CODEMENDER_VERIFY_FINDING:-all}"'
-        )],
+        ["/usr/local/bin/cm-gitlab verify"],
     )
     self.assertEqual(
         verify["artifacts"],

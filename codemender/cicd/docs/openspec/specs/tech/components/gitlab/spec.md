@@ -34,7 +34,7 @@ sdd_extends: docs/openspec/specs/tech/components/repohost/spec.md
   - `cm-gitlab` CLI (`find`, `verify`), `docker/gitlab.Dockerfile`, and `templates/codemender.yml` (`REQ-0001`, `REQ-0004`, `REQ-0008.2`).
   - In-process WIF exchange of `GCP_OIDC_TOKEN` (`id_tokens:`) to impersonate `GCP_SERVICE_ACCOUNT` (`REQ-0005`).
   - Merged-results source-branch checkout (`CI_MERGE_REQUEST_SOURCE_BRANCH_SHA`), base-ancestry check, and `CI_SERVER_TLS_CA_FILE` trust (`REQ-0006.1`).
-  - Configurable `CODEMENDER_FAIL_ON_FINDINGS` exit-code merge gating (default `'true'`, or `'false'` for GitLab Ultimate `reports: sarif:` ingestion) (`REQ-0001`, `REQ-0007.1`).
+  - Configurable `CODEMENDER_FAIL_ON_FINDINGS` scan exit gating (default `'false'` for thread-resolution gating, `verify`, and SARIF ingestion; `'true'` fails the scan job) ([REQ-0001](#req-0001), [REQ-0007](#req-0007)).
   - Sticky MR note `CODEMENDER_GITLAB_TOKEN` authorship check, `/` and `@` neutralization, and 1,000,000-char limit (`REQ-0007.2`).
   - Manual `codemender-verify`, `suggestion:-N+0` MR diff discussions, and `🚫 Dismissed` sticky edits (`REQ-0008.3`, `REQ-0009`).
 
@@ -50,8 +50,8 @@ GitLab has no `local` backend (`backend`, `runner_image`, and `registry_token` a
 | `GCP_OIDC_TOKEN` | Ambient `ACTIONS_ID_TOKEN_REQUEST_*` | Required (`id_tokens:`) | Injected by `templates/codemender.yml` (REQ-0005, REQ-0008.2). |
 | `CODEMENDER_GITLAB_TOKEN` | `GITHUB_TOKEN` | Optional (`''`) | Reporter-role `api`-scoped token ([design Decision 4](design.md#decision-4)); scan and SARIF run without it, while MR notes are skipped and `verify` exits `1` if unset. |
 | `CODEMENDER_LOG_LEVEL` | `log_level` | `'info'` | Passed to `cm-runner` via `manifest.json`. |
-| `CODEMENDER_FAIL_ON_FINDINGS` | `fail_on_findings` | `'true'` | `'true'` exits `1` when un-dismissed findings remain; `'false'` exits `0` for SARIF ingestion (`REQ-0007.1`). |
-| `CODEMENDER_FIX_ENABLED`, `CODEMENDER_MAX_WORKERS`, `CODEMENDER_VERIFY_FINDING` | `fix`, `max_parallel_fixes`, `@codemender verify` | `'true'`, `'4'`, `''` | Controls parallel fixes, `verify` workers, and optional explicit `verify` override (else MR `@codemender verify` threads; `REQ-0008`-`REQ-0009`). |
+| `CODEMENDER_FAIL_ON_FINDINGS` | `fail_on_findings` | `'false'` | `'false'` exits `0` for GitLab's "All threads must be resolved" check, `verify`, and SARIF ingestion; `'true'` exits `1` when findings remain ([REQ-0007](#req-0007)). |
+| `CODEMENDER_FIX_ENABLED`, `CODEMENDER_MAX_WORKERS` | `fix`, `max_parallel_fixes` | `'true'`, `'4'` | Controls parallel fixes and `verify` workers ([REQ-0008](#req-0008), [REQ-0009](#req-0009)). |
 | `CODEMENDER_SCAN_ON_MR`, `GIT_DEPTH`, `HTTPS_PROXY` / `NO_PROXY` | Workflow `if:`, `fetch-depth`, runner proxy | `'true'`, `'0'`, unset | `'false'` skips jobs; `'0'` clones full history, exiting `1` if shallow history omits the head, base, or common ancestor (REQ-0006). |
 
 ### REQ-0002: Cloud Run-Only Sandbox Execution {#req-0002}
@@ -84,7 +84,7 @@ Implementing [Security and Trust Zones REQ-0004](../../systems/security-and-trus
 
 ### REQ-0006: Merged-Results Checkout, Bundle Hygiene & Custom CA {#req-0006}
 
-1. **Merged-results checkout, diff range & custom CA:** The source head MUST be `CI_MERGE_REQUEST_SOURCE_BRANCH_SHA` when set (else `CI_COMMIT_SHA`), and the base MUST be `CI_MERGE_REQUEST_DIFF_BASE_SHA` (falling back to the MR API `diff_refs.base_sha` when `CODEMENDER_GITLAB_TOKEN` or `CI_JOB_TOKEN` is set and exiting `1` if still unresolved, never `HEAD~1`). `cm-gitlab find` MUST reject fork MRs, verify common-ancestor commit history between `head` and `base` in the local clone (exiting `1` saying to raise `GIT_DEPTH` or set `0` if local history omits `head`, `base`, or a common ancestor), check out `head` with hooks disabled when GitLab Runner checked out a merged-results commit (`CI_COMMIT_SHA != head`) before building `shared/repo.bundle`, and honor `HTTPS_PROXY`/`NO_PROXY` and `CI_SERVER_TLS_CA_FILE` on GitLab API calls.
+1. **Merged-results checkout, diff range & custom CA:** The source head MUST be `CI_MERGE_REQUEST_SOURCE_BRANCH_SHA` when set (else `CI_COMMIT_SHA`), and the base MUST be `CI_MERGE_REQUEST_DIFF_BASE_SHA` (falling back to the MR API `diff_refs.base_sha` when `CODEMENDER_GITLAB_TOKEN` or `CI_JOB_TOKEN` is set and exiting `1` if still unresolved, never `HEAD~1`). `cm-gitlab find` MUST reject fork MRs, verify common-ancestor commit history between `head` and `base` in the local clone (exiting `1` saying to raise `GIT_DEPTH` or set `0` if local history omits `head`, `base`, or a common ancestor), check out `head` with hooks disabled when GitLab Runner checked out a merged-results commit (`CI_COMMIT_SHA != head`) before building `shared/repo.bundle`, and honor `HTTPS_PROXY`/`NO_PROXY` and `CI_SERVER_TLS_CA_FILE` on GitLab API calls. `cm-gitlab verify` MUST likewise honor `HTTPS_PROXY`/`NO_PROXY` and `CI_SERVER_TLS_CA_FILE` on GitLab API calls and check out `head` with hooks disabled on merged-results commits before reusing or rebuilding `shared/repo.bundle`.
 1. **Inherited snapshot & `git` hygiene:** Inheriting [Launcher REQ-0002](../launcher/spec.md#req-0002) and [RepoHost REQ-0001](../repohost/spec.md#req-0001) `shared/repo.bundle`, symlink, submodule, partial-clone, and scrubbed host `git` allowlist rules (never passing GitLab or OIDC tokens in any subprocess environment), `cm-gitlab` MUST exit `1` before uploading on symlinked or unparseable `.git` metadata, submodules, or partial clones.
 
 #### Scenario: Scanning a merged-results pipeline with git-bundle isolation
@@ -95,20 +95,20 @@ Implementing [Security and Trust Zones REQ-0004](../../systems/security-and-trus
 
 ### REQ-0007: Scan Exit Code, Merge Gating & Sticky MR Note {#req-0007}
 
-1. **Exit code & merge gating:** The scan job MUST stage the scan reports (SARIF and Markdown), per-finding reports, and non-empty fix patches as pipeline artifacts on a best-effort basis. Staging failures MUST be logged as warnings without changing the exit code. The scan job MUST exit `1` if scanning fails or produces no valid SARIF report (non-empty `runs`). When scanning succeeds, it MUST carry forward prior `DISMISSED` findings for the scanned commit before running fixes. Individual fix or merge request comment failures MUST NOT change the exit code. After fixing and commenting, the scan job MUST exit `1` when `CODEMENDER_FAIL_ON_FINDINGS` is `'true'` (default) and at least one un-dismissed finding remains. It MUST exit `0` when zero un-dismissed findings remain or when `CODEMENDER_FAIL_ON_FINDINGS` is `'false'`. Unlike GitHub Actions, a failed scan MUST NOT post or update the merge request note, and the GitLab integration MUST NOT set a commit status.
+1. **Exit code & merge gating:** The scan job MUST stage the scan reports (SARIF and Markdown), per-finding reports, and non-empty fix patches as pipeline artifacts on a best-effort basis. Staging failures MUST be logged as warnings without changing the exit code. The scan job MUST exit `1` if scanning fails or produces no valid SARIF report (non-empty `runs`). Individual fix or merge request comment failures MUST NOT change the exit code. After fixing and commenting, the scan job MUST exit `0` when zero findings remain or when `CODEMENDER_FAIL_ON_FINDINGS` is `'false'` (the default). When `CODEMENDER_FAIL_ON_FINDINGS` is `'true'` and at least one finding remains, the scan job MUST exit `1`. Unlike GitHub Actions, a failed scan MUST NOT post or update the merge request note, and the GitLab integration MUST NOT set a commit status.
 1. **Sticky MR note:** When `CODEMENDER_GITLAB_TOKEN` is set, `cm-gitlab find` MUST post or update `<!-- codemender-summary -->`, updating only a note authored by the token's own user, neutralizing `/` quick actions and `@` mentions outside code fences, and truncating at GitLab's 1,000,000-character limit on a line boundary with open fences or `<details>` closed. Note post failures MUST be logged without changing the exit code.
 
-#### Scenario: Failing on un-dismissed findings by default, passing after `verify` dismissal, and ignoring spoofed notes
+#### Scenario: Passing by default on findings, failing when opted in, and ignoring spoofed notes
 
-- **GIVEN** a human posted a note with `<!-- codemender-summary -->` and `CODEMENDER_FAIL_ON_FINDINGS` is `'true'`
+- **GIVEN** a human posted a note with `<!-- codemender-summary -->` and `CODEMENDER_FAIL_ON_FINDINGS` is unset (default `'false'`)
 - **WHEN** `find` exits non-zero after writing `report.sarif`, and on a later run succeeds with 1 finding containing `/label ~x` and `@all` in `report.md`
-- **THEN** the failed run MUST stage artifacts, post no MR note, and exit `1`; the succeeding run MUST post a new bot note with `/` and `@all` neutralized outside fences and exit `1` (or `0` when `CODEMENDER_FAIL_ON_FINDINGS="false"` or after `cm-gitlab verify` marks that finding `DISMISSED` on `<head_sha>`).
+- **THEN** the failed run MUST stage artifacts, post no MR note, and exit `1`; the succeeding run MUST post a new bot note with `/` and `@all` neutralized outside fences and exit `0` (or `1` when `CODEMENDER_FAIL_ON_FINDINGS="true"`).
 
 ### REQ-0008: Scan Prefix, Job Image & Template {#req-0008}
 
 1. **Deterministic scan prefix:** Each merge request and commit MUST map to one deterministic transit cache prefix scoped by project, merge request, and head commit ([design Decision 6](design.md#decision-6)), so retries and `verify` share the same cache location.
 1. **Job image & scan template:** The job image MUST provide the GitLab runner CLI and `git` without bundling the scanner binary. The GitLab CI template MUST define a digest-pinned scan job isolated from host-project defaults and prior job artifacts. The scan job MUST perform a fresh full-history clone with submodules disabled, enforce a 60-minute timeout, and request a GCP OIDC identity token for WIF authentication. It MUST export scan reports (including GitLab SARIF report ingestion), per-finding reports, and fix patches as developer-scoped artifacts on every run with a 7-day retention limit. It MUST run only in non-fork, non-merge-train merge request pipelines when `CODEMENDER_SCAN_ON_MR` is not `"false"`.
-1. **Manual verification job:** The GitLab CI template MUST also define a manual, non-blocking verification job with the same image, OIDC authentication, isolation, full-history clone, timeout, and pipeline rules. It MUST remain independent of the scan job's exit status so reviewers can run it even when findings fail the pipeline. It MUST export verification outputs as developer-scoped artifacts on every run with a 7-day retention limit. It MUST accept an optional `CODEMENDER_VERIFY_FINDING` variable (comma-separated finding IDs, ordinals, or `all`) and otherwise scan merge request threads for authorized `@codemender verify` replies.
+1. **Manual verification job:** The GitLab CI template MUST also define a manual, non-blocking verification job with the same image, OIDC authentication, isolation, full-history clone, timeout, and pipeline rules. It MUST remain independent of the scan job's exit status so reviewers can run it even when findings fail the pipeline. It MUST serialize concurrent runs per merge request so two runs cannot overlap on the same merge request. It MUST export verification outputs as developer-scoped artifacts on every run with a 7-day retention limit. It MUST invoke `cm-gitlab verify` to verify only findings requested on merge request threads ([REQ-0009](#req-0009)).
 
 #### Scenario: Reusing the repository bundle on retry
 
@@ -119,11 +119,49 @@ Implementing [Security and Trust Zones REQ-0004](../../systems/security-and-trus
 ### REQ-0009: `GitLabRepoHost` MR Diff Suggestions, Fallbacks & `verify` {#req-0009}
 
 Extending [RepoHost REQ-0003–REQ-0004, REQ-0009](../repohost/spec.md#req-0009):
-1. **Authorship, `suggestion:-N+0` & Fallbacks:** Only MR notes carrying `<!-- codemender-finding:<id> -->` authored by `CODEMENDER_GITLAB_TOKEN`'s user count as current (`position.head_sha == head_sha` or top-level MR note). Tier 1 suggestions MUST use ` ```suggestion:-N+0 ` on the last replaced line (`N = replaced_lines - 1`), falling back to an anchored patch discussion when `N > 100`. If GitLab rejects the diff position (`400`/`422`) or the line is outside the MR diff, the patch MUST be posted as a top-level MR discussion. Bodies MUST stay within 1,000,000 characters with `/` and `@` neutralized outside code fences.
-1. **Overlaps & `verify`:** `cm-gitlab find` MUST post overlapping-line replies on affected MR discussions. If `CODEMENDER_GITLAB_TOKEN` is unset, `cm-gitlab verify` MUST exit `1` and name the missing variable before starting Cloud Run. Unless `--findings` is passed, `verify` MUST scan merge request threads for authorized `@codemender verify` replies (per [RepoHost REQ-0008](../repohost/spec.md#req-0008)) without a completed verdict or active lock, exiting `0` right away if none match. For selected findings, `verify` MUST read prior scan outputs directly from the merge request's deterministic cache prefix (`REQ-0008.1`), stage verified SARIF outputs under `verified/`, reply on each finding's note, and update only `DISMISSED` sticky `Fix` cells to `🚫 Dismissed`.
+
+- **Authorship, `suggestion:-N+0` & Fallbacks:**
+  - Only MR notes carrying `<!-- codemender-finding:<id> -->` authored by `CODEMENDER_GITLAB_TOKEN`'s user count as current (`position.head_sha == head_sha` or top-level MR note).
+  - Tier 1 suggestions MUST use ` ```suggestion:-N+0 ` on the last replaced line (`N = replaced_lines - 1`), falling back to an anchored patch discussion when `N > 100`.
+  - If GitLab rejects the diff position (`400`/`422`) or the line is outside the MR diff, the patch MUST be posted as a top-level MR discussion.
+  - Bodies MUST stay within 1,000,000 characters with `/` and `@` neutralized outside code fences.
+- **Overlaps:** `cm-gitlab find` MUST post overlapping-line replies on affected MR discussions.
+- **Thread-Driven Manual `verify`:** Realizing [PR On-Demand Verify REQ-0001](../../../journeys/pr-on-demand-verify/spec.md#req-0001), [RepoHost REQ-0004](../repohost/spec.md#req-0004), [RepoHost REQ-0008](../repohost/spec.md#req-0008), and [RepoHost REQ-0010](../repohost/spec.md#req-0010):
+  - **Pre-Auth Validation and Authorization:**
+    - If `CODEMENDER_GITLAB_TOKEN` is unset, `cm-gitlab verify` MUST exit `1` naming that variable before exchanging Google Cloud credentials or starting Cloud Run.
+    - On fork merge requests, `cm-gitlab verify` MUST log a refusal and exit `0` before exchanging Google Cloud credentials or starting Cloud Run.
+    - `cm-gitlab verify` MUST select only current bot finding threads with at least one non-bot `@codemender verify` reply outside code fences and inline code spans.
+    - `cm-gitlab verify` MUST rely on GitLab's manual job permissions on non-fork merge requests for collaborator authorization and ignore bot-authored replies ([Security and Trust Zones REQ-0006](../../systems/security-and-trust-zones/spec.md#req-0006)).
+    - If no eligible threads need verification, `cm-gitlab verify` MUST exit `0` without exchanging Google Cloud credentials or starting Cloud Run.
+  - **Deduplication and Retries:**
+    - `cm-gitlab verify` MUST silently skip findings that already have a completed `VERIFIED`, `DISMISSED`, or `OPEN` verdict.
+    - When a prior run crashed before posting any bot reply, `cm-gitlab verify` MUST retry that finding on the next manual run without a new `@codemender verify` reply.
+    - When the bot posted a `failed` verification reply on a thread, `cm-gitlab verify` MUST ignore earlier `@codemender verify` replies on that thread until a newer non-bot `@codemender verify` reply is posted. Non-bot replies carrying verification tags MUST be ignored.
+  - **SARIF Hydration:**
+    - `cm-gitlab verify` MUST first fetch finding SARIF from the artifacts uploaded by `codemender-scan` per [RepoHost REQ-0010](../repohost/spec.md#req-0010).
+    - `cm-gitlab verify` MUST find the scan job with `CODEMENDER_GITLAB_TOKEN`, download the report with `CI_JOB_TOKEN`, and drop GitLab credentials on redirects to another host.
+    - When the scan job or artifact is missing, expired, unreadable, or denied, `cm-gitlab verify` MUST fall back to 1-result SARIF reconstruction from trusted bot notes.
+  - **Parallel Execution and Non-Blocking Verdicts:**
+    - `cm-gitlab verify` MUST run selected findings in parallel bounded by `CODEMENDER_MAX_WORKERS` and stage verified SARIF outputs under `verified/` on a best-effort basis.
+    - `cm-gitlab verify` MUST post a `VERIFIED`, `DISMISSED`, `OPEN`, or `FAILED` reply with a pipeline job log link on each finding thread.
+    - When a finding is `DISMISSED`, `cm-gitlab verify` MUST update that finding's sticky summary `Fix` cell to `🚫 Dismissed`; other verdicts MUST leave the cell unchanged.
+    - On batch transit, cancellation, or job-level timeout failure during execution, `cm-gitlab verify` MUST post a `FAILED` reply on unfinished findings when cleanup runs and exit `1` without blocking the merge request ([REQ-0008](#req-0008)); pre-run setup failures MUST exit `1` without posting replies.
+    - Verification MUST NOT alter pipeline exit-code gates or commit statuses, and MUST NOT auto-resolve merge request threads. Runs where every selected finding posts a `VERIFIED`, `DISMISSED`, or `OPEN` verdict MUST exit `0`, while individual worker, hydration, or reply-posting failures MUST exit `1`.
 
 #### Scenario: Falling back from a rejected suggestion and marking `🚫 Dismissed`
 
 - **GIVEN** GitLab rejects a `suggestion:-N+0` discussion with `422`, and `cm-gitlab verify` later yields `DISMISSED`
 - **WHEN** `cm-gitlab` publishes the fix and runs `verify`
 - **THEN** it MUST post the patch once as a top-level MR discussion and set the `DISMISSED` finding's sticky `Fix` cell to `🚫 Dismissed`.
+
+#### Scenario: Bot verify reply is ignored before WIF exchange
+
+- **GIVEN** a bot account replies `@codemender verify` on a bot finding thread
+- **WHEN** a developer runs the manual verification job
+- **THEN** the bot reply MUST be ignored, Google Cloud credentials MUST NOT be exchanged, and the job MUST exit `0`.
+
+#### Scenario: Authorized reply reconstructs expired SARIF, posts verdict, and exits 0
+
+- **GIVEN** a merge request with two bot findings where a `Developer` replied `@codemender verify` only on finding 1 and the scan artifacts have expired
+- **WHEN** the manual verification job runs and Cloud Run returns `DISMISSED` for finding 1
+- **THEN** verification MUST reconstruct finding 1's SARIF from bot notes, verify only finding 1, post the `DISMISSED` reply, mark finding 1 `🚫 Dismissed` in the sticky summary, and exit `0`.
