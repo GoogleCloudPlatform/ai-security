@@ -18,6 +18,7 @@
 
 """CodeMender repository hosting platform integrations (GitHub, GitLab)."""
 
+from artifactstore.testing import InMemoryArtifactStore
 from repohost.base import RepoHost
 from repohost.models import (
     ChangeContext,
@@ -36,7 +37,4 @@ from repohost.store import (
     ArtifactStoreError,
     ArtifactStoreRateLimitError,
 )
-from repohost.testing import (
-    InMemoryArtifactStore,
-    InMemoryRepoHost,
-)
+from repohost.testing import InMemoryRepoHost

@@ -30,6 +30,7 @@ from typing import Any, Optional
 import unittest
 from unittest.mock import MagicMock, patch
 
+from artifactstore.testing import InMemoryArtifactStore
 from codemender.cm import Finding
 from codemender.sarif import SarifDocument
 from launcher import validators
@@ -62,7 +63,7 @@ from repohost.test_workflow_helpers import (
     summary_cell,
 )
 from repohost import workflow as workflow_mod
-from repohost.testing import InMemoryArtifactStore, InMemoryRepoHost
+from repohost.testing import InMemoryRepoHost
 from repohost.workflow import (
     VerifyStatus,
     Workflow,

@@ -35,6 +35,7 @@ from typing import Any
 import unittest
 from unittest import mock
 
+from artifactstore import testing as artifactstore_testing
 from codemender.cm import Finding
 from launcher import base as launcher_base
 from launcher import cache as launcher_cache
@@ -768,7 +769,7 @@ class TestGitLabVerifyWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
     scan_cache = launcher_cache.LocalArtifactCache(root / "cache")
     host = _make_host()
     wrapped_host = mock.MagicMock(wraps=host)
-    artifact_store = repohost_testing.InMemoryArtifactStore(
+    artifact_store = artifactstore_testing.InMemoryArtifactStore(
         {
             "f_verified": helpers.single_finding_sarif("f_verified", "a.py"),
             "f_dismissed": helpers.single_finding_sarif("f_dismissed", "b.py"),
@@ -907,7 +908,7 @@ class TestGitLabVerifyWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
     fake_session.get.side_effect = _route_get
     fake_session.post.side_effect = _route_post
     host = gitlab_repo_host.GitLabRepoHost(env=env, session=fake_session)
-    artifact_store = repohost_testing.InMemoryArtifactStore(
+    artifact_store = artifactstore_testing.InMemoryArtifactStore(
         {
             "f_done": helpers.single_finding_sarif("f_done", "a.py"),
             "f_retry": helpers.single_finding_sarif("f_retry", "b.py"),
@@ -1005,7 +1006,7 @@ class TestGitLabVerifyWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
       workspace_dir.mkdir(parents=True)
       scan_cache = launcher_cache.LocalArtifactCache(case_root / "cache")
       host = _make_host()
-      artifact_store = repohost_testing.InMemoryArtifactStore(
+      artifact_store = artifactstore_testing.InMemoryArtifactStore(
           {}, default_change_id="19"
       )
       launcher = _VerifyStubLauncher(scan_cache, verify_outcomes=[])
@@ -1034,7 +1035,7 @@ class TestGitLabVerifyWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
       workspace_dir.mkdir(parents=True)
       scan_cache = launcher_cache.LocalArtifactCache(case_root / "cache")
       host = _make_host()
-      artifact_store = repohost_testing.InMemoryArtifactStore(
+      artifact_store = artifactstore_testing.InMemoryArtifactStore(
           {"f_open": helpers.single_finding_sarif("f_open", "a.py")},
           default_change_id="19",
       )
@@ -1074,7 +1075,7 @@ class TestGitLabVerifyWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
           host.reply_to_comment.side_effect = models.RepoHostError(
               "503 unavailable"
           )
-        artifact_store = repohost_testing.InMemoryArtifactStore(
+        artifact_store = artifactstore_testing.InMemoryArtifactStore(
             {
                 "f_1": helpers.single_finding_sarif("f_1", "a.py"),
                 "f_2": helpers.single_finding_sarif("f_2", "b.py"),

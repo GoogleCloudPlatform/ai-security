@@ -31,6 +31,7 @@ from typing import Any, Optional
 import unittest
 from unittest.mock import MagicMock, patch
 
+from artifactstore.testing import InMemoryArtifactStore
 from launcher.base import Launcher, LauncherError
 from repohost.formatting import (
     CELL_FAILED,
@@ -66,7 +67,7 @@ from repohost.test_workflow_helpers import (
     single_hunk_diff,
     summary_cell,
 )
-from repohost.testing import InMemoryArtifactStore, InMemoryRepoHost
+from repohost.testing import InMemoryRepoHost
 import repohost.workflow as workflow_mod
 from repohost.workflow import (
     FindStatus,
