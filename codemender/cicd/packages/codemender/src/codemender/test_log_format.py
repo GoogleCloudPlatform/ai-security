@@ -32,16 +32,21 @@ import unittest
 
 from codemender.log_format import CodeMenderFormatter
 from codemender.log_format import DEFAULT_LOG_LEVEL
+from codemender.log_format import ERROR_SOURCES
 from codemender.log_format import LOG_LEVELS
+from codemender.log_format import MAX_ERROR_SUMMARY_LENGTH
 from codemender.log_format import PACKAGE_LOGGERS
 from codemender.log_format import PackageScopedDebugFilter
 from codemender.log_format import align_truncated_tail
 from codemender.log_format import apply_log_level
 from codemender.log_format import configure_handler
+from codemender.log_format import extract_error_source
+from codemender.log_format import format_source_error
 from codemender.log_format import get_task_id
 from codemender.log_format import log_level_to_int
 from codemender.log_format import parse_log_level
 from codemender.log_format import restore_log_levels
+from codemender.log_format import sanitize_log_error
 from codemender.log_format import scoped_stderr_logging
 from codemender.log_format import snapshot_log_levels
 from codemender.log_format import task_log_context
@@ -615,6 +620,209 @@ class TestAlignTruncatedTail(unittest.TestCase):
     ):
       with self.subTest(raw=raw):
         self.assertEqual(align_truncated_tail(raw), raw)
+
+
+class TestErrorSourceAndLogSanitization(unittest.TestCase):
+  """Tests for `sanitize_log_error`, `format_source_error`, and `extract_error_source`."""
+
+  def test_exported_error_constants(self) -> None:
+    self.assertEqual(ERROR_SOURCES, ("cm", "runner", "timeout", "transit"))
+    self.assertEqual(MAX_ERROR_SUMMARY_LENGTH, 500)
+
+  def test_sanitize_log_error_handles_none_empty_and_whitespace(self) -> None:
+    for raw in (None, "", "   ", "\r\n\t\x0b\x0c", "\x00\x07\x1b\x7f"):
+      with self.subTest(raw=raw):
+        self.assertEqual(sanitize_log_error(raw), "")
+
+  def test_sanitize_log_error_strips_newlines_crs_and_control_chars(
+      self,
+  ) -> None:
+    raw = (
+        "  line1\r\nline2\n\tline3\u2028line4\u2029"
+        "line5\x00with\x07bell\x1b[31mred\x7fend  "
+    )
+    sanitized = sanitize_log_error(raw)
+    self.assertEqual(
+        sanitized, "line1 line2 line3 line4 line5withbell[31mredend"
+    )
+    self.assertNotIn("\n", sanitized)
+    self.assertNotIn("\r", sanitized)
+    self.assertTrue(
+        all(ord(ch) >= 0x20 and ord(ch) != 0x7F for ch in sanitized)
+    )
+
+  def test_sanitize_log_error_collapses_control_separated_spaces(self) -> None:
+    self.assertEqual(
+        sanitize_log_error("foo \x00 bar\x1b \x7f baz"), "foo bar baz"
+    )
+
+  def test_sanitize_log_error_neutralizes_ci_command_markers(self) -> None:
+    cases = (
+        ("::error::boom", ": :error: :boom"),
+        (":::triple:::", ": : :triple: : :"),
+        ("::::quad", ": : : :quad"),
+        ("##[error]ado command", "# #[error]ado command"),
+        ("###[warning]triple hash", "# # #[warning]triple hash"),
+        ("####[section]quad hash", "# # # #[section]quad hash"),
+        (
+            "prefix\n::add-mask::secret\r\n##[setvariable]x",
+            "prefix : :add-mask: :secret # #[setvariable]x",
+        ),
+        # Control-char evasion inside command delimiters must be caught.
+        (
+            ":\x00:error:\x07:spoof #\x1b#[error]spoof",
+            ": :error: :spoof # #[error]spoof",
+        ),
+        # Plain hashes not followed by `[` are preserved.
+        ("### heading ##123 #not-cmd", "### heading ##123 #not-cmd"),
+    )
+    for raw, expected in cases:
+      with self.subTest(raw=raw):
+        actual = sanitize_log_error(raw)
+        self.assertEqual(actual, expected)
+        self.assertNotIn("::", actual)
+        self.assertNotIn("##[", actual)
+        # Sanitization must be idempotent.
+        self.assertEqual(sanitize_log_error(actual), actual)
+
+  def test_sanitize_log_error_preserves_single_colons(self) -> None:
+    sample = (
+        "cm: fetch https://example.com:8443/api/v1 failed at"
+        " 2026-03-15T12:34:56Z (reason: exit 1)"
+    )
+    self.assertEqual(sanitize_log_error(sample), sample)
+
+  def test_sanitize_log_error_truncation_bounds(self) -> None:
+    exact = "a" * MAX_ERROR_SUMMARY_LENGTH
+    self.assertEqual(sanitize_log_error(exact), exact)
+
+    over = "a" * (MAX_ERROR_SUMMARY_LENGTH + 25)
+    trimmed = sanitize_log_error(over)
+    self.assertEqual(len(trimmed), MAX_ERROR_SUMMARY_LENGTH)
+    self.assertTrue(trimmed.endswith("..."))
+    self.assertEqual(trimmed, ("a" * (MAX_ERROR_SUMMARY_LENGTH - 3)) + "...")
+
+    # Custom max_length bounds, including trailing-space cleanup and small caps.
+    self.assertEqual(sanitize_log_error("abcdef", max_length=6), "abcdef")
+    self.assertEqual(sanitize_log_error("abcdefg", max_length=6), "abc...")
+    self.assertEqual(sanitize_log_error("hello world", max_length=9), "hello...")
+    self.assertEqual(sanitize_log_error("abcdef", max_length=4), "a...")
+    self.assertEqual(sanitize_log_error("abcdef", max_length=3), "abc")
+    self.assertEqual(sanitize_log_error("abcdef", max_length=1), "a")
+    self.assertEqual(sanitize_log_error("abcdef", max_length=0), "")
+    self.assertEqual(sanitize_log_error("abcdef", max_length=-5), "")
+
+    # Neutralization expansion must still respect max_length with zero `::`.
+    expanded = sanitize_log_error("::" * 20, max_length=15)
+    self.assertLessEqual(len(expanded), 15)
+    self.assertTrue(expanded.endswith("..."))
+    self.assertNotIn("::", expanded)
+
+  def test_format_source_error_validates_source(self) -> None:
+    for valid in ERROR_SOURCES:
+      with self.subTest(valid=valid):
+        formatted = format_source_error(valid, "something failed")
+        self.assertEqual(formatted, f"{valid}: something failed")
+        self.assertEqual(extract_error_source(formatted), valid)
+
+    for invalid in ("", "CM", "Timeout", "unknown", "cm:", " runner ", None, 42):
+      with self.subTest(invalid=invalid):
+        with self.assertRaisesRegex(
+            ValueError, "cm, runner, timeout, transit"
+        ):
+          format_source_error(invalid, "msg")  # type: ignore[arg-type]
+
+  def test_format_source_error_normalizes_multiline_controls_and_blank(
+      self,
+  ) -> None:
+    self.assertEqual(
+        format_source_error("cm", "  line1\r\nline2\t\x00\x1b\x7f line3  "),
+        "cm: line1 line2 line3",
+    )
+    for blank in ("", "   ", "\r\n\t", "\x00\x1f\x7f", "cm:", "cm:   \n\t"):
+      with self.subTest(blank=blank):
+        formatted = format_source_error("cm", blank)
+        self.assertTrue(formatted.startswith("cm: "))
+        self.assertGreater(len(formatted), len("cm: "))
+        self.assertEqual(extract_error_source(formatted), "cm")
+        self.assertEqual(format_source_error("cm", formatted), formatted)
+
+  def test_format_source_error_is_idempotent_and_avoids_double_prefix(
+      self,
+  ) -> None:
+    once = format_source_error("timeout", "worker timed out after 300s")
+    self.assertEqual(once, "timeout: worker timed out after 300s")
+    self.assertEqual(format_source_error("timeout", once), once)
+    self.assertEqual(
+        format_source_error("timeout", "  TIMEOUT:\n  worker timed out  "),
+        "timeout: worker timed out",
+    )
+    # Different source prefixes and non-delimited tokens (e.g. Docker tags)
+    # are preserved under the outer source tag.
+    self.assertEqual(
+        format_source_error("runner", "runner:latest pull failed"),
+        "runner: runner:latest pull failed",
+    )
+    self.assertEqual(
+        format_source_error("timeout", "runner: killed"),
+        "timeout: runner: killed",
+    )
+
+  def test_format_source_error_respects_max_length(self) -> None:
+    long_msg = "x" * (MAX_ERROR_SUMMARY_LENGTH + 50)
+    bounded = format_source_error("transit", long_msg)
+    self.assertEqual(len(bounded), MAX_ERROR_SUMMARY_LENGTH)
+    self.assertTrue(bounded.startswith("transit: "))
+    self.assertTrue(bounded.endswith("..."))
+    self.assertEqual(extract_error_source(bounded), "transit")
+
+    short = format_source_error("cm", "abcdefghijklmnop", max_length=12)
+    self.assertEqual(short, "cm: abcde...")
+    self.assertEqual(len(short), 12)
+    self.assertEqual(format_source_error("cm", "boom", max_length=3), "cm:")
+    self.assertEqual(format_source_error("cm", "boom", max_length=0), "")
+
+  def test_format_source_error_composes_with_sanitize_log_error(self) -> None:
+    tagged = format_source_error("cm", "bad ::error::\n##[error]x")
+    sanitized = sanitize_log_error(tagged)
+    self.assertEqual(sanitized, "cm: bad : :error: : # #[error]x")
+    self.assertEqual(extract_error_source(sanitized), "cm")
+
+  def test_extract_error_source_strict_prefix_matching(self) -> None:
+    for text, expected in (
+        ("cm: analysis failed", "cm"),
+        ("runner: unexpected crash", "runner"),
+        ("timeout: exceeded 600s", "timeout"),
+        ("transit: cache write failed", "transit"),
+        ("cm:", "cm"),
+        ("runner:   ", "runner"),
+        ("   \t\n timeout:\tdeadline exceeded", "timeout"),
+        ("CM: uppercase tag", "cm"),
+        ("Transit: mixed case", "transit"),
+        ("cm:\nnewline after colon", "cm"),
+    ):
+      with self.subTest(text=text):
+        self.assertEqual(extract_error_source(text), expected)
+
+    for non_match in (
+        None,
+        "",
+        "   ",
+        "cm",
+        "cm:no-space",
+        "cm:: double colon",
+        "runner:latest image",
+        "cms: unknown prefix",
+        "timeout_error: unknown prefix",
+        "unknown: not canonical",
+        "find-diff failed: cm: mid-string",
+        "prefix runner: mid-string",
+        "https://example.com:8443",
+        "\x00cm: hidden control prefix",
+        123,
+    ):
+      with self.subTest(non_match=non_match):
+        self.assertIsNone(extract_error_source(non_match))  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

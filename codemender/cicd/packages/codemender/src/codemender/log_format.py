@@ -14,7 +14,7 @@
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
-"""Shared plain-text UTC logging, level parsing, and tail alignment.
+"""Shared plain-text UTC logging, level parsing, tail alignment, and error sanitization.
 
 Kept strictly on the Python standard library so lightweight entrypoints such as
 `cm-runner version` never pull in third-party packages like PyYAML.
@@ -28,6 +28,7 @@ import contextvars
 from datetime import datetime
 from datetime import timezone
 import logging
+import re
 import sys
 from typing import TypeVar
 
@@ -38,6 +39,17 @@ PACKAGE_LOGGERS: tuple[str, ...] = (
     "launcher",
     "repohost",
     "artifactstore",
+)
+ERROR_SOURCES: tuple[str, ...] = ("cm", "runner", "timeout", "transit")
+MAX_ERROR_SUMMARY_LENGTH: int = 500
+
+_DEFAULT_ERROR_FALLBACK = "unknown error"
+_WHITESPACE_RUN_RE = re.compile(r"\s+")
+_COLON_RUN_RE = re.compile(r":{2,}")
+_HASH_BRACKET_RE = re.compile(r"#{2,}\[")
+_ERROR_SOURCE_PREFIX_RE = re.compile(
+    rf"^({'|'.join(re.escape(src) for src in ERROR_SOURCES)}):(?:\s|\Z)",
+    re.IGNORECASE,
 )
 
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -289,3 +301,120 @@ def scoped_stderr_logging(
     root.removeHandler(handler)
     handler.close()
     restore_log_levels(snapshot)
+
+
+def _collapse_single_line(text: str | None) -> str:
+  """Collapses whitespace runs to single spaces and strips ASCII controls."""
+  if not isinstance(text, str) or not text:
+    return ""
+  # Collapse whitespace (including \r, \n, \t, \v, \f, and Unicode line
+  # separators) before stripping remaining ASCII control characters so
+  # newline-separated tokens stay separated and control-char evasion inside
+  # `::` or `##[` is exposed prior to neutralization.
+  collapsed = _WHITESPACE_RUN_RE.sub(" ", text)
+  cleaned = "".join(
+      ch for ch in collapsed if ord(ch) >= 0x20 and ord(ch) != 0x7F
+  )
+  return _WHITESPACE_RUN_RE.sub(" ", cleaned).strip()
+
+
+def _truncate_error(text: str, max_length: int) -> str:
+  """Truncates `text` to `max_length` characters, appending `...` if trimmed."""
+  if max_length <= 0:
+    return ""
+  if len(text) <= max_length:
+    return text
+  if max_length <= 3:
+    return text[:max_length]
+  return text[: max_length - 3].rstrip() + "..."
+
+
+def sanitize_log_error(
+    text: str | None,
+    *,
+    max_length: int = MAX_ERROR_SUMMARY_LENGTH,
+) -> str:
+  """Sanitizes an error message into a single CI-safe log line.
+
+  Collapses `\\r`, `\\n`, and runs of whitespace to single spaces, strips ASCII
+  control characters (`ord(c) < 0x20` or `ord(c) == 0x7f`), neutralizes CI
+  workflow-command markers (`::` runs and `##[` runs) without altering single
+  colons in source prefixes, URLs, or UTC timestamps, and truncates cleanly to
+  `max_length`.
+
+  Args:
+    text: Raw error text, or `None`.
+    max_length: Maximum character length of the returned string.
+
+  Returns:
+    A single-line sanitized string bounded to `max_length` characters, or `""`
+    when `text` is `None`, blank, or `max_length <= 0`.
+  """
+  single_line = _collapse_single_line(text)
+  if not single_line:
+    return ""
+  neutralized = _COLON_RUN_RE.sub(
+      lambda match: " ".join(match.group(0)), single_line
+  )
+  neutralized = _HASH_BRACKET_RE.sub(
+      lambda match: " ".join(match.group(0)[:-1]) + "[", neutralized
+  )
+  return _truncate_error(neutralized, max_length)
+
+
+def format_source_error(
+    source: str,
+    message: str,
+    *,
+    max_length: int = MAX_ERROR_SUMMARY_LENGTH,
+) -> str:
+  """Formats a canonical single-line `<source>: <summary>` error string.
+
+  Args:
+    source: Canonical error source; must be a member of `ERROR_SOURCES`.
+    message: Runner-authored error detail to normalize into a single line.
+    max_length: Maximum character length of the returned string.
+
+  Returns:
+    A single-line `<source>: <message>` string bounded to `max_length`
+    characters, avoiding double-prefixing when `message` already starts with
+    `<source>:` and substituting a non-empty fallback when `message` is blank.
+
+  Raises:
+    ValueError: If `source` is not in `ERROR_SOURCES`.
+  """
+  if not isinstance(source, str) or source not in ERROR_SOURCES:
+    raise ValueError(
+        f"Invalid error source {source!r}; expected one of:"
+        f" {', '.join(ERROR_SOURCES)}."
+    )
+  body = _collapse_single_line(message)
+  prefix = f"{source}:"
+  if body.lower().startswith(prefix) and (
+      len(body) == len(prefix) or body[len(prefix)].isspace()
+  ):
+    body = body[len(prefix) :].lstrip()
+  if not body:
+    body = _DEFAULT_ERROR_FALLBACK
+  return _truncate_error(f"{source}: {body}", max_length)
+
+
+def extract_error_source(text: str | None) -> str | None:
+  """Extracts a canonical leading `<source>:` prefix from `text`, if present.
+
+  Checks strictly whether `(text or "").lstrip()` begins with `<source>:`
+  followed by whitespace or end-of-string for `source in ERROR_SOURCES`.
+
+  Args:
+    text: Candidate error string, or `None`.
+
+  Returns:
+    Canonical lowercase error source (`"cm"`, `"runner"`, `"timeout"`, or
+    `"transit"`), or `None` if no valid leading source prefix is present.
+  """
+  if not isinstance(text, str) or not text:
+    return None
+  match = _ERROR_SOURCE_PREFIX_RE.match(text.lstrip())
+  if match is None:
+    return None
+  return match.group(1).lower()
