@@ -23,12 +23,13 @@
 
 from collections.abc import Sequence
 import hashlib
+import io
 import json
 from pathlib import Path
 import tempfile
 from typing import Any, Optional
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from artifactstore.testing import InMemoryArtifactStore
 from codemender.cm import Finding
@@ -832,9 +833,10 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     ]
     for source, expected_clause in cases:
       with self.subTest(source=source):
-        err = LauncherError("raw internal detail\nTraceback\n::error::bad")
-        if source is not None:
-          err.error_source = source  # type: ignore[attr-defined]
+        err = LauncherError(
+            "raw internal detail\nTraceback\n::error::bad",
+            error_source=source,
+        )
         seen_reasons: list[str | None] = []
 
         def _custom_reply(fid, status, reason=None):
@@ -1361,6 +1363,85 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     self.assertEqual(outcome3.status, VerifyStatus.ERROR)
     self.assertIn("worker crash", outcome3.error or "")
     self.assertEqual(raw_host3.emitted_outputs.get("dismissed"), "false")
+
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0005
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
+  def test_real_launcher_verify_failures_flow_to_templated_replies(
+      self,
+  ) -> None:
+    store = self.make_store()
+    cases = [
+        (
+            "dispatch-timeout",
+            "verification timed out",
+            "timeout: Worker dispatch timed out: worker hung : :error: :inject",
+            lambda task_id, cache: (_ for _ in ()).throw(
+                TimeoutError("worker hung\n::error::inject")
+            ),
+        ),
+        (
+            "cm-exit3-receipt",
+            "CodeMender verification encountered an error",
+            "cm: verifier crashed # #[error]bad",
+            lambda task_id, cache: (
+                cache.put_receipt(
+                    task_id,
+                    ExecutionReceipt(
+                        status="FAILURE",
+                        exit_code=3,
+                        command="verify",
+                        task_id=task_id,
+                        started_at="2026-01-01T00:00:00Z",
+                        completed_at="2026-01-01T00:00:01Z",
+                        duration_seconds=1.0,
+                        finding_count=0,
+                        error="cm: verifier crashed\n##[error]bad",
+                    ),
+                ),
+                3,
+            )[-1],
+        ),
+    ]
+    for label, expected_clause, expected_err, dispatch_fn in cases:
+      with self.subTest(case=label):
+        cache = LocalArtifactCache(Path(self.temp_dir.name) / f"cache_{label}")
+
+        class _FailingVerifyLauncher(Launcher):
+
+          def ensure_repo_snapshot(
+              self, repo_dir: Path | str, base_ref: str | None = None
+          ) -> None:
+            del repo_dir, base_ref
+
+          def _dispatch_worker(
+              self, task_id: str, timeout_seconds: Optional[int] = None
+          ) -> int:
+            del timeout_seconds
+            return dispatch_fn(task_id, self.cache)
+
+        host = InMemoryRepoHost(change_context=self.change_ctx)
+        wf = Workflow(
+            host,
+            _FailingVerifyLauncher(cache=cache),
+            self.config,
+            artifact_store=store,
+        )
+        with patch("sys.stderr", new_callable=io.StringIO):
+          outcome = wf.run_verify(
+              "c100", "finding_001", verify_reply_id="lock-1"
+          )
+
+        self.assertEqual(outcome.status, VerifyStatus.ERROR)
+        self.assertEqual(outcome.error, expected_err)
+        self.assertNotIn("\n", outcome.error or "")
+        final_reply = host.replies[-1][1]
+        self.assertIn(expected_clause, final_reply)
+        self.assertNotIn("worker hung", final_reply)
+        self.assertNotIn("verifier crashed", final_reply)
+        self.assertNotIn("::error::", final_reply)
+        self.assertNotIn("##[error]", final_reply)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,8 @@
 
 """Unit tests for Workflow.run_find reconciliation, isolation, and Tier 1/2."""
 
+import io
+import json
 from pathlib import Path
 import signal
 import sys
@@ -28,8 +30,8 @@ import types
 import unittest
 from unittest.mock import MagicMock, patch
 
-from launcher.base import LauncherError
-from launcher.cache import LocalArtifactCache, ScanMetadata
+from launcher.base import Launcher, LauncherError
+from launcher.cache import CacheTransientError, LocalArtifactCache, ScanMetadata
 from repohost import export as export_mod
 from repohost import workflow as wf_mod
 from repohost.formatting import (
@@ -849,11 +851,6 @@ class TestWorkflowFindDeliveryOverlapAndGates(WorkflowCaseBase):
     ])
     self.launcher.find.return_value = make_find_outcome(sarif, ("finding-001",))
 
-    def _sourced_error(message: str, source: str) -> LauncherError:
-      err = LauncherError(message)
-      err.error_source = source  # type: ignore[attr-defined]
-      return err
-
     for label, exc, expected_desc, expected_outcome_fragment in (
         (
             "launcher-error-generic",
@@ -863,7 +860,9 @@ class TestWorkflowFindDeliveryOverlapAndGates(WorkflowCaseBase):
         ),
         (
             "launcher-error-timeout",
-            _sourced_error("find-diff failed: raw detail", "timeout"),
+            LauncherError(
+                "find-diff failed: raw detail", error_source="timeout"
+            ),
             "CodeMender: Scan timed out (see CI logs)",
             "find-diff failed: raw detail",
         ),
@@ -875,7 +874,7 @@ class TestWorkflowFindDeliveryOverlapAndGates(WorkflowCaseBase):
         ),
         (
             "launcher-error-transit",
-            _sourced_error("GCS 503", "transit"),
+            LauncherError("GCS 503", error_source="transit"),
             "CodeMender: Scan failed during artifact transit (see CI logs)",
             "GCS 503",
         ),
@@ -915,8 +914,9 @@ class TestWorkflowFindDeliveryOverlapAndGates(WorkflowCaseBase):
         {"path": "src/app.py", "line": 10, "fingerprint": "fp_abort"}
     ])
     self.launcher.find.return_value = make_find_outcome(sarif, ("finding-001",))
-    err = LauncherError("raw\ntraceback\n::error::injected")
-    err.error_source = "timeout"  # type: ignore[attr-defined]
+    err = LauncherError(
+        "raw\ntraceback\n::error::injected", error_source="timeout"
+    )
     expected_summary_err = format_summary_error(None, source="timeout")
 
     gha_renderer = gha_runner._build_summary_renderer({
@@ -1091,6 +1091,210 @@ class TestSharedWorkflowCompositionHelpers(unittest.TestCase):
     self.assertEqual(signal.getsignal(signal.SIGTERM), prev)
     with self.assertRaises(TypeError):
       wf_mod.stop_on_signal(object())  # type: ignore[call-arg]
+
+
+class _RealLayer1Launcher(Launcher):
+  """Concrete Launcher exercising base.py find()/fix()/run_worker() paths."""
+
+  def __init__(self, cache: LocalArtifactCache, dispatch_fn) -> None:
+    super().__init__(cache=cache)
+    self._dispatch_fn = dispatch_fn
+
+  def ensure_repo_snapshot(
+      self, repo_dir: Path | str, base_ref: str | None = None
+  ) -> None:
+    del repo_dir, base_ref
+
+  def _dispatch_worker(
+      self, task_id: str, timeout_seconds: int | None = None
+  ) -> int:
+    del timeout_seconds
+    return self._dispatch_fn(task_id, self.cache)
+
+
+class TestLauncherWorkflowCrossPackageIntegration(unittest.TestCase):
+  """Cross-package integration across codemender, launcher, and repohost."""
+
+  def setUp(self) -> None:
+    self.temp_dir = tempfile.TemporaryDirectory()
+    self.root = Path(self.temp_dir.name)
+    self.workspace = self.root / "repo"
+    self.workspace.mkdir()
+    self.change_ctx = make_change_context(change_id="99")
+    self.config = WorkflowConfig(workspace_dir=self.workspace)
+
+  def tearDown(self) -> None:
+    self.temp_dir.cleanup()
+
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0003
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
+  def test_real_launcher_find_failure_flows_error_source_without_runner_log(
+      self,
+  ) -> None:
+    secret_log = (
+        "SECRET_RAW_RUNNER_LOG_LINE\nTraceback (most recent call last):\n"
+    )
+    cases = [
+        (
+            "cm-receipt-error",
+            "CodeMender: Scan failed during analysis (see CI logs)",
+            "cm: analysis crashed : :error: :inject",
+            lambda task_id, cache: (
+                cache.put_bytes(
+                    f"tasks/{task_id}/output/runner.log",
+                    secret_log.encode("utf-8"),
+                ),
+                cache.put_receipt(
+                    task_id,
+                    make_receipt(
+                        status="FAILURE",
+                        exit_code=3,
+                        command="find-diff",
+                        task_id=task_id,
+                        error="cm: analysis crashed\n::error::inject",
+                    ),
+                ),
+                3,
+            )[-1],
+        ),
+        (
+            "dispatch-timeout-fallback",
+            "CodeMender: Scan timed out (see CI logs)",
+            "timeout: Worker dispatch timed out: deadline # #[error]x",
+            lambda task_id, cache: (_ for _ in ()).throw(
+                TimeoutError("deadline\n##[error]x")
+            ),
+        ),
+    ]
+    for label, expected_gate_desc, expected_err_fragment, dispatch_fn in cases:
+      with self.subTest(case=label):
+        cache = LocalArtifactCache(self.root / f"cache_{label}")
+        launcher = _RealLayer1Launcher(cache, dispatch_fn)
+        host = InMemoryRepoHost(change_context=self.change_ctx)
+        wf = Workflow(host, launcher, self.config)
+        with (
+            patch(
+                "launcher.base._resolve_head_sha",
+                return_value=self.change_ctx.head_sha,
+            ),
+            patch("sys.stderr", new_callable=io.StringIO),
+        ):
+          outcome = wf.run_find()
+        self.assertEqual(outcome.status, FindStatus.ERROR)
+        self.assertEqual(
+            host.latest_security_gate.state, SecurityGateState.ERROR
+        )
+        self.assertEqual(
+            host.latest_security_gate.description, expected_gate_desc
+        )
+        self.assertIn(expected_err_fragment, outcome.error or "")
+        self.assertNotIn("SECRET_RAW_RUNNER_LOG_LINE", outcome.error or "")
+        self.assertNotIn("\n", outcome.error or "")
+
+        out_dir = self.root / f"out_{label}"
+        wf.export_artifacts(out_dir)
+        summary = json.loads(
+            (out_dir / "cm-logs/summary.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(summary["status"], "ERROR")
+        self.assertIn(expected_err_fragment, summary["error"])
+        self.assertNotIn("SECRET_RAW_RUNNER_LOG_LINE", summary["error"])
+
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0004
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0006
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0003
+  def test_real_launcher_fix_exit3_and_transit_fallback_flow_to_summary(
+      self,
+  ) -> None:
+    sarif = make_sarif([
+        {"path": "src/a.py", "line": 10, "fingerprint": "fp_clean_nofix"},
+        {"path": "src/b.py", "line": 20, "fingerprint": "fp_cm_exit3"},
+        {"path": "src/c.py", "line": 30, "fingerprint": "fp_transit_fail"},
+    ])
+    cache = LocalArtifactCache(self.root / "cache_fix_matrix")
+
+    def _dispatch(task_id: str, target_cache: LocalArtifactCache) -> int:
+      if task_id == "find":
+        target_cache.put_bytes(
+            "tasks/find/output/report.sarif",
+            json.dumps(sarif).encode("utf-8"),
+        )
+        target_cache.put_receipt(
+            task_id,
+            make_receipt(
+                status="SUCCESS",
+                exit_code=0,
+                command="find-diff",
+                task_id=task_id,
+            ),
+        )
+        return 0
+      target_cache.put_bytes(
+          f"tasks/{task_id}/output/runner.log",
+          f"log-marker-{task_id}\n".encode("utf-8"),
+      )
+      if task_id == "fix-finding-001":
+        target_cache.put_receipt(
+            task_id,
+            make_receipt(
+                status="FAILURE",
+                exit_code=3,
+                command="fix",
+                task_id=task_id,
+                error=None,
+            ),
+        )
+        return 3
+      if task_id == "fix-finding-002":
+        target_cache.put_receipt(
+            task_id,
+            make_receipt(
+                status="FAILURE",
+                exit_code=3,
+                command="fix",
+                task_id=task_id,
+                error="cm: contradictory FIXED with empty diff",
+            ),
+        )
+        return 3
+      return 3
+
+    orig_get_receipt = cache.get_receipt
+
+    def _get_receipt_with_transit_error(task_id: str):
+      if task_id == "fix-finding-003":
+        raise CacheTransientError("GCS 503 reading receipt")
+      return orig_get_receipt(task_id)
+
+    launcher = _RealLayer1Launcher(cache, _dispatch)
+    host = InMemoryRepoHost(change_context=self.change_ctx)
+    stderr_buf = io.StringIO()
+    with (
+        patch.object(
+            cache, "get_receipt", side_effect=_get_receipt_with_transit_error
+        ),
+        patch(
+            "launcher.base._resolve_head_sha",
+            return_value=self.change_ctx.head_sha,
+        ),
+        patch("sys.stderr", stderr_buf),
+    ):
+      outcome = Workflow(host, launcher, self.config).run_find()
+
+    self.assertEqual(outcome.status, FindStatus.ACTIONABLE)
+    summary = host.current_summary or ""
+    self.assertEqual(summary_cell(summary, "fp_clean_nofix"), CELL_NO_FIX)
+    self.assertEqual(summary_cell(summary, "fp_cm_exit3"), CELL_FAILED)
+    self.assertEqual(summary_cell(summary, "fp_transit_fail"), CELL_FAILED)
+    spilled = stderr_buf.getvalue()
+    self.assertNotIn("log-marker-fix-finding-001", spilled)
+    self.assertIn("log-marker-fix-finding-002", spilled)
+    self.assertIn("log-marker-fix-finding-003", spilled)
+    rec3 = orig_get_receipt("fix-finding-003")
+    self.assertTrue((rec3.error or "").startswith("transit: "))
 
 
 if __name__ == "__main__":
