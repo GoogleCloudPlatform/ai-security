@@ -77,20 +77,19 @@ Request or a GitLab Merge Request. The primary personas are:
 
 ### REQ-0002: Immediate In-Review Acknowledgment {#req-0002}
 
-1. Immediately upon passing pre-flight validation and concurrency checks—and
-   before provisioning isolated verification environments, pulling container
-   images, or running dynamic exploitability analysis—the system MUST post
-   visible in-review feedback acknowledging the user's request and indicating
-   that verification is in progress in the finding's review thread.
+1. Once an authorized request passes pre-flight checks, the requester MUST see
+   visible confirmation that verification is running before sandbox execution
+   begins. Each host integration delivers that feedback either through an
+   in-thread progress reply or through its live CI job status.
 
 #### Scenario: Requester sees immediate in-progress acknowledgment before sandbox provisioning
 
 - **GIVEN** an authorized on-demand verification request on a valid finding
   thread that passes concurrency checks
 - **WHEN** pre-flight validation completes
-- **THEN** the finding's review thread MUST display an immediate in-progress
-  acknowledgment before cloud credential exchange, image pulling, or dynamic
-  verification execution begins.
+- **THEN** the system MUST surface immediate in-progress confirmation in the
+  review thread or live CI job status before cloud credential exchange, image
+  pulling, or dynamic verification begins.
 
 ### REQ-0003: Actionable Verification Verdict, Non-Blocking Execution & Concurrency Protection {#req-0003}
 
@@ -115,22 +114,18 @@ Request or a GitLab Merge Request. The primary personas are:
 2. **Non-Blocking Execution Contract**: An `Inconclusive` or `Failed`
    verification outcome MUST NOT cause the pull request's CI check to fail.
 3. **Per-Finding Deduplication & Pull Request Concurrency Protection**:
-   - **Active verification deduplication**: While verification is actively
-     running for a finding, duplicate verification requests for that same
-     finding MUST be ignored without starting a redundant verification run.
-   - **Completed verification reuse**: If a finding has already been verified to
-     a completed verdict (`Verified`, `Dismissed`, or `Inconclusive`), a
-     subsequent verification request MUST direct the user to the existing
-     verdict in the review thread without re-running dynamic verification.
-   - **Retry after failure or expired state**: If a prior verification attempt
-     failed, was cancelled, or exceeded the active-run expiration window after
-     an unexpected runner termination, the system MUST release the active state
-     and allow a new verification request to proceed.
-   - **Per-pull-request concurrency bound**: When the maximum number of
-     concurrent active verifications on a pull request has been reached, any
-     additional verification request MUST inform the user in the review thread
-     that the concurrency limit is currently reached and advise them to retry
-     once an active verification finishes.
+   - **Active verification deduplication**: While verification is running for a
+     finding, the system MUST prevent duplicate concurrent runs for that
+     finding.
+   - **Completed verification reuse**: When a finding already has a completed
+     verdict, the system MUST NOT re-run dynamic verification. Each host
+     integration MAY either link to the existing verdict or skip the finding
+     silently.
+   - **Retry after failure or expired state**: When a prior verification
+     attempt failed, was cancelled, or expired after a runner crash, the
+     system MUST allow a later run to retry that finding.
+   - **Per-pull-request concurrency bound**: The system MUST bound concurrent
+     verification work per pull request so bursts cannot exhaust CI compute.
 
 #### Scenario: Refuted finding reports Dismissed verdict in the review thread and updates the summary
 
@@ -162,7 +157,6 @@ Request or a GitLab Merge Request. The primary personas are:
   its maximum concurrent active verifications
 - **WHEN** an authorized collaborator requests verification on Finding A,
   Finding B, or an additional unverified Finding C
-- **THEN** the system MUST ignore the duplicate request on Finding A without
-  starting a second run, reply on Finding B linking to the existing verdict
-  without re-running verification, and reply on Finding C that the concurrent
-  verification limit is reached and to retry once an active run finishes.
+- **THEN** the system MUST prevent a second active run on Finding A, MUST NOT
+  re-run verification on Finding B, and MUST bound execution of Finding C
+  within the pull request's concurrency limit.

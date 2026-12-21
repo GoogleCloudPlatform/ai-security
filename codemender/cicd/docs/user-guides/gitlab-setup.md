@@ -65,7 +65,7 @@ If you prefer to enter those variables in GitLab by hand, run `terraform output 
 
 ### 2.2 Add the Bot Token in GitLab
 
-Add `CODEMENDER_GITLAB_TOKEN` directly in the GitLab UI so runtime credentials stay out of Terraform state. This token is optional if you only want job logs and SARIF reports. It is required for merge request comments and fix suggestions, because GitLab's default job token cannot post MR notes.
+Add `CODEMENDER_GITLAB_TOKEN` directly in the GitLab UI so runtime credentials stay out of Terraform state. This token is optional if you only want job logs and SARIF reports. It is required for merge request comments, fix suggestions, and on-demand verification, because GitLab's default job token cannot post MR notes.
 
 Under **Settings -> CI/CD -> Variables** at your target group or project level, create the variable:
 
@@ -140,7 +140,7 @@ include:
 ### How Scans Run and Gate Merges
 
 - **Triggers:** Scans run automatically on merge request pipelines (including Merged Results pipelines). CodeMender skips fork MRs for security; merge train pipelines are not supported.
-- **Merge gating:** CodeMender fails the scan job when actionable findings remain. Pair this with GitLab's **Pipelines must succeed** setting on Free, Premium, and Ultimate tiers. Set `CODEMENDER_FAIL_ON_FINDINGS` to `"false"` for non-blocking reports or GitLab Ultimate SARIF ingestion.
+- **Merge gating:** `CODEMENDER_FAIL_ON_FINDINGS` defaults to `false`, so `codemender-scan` exits `0` when findings are reported. This pairs with GitLab's **All threads must be resolved** merge check (Free, Premium, and Ultimate) or GitLab Ultimate SARIF approval policies, while keeping pipelines green so reviewers can run verification and resolve dismissed threads. Teams that prefer strict pipeline failure on findings can set `CODEMENDER_FAIL_ON_FINDINGS` to `"true"` and enable **Pipelines must succeed**.
 - **Self-managed and proxies:** The runner honors self-managed GitLab TLS certificates and standard `HTTPS_PROXY` and `NO_PROXY` proxy settings.
 
 ## Step 4: Customize Fixes, Telemetry, and Troubleshooting
@@ -163,6 +163,7 @@ The summary note's `Fix` column shows the state of each finding:
 | `📎 Patch` | Posted a unified diff patch comment on the MR. |
 | `❌ No fix` | Could not generate a verified patch; does not fail the job alone. |
 | `⚠️ Failed` | Fix job failed or timed out; does not fail the job alone. |
+| `🚫 Dismissed` | On-demand verification checked the finding on the current MR commit and dismissed it as non-exploitable or a false positive, so reviewers can resolve the thread. |
 
 ### Repository Config (`.codemender/`)
 
@@ -178,7 +179,16 @@ scan:
 
 ### On-Demand Verification
 
-The CI template includes a manual `codemender-verify` job, but on-demand verification is not available on GitLab in this release. Triggering it exits with an error even when `CODEMENDER_GITLAB_TOKEN` is set, so review findings in the MR summary note or job artifacts instead.
+Reviewers can re-check specific findings on the current merge request commit using the manual `codemender-verify` job:
+
+1. Reply `@codemender verify` on one or more bot finding threads in the merge request.
+2. Click **Play** (or **Retry**) on the manual `codemender-verify` job in the MR pipeline.
+3. Wait for the bot reply (`VERIFIED`, `DISMISSED`, `OPEN`, or `FAILED` with a pipeline job log link) on each thread. Once a finding is `DISMISSED`, CodeMender updates its `Fix` cell in the summary note to `🚫 Dismissed`, and you can manually resolve the thread.
+
+Keep these rules in mind when running verification:
+
+- **Token and permissions:** `CODEMENDER_GITLAB_TOKEN` is required. GitLab's manual job permissions control who can run `codemender-verify`; bot-authored `@codemender verify` replies are ignored.
+- **Skipped and retried findings:** Fork merge requests are skipped. Findings that already have a completed `VERIFIED`, `DISMISSED`, or `OPEN` verdict are skipped silently. If verification posts a `FAILED` reply, the manual job finishes with a non-blocking warning in the pipeline view; post a new `@codemender verify` reply and re-run `codemender-verify` to try again. If a run crashes before posting a reply, clicking **Retry** retries it automatically.
 
 ### Telemetry
 
@@ -208,9 +218,9 @@ Future `terraform apply` runs reset this override on the Cloud Run Job, so rerun
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `CODEMENDER_GITLAB_TOKEN` | `""` | Reporter `api` token for MR notes and fixes |
+| `CODEMENDER_GITLAB_TOKEN` | `""` | Reporter `api` token for MR notes, fixes, and verification |
 | `CODEMENDER_LOG_LEVEL` | `info` | Log level (`debug`, `info`, `warning`, `error`, `critical`) |
-| `CODEMENDER_FAIL_ON_FINDINGS` | `true` | Fail the job when actionable findings remain |
+| `CODEMENDER_FAIL_ON_FINDINGS` | `false` | Fail the scan job when actionable findings remain |
 | `CODEMENDER_FIX_ENABLED` | `true` | Generate candidate patches after scanning |
 | `CODEMENDER_MAX_WORKERS` | `4` | Maximum parallel Cloud Run workers (`>= 1`) |
 | `CODEMENDER_SCAN_ON_MR` | `true` | Set to `"false"` to skip CodeMender jobs |

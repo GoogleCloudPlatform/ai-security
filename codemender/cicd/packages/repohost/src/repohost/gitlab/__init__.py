@@ -26,3 +26,4 @@ from repohost.gitlab.repo_host import (
     GITLAB_API_URL,
     GitLabRepoHost,
 )
+from repohost.gitlab.store import GitLabArtifactStore

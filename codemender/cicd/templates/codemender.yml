@@ -80,10 +80,9 @@ codemender-verify:
   allow_failure: true
   interruptible: true
   timeout: 60 minutes
-  needs:
-    - job: codemender-scan
-      artifacts: false
+  needs: []
   dependencies: []
+  resource_group: codemender-verify-$CI_MERGE_REQUEST_IID
   id_tokens:
     GCP_OIDC_TOKEN:
       aud: "https://iam.googleapis.com/${GCP_WIF_PROVIDER}"
@@ -102,7 +101,7 @@ codemender-verify:
       when: manual
       allow_failure: true
   script:
-    - /usr/local/bin/cm-gitlab verify --findings "${CODEMENDER_VERIFY_FINDING:-all}"
+    - /usr/local/bin/cm-gitlab verify
   artifacts:
     access: developer
     when: always

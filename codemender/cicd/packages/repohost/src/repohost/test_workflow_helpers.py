@@ -31,6 +31,7 @@ from unittest.mock import MagicMock, patch
 
 from launcher.base import FindOutcome, FixOutcome, Launcher, VerifyOutcome
 from launcher.cache import ArtifactCache, ExecutionReceipt, ScanMetadata
+from repohost.formatting import STICKY_SUMMARY_MARKER
 from repohost.models import ChangeContext, Comment
 from repohost.testing import InMemoryRepoHost
 from repohost.workflow import WorkflowConfig
@@ -254,6 +255,31 @@ def make_comment(
       finding_id=finding_id, kind=kind, body=body,
       is_bot_comment=is_bot_comment, outdated=outdated,
       created_at=created_at, updated_at=updated_at,
+  )
+
+
+def make_sticky_summary_comment(
+    finding_id: str,
+    *,
+    location: str,
+    rule_id: str = "CWE-78",
+    title: str = "Finding",
+    status: str = "Pending",
+    comment_id: str = "c_sum",
+    is_bot_comment: bool = True,
+) -> Comment:
+  """Builds a 5-column sticky summary Comment for verify fallback tests."""
+  body = (
+      f"{STICKY_SUMMARY_MARKER}\n"
+      "| Finding ID | Rule | Location | Title | Status |\n"
+      "| :--- | :--- | :--- | :--- | :--- |\n"
+      f"| {finding_id} | {rule_id} | {location} | {title} | {status} |\n"
+  )
+  return make_comment(
+      comment_id,
+      kind="summary",
+      body=body,
+      is_bot_comment=is_bot_comment,
   )
 
 

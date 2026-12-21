@@ -31,6 +31,7 @@ from typing import Any, Optional
 import unittest
 from unittest.mock import MagicMock, patch
 
+from artifactstore.testing import InMemoryArtifactStore
 from launcher.base import Launcher, LauncherError
 from repohost.formatting import (
     CELL_FAILED,
@@ -970,7 +971,16 @@ class TestWorkflow(WorkflowCaseBase):
   def test_req_0004_run_verify_then_preflight_full_reverification_lifecycle(
       self,
   ) -> None:
-    wf = Workflow(self.host, self.launcher, self.config)
+    store = InMemoryArtifactStore(
+        {
+            f"finding_00{idx}": single_finding_sarif(
+                f"finding_00{idx}", "src/app.py"
+            )
+            for idx in (1, 2, 3)
+        },
+        default_change_id="123",
+    )
+    wf = Workflow(self.host, self.launcher, self.config, artifact_store=store)
     trigger = TriggerEvent(
         event_type="pull_request_review_comment", change_id="123",
         comment_id="c100", finding_id="finding_001", actor="alice",

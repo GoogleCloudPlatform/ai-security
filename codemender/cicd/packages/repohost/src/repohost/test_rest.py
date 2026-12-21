@@ -129,6 +129,7 @@ class TestRepoHostRest(unittest.TestCase):
           max_pages=2,
       )
     self.assertEqual(self.mock_session.get.call_count, 2)
+    self.assertIsNone(error_context.exception.status_code)
     self.assertIn("limit", str(error_context.exception).lower())
     self.assertNotIn("glpat-secret-token-123", str(error_context.exception))
 
@@ -161,6 +162,7 @@ class TestRepoHostRest(unittest.TestCase):
               host_name="GitLab",
           )
         error_message = str(error_context.exception)
+        self.assertIsNone(error_context.exception.status_code)
         self.assertIn("origin", error_message.lower())
         self.assertNotIn("glpat-secret-token-123", error_message)
         self.assertEqual(self.mock_session.get.call_count, 1)
@@ -264,6 +266,7 @@ class TestRepoHostRest(unittest.TestCase):
               host_name="GitLab",
           )
         self.assertIs(type(error_context.exception), expected_exception_type)
+        self.assertEqual(error_context.exception.status_code, response.status_code)
         error_message = str(error_context.exception)
         self.assertNotIn("glpat-secret-token-123", error_message)
         self.assertNotIn("ci-job-token-secret-999", error_message)
@@ -286,6 +289,7 @@ class TestRepoHostRest(unittest.TestCase):
           host_name="GitLab",
       )
     self.assertIs(error_context.exception.__cause__, connection_error)
+    self.assertIsNone(error_context.exception.status_code)
     error_message = str(error_context.exception)
     self.assertNotIn("glpat-secret-token-123", error_message)
     self.assertNotIn("ci-job-token-secret-999", error_message)
@@ -343,6 +347,28 @@ class TestRepoHostRest(unittest.TestCase):
     for invalid in (None, "", "   ", "not-a-timestamp", 12345, ["2026-01-01"]):
       with self.subTest(invalid=invalid):
         self.assertIsNone(parse_utc_timestamp(invalid))
+
+  def test_get_pages_propagates_http_status_code(self):
+    for status_code, expected_error in (
+        (403, RepoHostAuthError),
+        (404, RepoHostError),
+    ):
+      with self.subTest(status_code=status_code):
+        session = MagicMock()
+        session.get.return_value = _mock_response(
+            status_code=status_code, text="Failure"
+        )
+        with self.assertRaises(expected_error) as error_context:
+          get_pages(
+              session,
+              "https://gitlab.example.com/api/v4/projects/1/jobs",
+              "jobs",
+              api_url="https://gitlab.example.com/api/v4",
+              headers={},
+              host_name="GitLab",
+          )
+        self.assertIs(type(error_context.exception), expected_error)
+        self.assertEqual(error_context.exception.status_code, status_code)
 
 
 if __name__ == "__main__":
