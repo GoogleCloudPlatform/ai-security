@@ -455,3 +455,6 @@ code.)*
 
 </details>
 
+## Troubleshooting
+
+For symptom-based triage (skipped runs, `fix` exit code 3, `@codemender verify`, timeouts, auth/WIF, shallow clones, and action/image mismatches), log locations, and an escalation checklist, see the [Troubleshooting Guide](../docs/user-guides/troubleshooting.md).

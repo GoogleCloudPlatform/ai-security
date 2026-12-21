@@ -135,3 +135,5 @@ docker push <your-registry>/codemender-runner:<tag>
 - CodeMender telemetry includes an anonymous ID (`cm-runner`) indicating that
   the request came from a CI/CD pipeline. To opt out, see
   [Telemetry](../../README.md#telemetry).
+- For symptom-based triage, log locations, and current local Docker diagnostic
+  limitations, see the [Troubleshooting Guide](troubleshooting.md).

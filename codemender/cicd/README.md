@@ -172,6 +172,8 @@ Looking for standalone component references? Jump directly to:
 - **Execution Environment Guides:**
   - [Google Cloud Run Jobs](docs/user-guides/cloud-run.md)
   - [Local Docker + gVisor](docs/user-guides/local-gvisor.md)
+- **Troubleshooting:**
+  - [Troubleshooting Guide](docs/user-guides/troubleshooting.md)
 - **Infrastructure & Container References:**
   - [Terraform Modules (`terraform/README.md`)](terraform/README.md)
   - [Container Packaging (`docker/README.md`)](docker/README.md)
