@@ -27,6 +27,7 @@ import types
 import unittest
 from unittest.mock import MagicMock, patch
 
+from artifactstore.testing import InMemoryArtifactStore
 from codemender.log_format import DEFAULT_LOG_LEVEL
 from launcher.base import Launcher, LauncherError
 from launcher.cache import (
@@ -49,7 +50,7 @@ from repohost.test_workflow_helpers import (
     single_finding_sarif,
     single_hunk_diff,
 )
-from repohost.testing import InMemoryArtifactStore, InMemoryRepoHost
+from repohost.testing import InMemoryRepoHost
 from repohost import workflow as wf_mod
 from repohost.workflow import (
     LOG_BUNDLE_DIR,
