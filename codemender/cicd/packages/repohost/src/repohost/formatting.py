@@ -13,6 +13,7 @@
 # limitations under the License.
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0009
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
@@ -31,6 +32,7 @@ import re
 from typing import Any
 
 from codemender.cm import Finding
+from codemender.log_format import extract_error_source
 from codemender.sarif import SarifDocument, normalize_sarif_path
 
 STICKY_SUMMARY_MARKER = "<!-- codemender-summary -->"
@@ -61,6 +63,57 @@ CELL_PATCH = "📎 Patch"
 CELL_NO_FIX = "❌ No fix"
 CELL_FAILED = "⚠️ Failed"
 CELL_DISMISSED = "🚫 Dismissed"
+
+CANCELLED_ERROR_SUMMARY = "Run was cancelled or interrupted."
+
+_CANCELLED_GATE_DESCRIPTION = "CodeMender: Scan interrupted or cancelled"
+_FAILURE_GATE_DESCRIPTIONS: Mapping[str | None, str] = {
+    "timeout": "CodeMender: Scan timed out (see CI logs)",
+    "cm": "CodeMender: Scan failed during analysis (see CI logs)",
+    "transit": "CodeMender: Scan failed during artifact transit (see CI logs)",
+    "runner": "CodeMender: Scan runner failed (see CI logs)",
+    None: "CodeMender: Scan execution failed (see CI logs)",
+}
+_CLOSED_FAILURE_GATE_DESCRIPTIONS: frozenset[str] = frozenset(
+    (_CANCELLED_GATE_DESCRIPTION, *_FAILURE_GATE_DESCRIPTIONS.values())
+)
+
+_SUMMARY_ERROR_TEMPLATES: Mapping[str | None, str] = {
+    "timeout": (
+        "Scan timed out. Check the CI job logs or `cm-logs` artifact for"
+        " details."
+    ),
+    "cm": (
+        "CodeMender analysis or remediation failed. Check the CI job logs or"
+        " `cm-logs` artifact for details."
+    ),
+    "transit": (
+        "Artifact transit failed. Check the CI job logs or `cm-logs` artifact"
+        " for details."
+    ),
+    "runner": (
+        "Scan runner failed. Check the CI job logs or `cm-logs` artifact for"
+        " details."
+    ),
+    None: (
+        "Scan execution failed. Check the CI job logs or `cm-logs` artifact"
+        " for details."
+    ),
+}
+_CLOSED_SUMMARY_ERROR_TEMPLATES: frozenset[str] = frozenset(
+    (CANCELLED_ERROR_SUMMARY, *_SUMMARY_ERROR_TEMPLATES.values())
+)
+
+_VERIFY_FAILURE_REASONS: Mapping[str | None, str] = {
+    "timeout": "verification timed out",
+    "cm": "CodeMender verification encountered an error",
+    "transit": "artifact transit failed",
+    "runner": "verification runner encountered an error",
+    None: "",
+}
+_CLOSED_VERIFY_FAILURE_REASONS: frozenset[str] = frozenset(
+    reason for reason in _VERIFY_FAILURE_REASONS.values() if reason
+)
 
 SEVERITY_NOT_REPORTED = "Not reported"
 
@@ -1141,6 +1194,99 @@ def _render_summary_row(finding: Finding, status: str) -> str:
   )
 
 
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
+def format_failure_gate_description(
+    error: str | None = None,
+    *,
+    source: str | None = None,
+    cancelled: bool = False,
+) -> str:
+  """Returns an idempotent closed-map commit status description for failures."""
+  if cancelled:
+    return _CANCELLED_GATE_DESCRIPTION
+  if source:
+    resolved = source.strip().lower()
+    return _FAILURE_GATE_DESCRIPTIONS.get(
+        resolved, _FAILURE_GATE_DESCRIPTIONS[None]
+    )
+  stripped = (error or "").strip()
+  if stripped in _CLOSED_FAILURE_GATE_DESCRIPTIONS:
+    return stripped
+  resolved = extract_error_source(error)
+  return _FAILURE_GATE_DESCRIPTIONS.get(
+      resolved, _FAILURE_GATE_DESCRIPTIONS[None]
+  )
+
+
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
+def format_summary_error(
+    error: str | None,
+    *,
+    source: str | None = None,
+    cancelled: bool = False,
+) -> str:
+  """Returns an idempotent closed-map sticky summary error message."""
+  if cancelled:
+    return CANCELLED_ERROR_SUMMARY
+  if source:
+    resolved = source.strip().lower()
+    return _SUMMARY_ERROR_TEMPLATES.get(
+        resolved, _SUMMARY_ERROR_TEMPLATES[None]
+    )
+  stripped = (error or "").strip()
+  if stripped in _CLOSED_SUMMARY_ERROR_TEMPLATES:
+    return stripped
+  resolved = extract_error_source(error)
+  return _SUMMARY_ERROR_TEMPLATES.get(
+      resolved, _SUMMARY_ERROR_TEMPLATES[None]
+  )
+
+
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
+def format_verify_failure_reason(
+    reason: str | None = None,
+    *,
+    source: str | None = None,
+) -> str:
+  """Returns an idempotent closed-map clause describing a verify failure."""
+  if source:
+    resolved = source.strip().lower()
+    return _VERIFY_FAILURE_REASONS.get(
+        resolved, _VERIFY_FAILURE_REASONS[None]
+    )
+  stripped = (reason or "").strip()
+  if stripped in _CLOSED_VERIFY_FAILURE_REASONS:
+    return stripped
+  resolved = extract_error_source(reason)
+  return _VERIFY_FAILURE_REASONS.get(
+      resolved, _VERIFY_FAILURE_REASONS[None]
+  )
+
+
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
+def format_verify_failure_reply(
+    finding_id: str,
+    reason: str | None = None,
+    *,
+    source: str | None = None,
+) -> str:
+  """Formats a closed-map verification failure reply without raw error text."""
+  safe_fid = sanitize_markdown_cell(finding_id)
+  clause = format_verify_failure_reason(reason, source=source)
+  if clause:
+    return (
+        f"⚠️ **Verification failed** for finding {safe_fid}: {clause}."
+        " Check the CI job logs or `cm-logs` artifact for details."
+        " You can retry verification by commenting again."
+    )
+  return (
+      f"⚠️ **Verification failed** for finding {safe_fid}."
+      " Check the CI job logs or `cm-logs` artifact for details."
+      " You can retry verification by commenting again."
+  )
+
+
 def default_render_summary(
     findings: Sequence[Finding],
     cell_statuses: Mapping[str, str] | None = None,
@@ -1151,19 +1297,17 @@ def default_render_summary(
   Args:
     findings: Ordered sequence of deduplicated security findings.
     cell_statuses: Optional map of finding ID to canonical status cell text.
-    error: Optional fatal scan or cancellation error message. Rendered above
-      the findings table when `findings` is non-empty, or standalone otherwise.
+    error: Optional fatal scan or cancellation error indicator. Mapped through
+      `format_summary_error()` so raw errors are never echoed on review
+      surfaces. Rendered above the findings table when `findings` is non-empty,
+      or standalone otherwise.
 
   Returns:
     Markdown comment body prefixed with `STICKY_SUMMARY_MARKER`.
   """
   cell_statuses = cell_statuses or {}
   prefix = f"{STICKY_SUMMARY_MARKER}\n"
-  safe_error = (
-      _sanitize_truncated_cell(error, MAX_DESCRIPTION_LENGTH)
-      if error
-      else None
-  )
+  safe_error = format_summary_error(error) if error else None
   if not findings:
     if safe_error is not None:
       return f"{prefix}❌ **CodeMender scan failed.**\n\n{safe_error}\n"
@@ -1204,7 +1348,10 @@ def default_render_verify_reply(
     finding_id: Identifier of the finding being verified.
     status: `VerifyReplyStatus` aligned with `cm verify` wire tokens
       (`IN_PROGRESS`, `VERIFIED`, `DISMISSED`, `OPEN`, `CANCELLED`, `FAILED`).
-    reason: Optional explanation or error detail (truncated and sanitized).
+    reason: Optional verdict explanation for `DISMISSED`/`VERIFIED`/`OPEN`
+      (truncated and sanitized), or error source indicator for `FAILED` (mapped
+      through `format_verify_failure_reply()`; raw text is never echoed for
+      `FAILED` or `CANCELLED`).
 
   Returns:
     Human-readable Markdown reply message for the verification thread.
@@ -1222,11 +1369,19 @@ def default_render_verify_reply(
     raise ValueError(f"Unsupported verify reply status: {status!r}") from err
 
   safe_fid = sanitize_markdown_cell(finding_id)
+  if resolved is VerifyReplyStatus.IN_PROGRESS:
+    return f"⏳ CodeMender is verifying finding {safe_fid}..."
+  if resolved is VerifyReplyStatus.CANCELLED:
+    return (
+        f"⚠️ **Verification cancelled** for finding {safe_fid}."
+        " You can retry verification by commenting again."
+    )
+  if resolved is VerifyReplyStatus.FAILED:
+    return format_verify_failure_reply(finding_id, reason)
+
   safe_reason = _sanitize_truncated_cell(
       (reason or "").strip(), MAX_DESCRIPTION_LENGTH
   )
-  if resolved is VerifyReplyStatus.IN_PROGRESS:
-    return f"⏳ CodeMender is verifying finding {safe_fid}..."
   if resolved is VerifyReplyStatus.DISMISSED:
     detail = f" Reason: {safe_reason}" if safe_reason else ""
     return (
@@ -1241,23 +1396,11 @@ def default_render_verify_reply(
         f" {safe_fid} is exploitable.{detail} Review and apply the proposed"
         " fix."
     )
-  if resolved is VerifyReplyStatus.OPEN:
-    detail = f" Details: {safe_reason}" if safe_reason else ""
-    return (
-        f"ℹ️ **Inconclusive (`OPEN`)** — CodeMender could neither confirm nor"
-        f" refute finding {safe_fid}.{detail} Review the finding and proposed"
-        " fix manually."
-    )
-  if resolved is VerifyReplyStatus.CANCELLED:
-    detail = f" ({safe_reason})" if safe_reason else ""
-    return (
-        f"⚠️ **Verification cancelled** for finding {safe_fid}{detail}."
-        " You can retry verification by commenting again."
-    )
-  error_detail = safe_reason or "Unknown error"
+  detail = f" Details: {safe_reason}" if safe_reason else ""
   return (
-      f"⚠️ **Verification failed** for finding {safe_fid}: {error_detail}."
-      " You can retry verification by commenting again."
+      f"ℹ️ **Inconclusive (`OPEN`)** — CodeMender could neither confirm nor"
+      f" refute finding {safe_fid}.{detail} Review the finding and proposed"
+      " fix manually."
   )
 
 

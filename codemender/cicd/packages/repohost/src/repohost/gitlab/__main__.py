@@ -35,6 +35,7 @@ import logging
 import os
 from pathlib import Path
 import sys
+import traceback
 from typing import Self
 
 # Disable GCE metadata probing before any Google Cloud SDK can be imported.
@@ -244,10 +245,19 @@ def main(
       # `argparse` raises SystemExit(0) on `--help` and non-zero on bad flags.
       return 0 if exc.code == 0 else 1
     except runner.GitLabConfigError as exc:
-      logger.error("cm-gitlab configuration error: %s", exc)
+      raw_msg = str(exc)
+      if raw_msg.startswith("\n  - "):
+        items = [
+            log_format.sanitize_log_error(item)
+            for item in raw_msg.removeprefix("\n  - ").split("\n  - ")
+        ]
+        safe_msg = "\n  - " + "\n  - ".join(items)
+      else:
+        safe_msg = log_format.sanitize_log_error(raw_msg)
+      logger.error("cm-gitlab configuration error: %s", safe_msg)
       return 1
     except launcher_cache.ArtifactCacheError as exc:
-      error_message = str(exc).rstrip(".")
+      error_message = log_format.sanitize_log_error(str(exc)).rstrip(".")
       logger.error(
           "cm-gitlab transit cache error: %s. Check"
           " CODEMENDER_GCS_TRANSIT_BUCKET, GCP_PROJECT_ID, and"
@@ -256,7 +266,7 @@ def main(
       )
       return 1
     except launcher_base.LauncherError as exc:
-      error_message = str(exc).rstrip(".")
+      error_message = log_format.sanitize_log_error(str(exc)).rstrip(".")
       logger.error(
           "cm-gitlab launcher error: %s. Check CODEMENDER_CLOUD_RUN_JOB_NAME,"
           " CODEMENDER_GCP_REGION, and GCP_SERVICE_ACCOUNT permissions.",
@@ -264,13 +274,24 @@ def main(
       )
       return 1
     except models.RepoHostError as exc:
-      logger.error("cm-gitlab: %s", exc)
+      logger.error("cm-gitlab: %s", log_format.sanitize_log_error(str(exc)))
       return 1
     except KeyboardInterrupt:
       logger.error("cm-gitlab was cancelled by signal.")
       return 1
-    except Exception:  # pylint: disable=broad-exception-caught
-      logger.exception("Unexpected error in cm-gitlab.")
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      logger.error(
+          "Unexpected %s in cm-gitlab: %s",
+          type(exc).__name__,
+          log_format.sanitize_log_error(str(exc)),
+      )
+      if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "Unexpected cm-gitlab traceback: %s",
+            log_format.sanitize_log_error(
+                traceback.format_exc(), max_length=2000
+            ),
+        )
       return 1
 
 

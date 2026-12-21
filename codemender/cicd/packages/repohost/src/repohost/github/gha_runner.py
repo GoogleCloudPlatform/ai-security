@@ -96,6 +96,7 @@ from urllib.parse import urlparse
 from codemender.cm import Finding
 from codemender.log_format import (
     parse_log_level,
+    sanitize_log_error,
     scoped_stderr_logging,
 )
 from codemender.runner.commands.find_diff import (
@@ -449,7 +450,7 @@ def main(
   try:
     log_level = _parse_log_level(env)
   except ValueError as e:
-    print(f"::error::{e}")
+    print(f"::error::{sanitize_log_error(str(e))}")
     if is_preflight:
       _emit_preflight_should_not_run(env, host)
     return 1
@@ -477,7 +478,8 @@ def main(
     event_name = (env.get("GITHUB_EVENT_NAME") or "").strip()
     if event_name not in _PR_EVENTS:
       print(
-          f"::notice::CodeMender: event {event_name!r} is not handled yet;"
+          f"::notice::CodeMender: event"
+          f" {sanitize_log_error(repr(event_name))} is not handled yet;"
           " skipping."
       )
       return 0
@@ -491,21 +493,24 @@ def main(
     if backend == "cloud_run":
       backend = "cloudrun"
     if backend not in ("local", "cloudrun"):
-      print(f"::error::Unsupported CODEMENDER_BACKEND: {backend!r}.")
+      print(
+          "::error::Unsupported CODEMENDER_BACKEND:"
+          f" {sanitize_log_error(repr(backend))}."
+      )
       return 1
 
     src_workspace = (env.get("GITHUB_WORKSPACE") or "").strip()
     if not src_workspace or not os.path.isdir(src_workspace):
       print(
-          f"::error::GITHUB_WORKSPACE {src_workspace!r} does not exist or is"
-          " not a directory."
+          f"::error::GITHUB_WORKSPACE {sanitize_log_error(repr(src_workspace))}"
+          " does not exist or is not a directory."
       )
       return 1
 
     try:
       _parse_diff_workers(env)
     except ValueError as e:
-      print(f"::error::{e}")
+      print(f"::error::{sanitize_log_error(str(e))}")
       return 1
 
     try:
@@ -514,7 +519,10 @@ def main(
       if not isinstance(event, dict):
         raise ValueError("GitHub event payload must be a JSON object.")
     except (OSError, ValueError) as e:
-      print(f"::error::Failed to load GITHUB_EVENT_PATH: {e}")
+      print(
+          f"::error::Failed to load GITHUB_EVENT_PATH:"
+          f" {sanitize_log_error(str(e))}"
+      )
       return 1
 
     if host is None:
@@ -542,12 +550,12 @@ def main(
               max_parallel=resolved_parallel,
           )
         except (ArtifactCacheError, ImportError, ValueError) as e:
-          print(f"::error::{e}")
+          print(f"::error::{sanitize_log_error(str(e))}")
           return 1
         if backend == "local" and hasattr(resolved_launcher, "runtime"):
           print(
               "::notice::cm-runner container runtime:"
-              f" {resolved_launcher.runtime}"
+              f" {sanitize_log_error(str(resolved_launcher.runtime))}"
           )
 
       if event_name == "pull_request_review_comment":
@@ -592,15 +600,15 @@ def run_pr(
   workspace = (env.get("GITHUB_WORKSPACE") or "").strip()
   if not workspace or not os.path.isdir(workspace):
     print(
-        f"::error::GITHUB_WORKSPACE {workspace!r} does not exist or is not"
-        " a directory."
+        f"::error::GITHUB_WORKSPACE {sanitize_log_error(repr(workspace))}"
+        " does not exist or is not a directory."
     )
     return 1
 
   try:
     diff_workers = _parse_diff_workers(env)
   except ValueError as e:
-    print(f"::error::{e}")
+    print(f"::error::{sanitize_log_error(str(e))}")
     return 1
 
   fork = is_fork_pr(event)
@@ -634,7 +642,10 @@ def run_pr(
     print("::warning::CodeMender scan was cancelled or timed out.")
     return 1
   except RepoHostError as e:
-    print(f"::error::GitHub API error during CodeMender scan: {e}")
+    print(
+        "::error::GitHub API error during CodeMender scan:"
+        f" {sanitize_log_error(str(e))}"
+    )
     if fork:
       print(
           "::error::This is a fork PR. Ask a repository or organization admin"
@@ -646,7 +657,9 @@ def run_pr(
     workflow.export_artifacts(resolved_out)
 
   if outcome.status == FindStatus.ERROR:
-    err_detail = outcome.error or "unknown error"
+    err_detail = (
+        sanitize_log_error(outcome.error) if outcome.error else "unknown error"
+    )
     print(f"::error::CodeMender scan failed: {err_detail}")
     return 1
   return 0
@@ -760,8 +773,8 @@ def _verify_pr_base_commit(env: Mapping[str, str]) -> bool:
 
   if not _HEX_SHA_RE.match(base_sha):
     print(
-        f"::error::Invalid base commit SHA {base_sha!r}; expected a 40-64"
-        " character hexadecimal commit hash."
+        f"::error::Invalid base commit SHA {sanitize_log_error(repr(base_sha))};"
+        " expected a 40-64 character hexadecimal commit hash."
     )
     return False
 
@@ -814,7 +827,7 @@ def run_preflight(
     try:
       _parse_diff_workers(env)
     except ValueError as e:
-      print(f"::error::{e}")
+      print(f"::error::{sanitize_log_error(str(e))}")
       resolved_host.emit_ci_outputs({"should_run": "false"})
       return 1
     if not _verify_pr_base_commit(env):
@@ -841,7 +854,10 @@ def run_preflight(
     if not isinstance(event, dict):
       raise ValueError("GitHub event payload must be a JSON object.")
   except (OSError, ValueError) as e:
-    logger.warning("Could not load GitHub event JSON in preflight: %s", e)
+    logger.warning(
+        "Could not load GitHub event JSON in preflight: %s",
+        sanitize_log_error(str(e)),
+    )
     resolved_host = host if host is not None else create_repo_host(env)
     resolved_host.emit_ci_outputs({"should_run": "false"})
     return 0
@@ -870,7 +886,9 @@ def run_preflight(
       or assoc not in ALLOWED_VERIFY_ASSOCIATIONS
   ):
     print(
-        f"::notice::Pre-flight skip: action={action!r}, assoc={assoc!r},"
+        f"::notice::Pre-flight skip:"
+        f" action={sanitize_log_error(repr(action))},"
+        f" assoc={sanitize_log_error(repr(assoc))},"
         f" pr_number={pr_number}, parent_id={parent_id}."
     )
     resolved_host.emit_ci_outputs({"should_run": "false"})
@@ -886,7 +904,7 @@ def run_preflight(
   )
   outcome = workflow.run_preflight(trigger)
   if not outcome.should_run:
-    print(f"::notice::Pre-flight skip: {outcome.reason}")
+    print(f"::notice::Pre-flight skip: {sanitize_log_error(outcome.reason)}")
   return 0
 
 
@@ -920,8 +938,8 @@ def run_verify(
   workspace = (env.get("GITHUB_WORKSPACE") or "").strip()
   if not workspace or not os.path.isdir(workspace):
     print(
-        f"::error::GITHUB_WORKSPACE {workspace!r} does not exist or is not"
-        " a directory."
+        f"::error::GITHUB_WORKSPACE {sanitize_log_error(repr(workspace))}"
+        " does not exist or is not a directory."
     )
     return 1
 
@@ -929,7 +947,8 @@ def run_verify(
     finding_id = _resolve_parent_finding_id(host, str(parent_id))
   except RepoHostError as e:
     print(
-        f"::error::GitHub API error inspecting parent comment {parent_id}: {e}"
+        f"::error::GitHub API error inspecting parent comment {parent_id}:"
+        f" {sanitize_log_error(str(e))}"
     )
     return 1
 
@@ -977,7 +996,7 @@ def run_verify(
           "Could not post verify cancellation reply on comment %s for %s: %s",
           parent_id,
           finding_id,
-          e,
+          sanitize_log_error(str(e)),
       )
     try:
       host.emit_ci_outputs({"dismissed": "false"})
@@ -985,13 +1004,20 @@ def run_verify(
       pass
     return 0 if reply_posted else 1
   except RepoHostError as e:
-    print(f"::error::GitHub API error during CodeMender verification: {e}")
+    print(
+        "::error::GitHub API error during CodeMender verification:"
+        f" {sanitize_log_error(str(e))}"
+    )
     return 1
   finally:
     workflow.export_artifacts(resolved_out)
 
   if not outcome.ok:
-    err_detail = outcome.error or f"status={outcome.status}"
+    err_detail = (
+        sanitize_log_error(outcome.error)
+        if outcome.error
+        else f"status={outcome.status}"
+    )
     if outcome.reply_posted:
       print(f"::warning::CodeMender verification failed: {err_detail}")
       return 0
@@ -1047,7 +1073,8 @@ def max_parallel_fixes(env: Mapping[str, str]) -> int:
     value = 0
   if value < 1:
     print(
-        f"::warning::Invalid max_parallel_fixes {raw!r}; using default"
+        "::warning::Invalid max_parallel_fixes"
+        f" {sanitize_log_error(repr(raw))}; using default"
         f" {DEFAULT_MAX_PARALLEL_FIXES}."
     )
     return DEFAULT_MAX_PARALLEL_FIXES

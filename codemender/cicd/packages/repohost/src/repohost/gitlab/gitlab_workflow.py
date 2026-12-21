@@ -18,11 +18,13 @@
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 """Cloud Run `find` and `verify` workflow orchestration for `cm-gitlab`."""
 
 import logging
 from pathlib import Path
 
+from codemender.log_format import sanitize_log_error
 from launcher import base as launcher_base
 from repohost import base as repohost_base
 from repohost import models
@@ -38,7 +40,9 @@ def _evaluate_find_exit_code(
 ) -> int:
   """Logs clear failure or findings-gate diagnostics and returns `0` or `1`."""
   if not outcome.ok:
-    error_message = (outcome.error or "unknown error").rstrip(".")
+    error_message = (
+        sanitize_log_error(outcome.error) or "unknown error"
+    ).rstrip(".")
     logger.error(
         "CodeMender scan failed: %s. Check the CI job log for worker details.",
         error_message,

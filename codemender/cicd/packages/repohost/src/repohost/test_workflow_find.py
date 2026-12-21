@@ -40,8 +40,10 @@ from repohost.formatting import (
     CELL_WORKING,
     STICKY_SUMMARY_MARKER,
     UNTESTED_NOTE,
+    format_summary_error,
     same_lines_note,
 )
+from repohost.github import gha_runner
 from repohost.models import RepoHostError, SecurityGateState
 from repohost.test_workflow_helpers import (
     SARIF_CLEAN,
@@ -94,12 +96,38 @@ class TestWorkflowFindLifecycleAndReconciliation(WorkflowCaseBase):
             "FAILURE", 1, "Scan failed", command="find-diff", task_id="find"
         ),
     )
+    cm_failed_outcome = make_find_outcome(
+        {}, receipt=make_receipt(
+            "FAILURE", 3, "cm: analysis crashed",
+            command="find-diff", task_id="find",
+        ),
+    )
     cases = [
-        ("launcher-error", LauncherError("Worker timed out"), None,
-         "Worker timed out"),
-        ("failed-receipt", None, failed_outcome, "Scan failed"),
+        (
+            "launcher-error",
+            LauncherError("Worker timed out"),
+            None,
+            "Worker timed out",
+            "CodeMender: Scan execution failed (see CI logs)",
+        ),
+        (
+            "failed-receipt",
+            None,
+            failed_outcome,
+            "Scan failed",
+            "CodeMender: Scan execution failed (see CI logs)",
+        ),
+        (
+            "failed-receipt-cm-source",
+            None,
+            cm_failed_outcome,
+            "cm: analysis crashed",
+            "CodeMender: Scan failed during analysis (see CI logs)",
+        ),
     ]
-    for label, side_effect, return_value, expected_err in cases:
+    for (
+        label, side_effect, return_value, expected_err, expected_gate_desc
+    ) in cases:
       with self.subTest(label=label):
         host = InMemoryRepoHost(change_context=self.change_ctx)
         self.launcher.find.side_effect = side_effect
@@ -112,6 +140,10 @@ class TestWorkflowFindLifecycleAndReconciliation(WorkflowCaseBase):
         self.assertEqual(
             host.latest_security_gate.state, SecurityGateState.ERROR
         )
+        self.assertEqual(
+            host.latest_security_gate.description, expected_gate_desc
+        )
+        self.assertNotIn(expected_err, host.latest_security_gate.description)
         self.assertIn(expected_err, outcome.error or "")
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0003
@@ -395,20 +427,110 @@ class TestWorkflowFindLifecycleAndReconciliation(WorkflowCaseBase):
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0009
   def test_clean_no_fix_vs_failed_classification(self) -> None:
+    telemetry_failed_receipt = types.SimpleNamespace(
+        status="FAILURE",
+        exit_code=3,
+        error=None,
+        error_code="CM_TIMEOUT",
+    )
+    telemetry_clean_receipt = types.SimpleNamespace(
+        status="FAILURE",
+        exit_code=3,
+        error=None,
+        error_code=None,
+    )
     cases = [
-        ("exit_code_3", make_receipt("FAILURE", 3, None), "", "", CELL_NO_FIX),
-        ("success_empty_patch_msg", make_receipt("SUCCESS", 0, None), "",
-         "Empty patch produced for finding f1", CELL_NO_FIX),
-        ("success_not_found_msg", make_receipt("SUCCESS", 0, None), "",
-         "Patch artifact not found for finding f1", CELL_NO_FIX),
-        ("success_blank_diff", make_receipt("SUCCESS", 0, None), "  \n", "",
-         CELL_NO_FIX),
-        ("exit_code_1_crash", make_receipt("FAILURE", 1, "boom"), "", "boom",
-         CELL_FAILED),
-        ("exit_code_124_timeout", make_receipt("FAILURE", 124, "timeout"), "",
-         "timeout", CELL_FAILED),
-        ("oversized_patch_error", make_receipt("SUCCESS", 0, None), "",
-         "Patch for finding f1 exceeded maximum size", CELL_FAILED),
+        (
+            "old_worker_exit_code_3_clean",
+            make_receipt("FAILURE", 3, None),
+            "",
+            "",
+            CELL_NO_FIX,
+        ),
+        (
+            "new_worker_exit_code_3_cm_error",
+            make_receipt("FAILURE", 3, "cm: build failed"),
+            "",
+            "cm: build failed",
+            CELL_FAILED,
+        ),
+        (
+            "new_worker_exit_code_3_timeout_error",
+            make_receipt("FAILURE", 3, "timeout: cm fix timed out"),
+            "",
+            "timeout: cm fix timed out",
+            CELL_FAILED,
+        ),
+        (
+            "new_worker_exit_code_3_runner_error",
+            make_receipt("FAILURE", 3, "runner: git diff failed"),
+            "",
+            "runner: git diff failed",
+            CELL_FAILED,
+        ),
+        (
+            "new_worker_exit_code_3_transit_error",
+            make_receipt("FAILURE", 3, "transit: upload failed"),
+            "",
+            "transit: upload failed",
+            CELL_FAILED,
+        ),
+        (
+            "telemetry_exit_code_3_error_code_set",
+            telemetry_failed_receipt,
+            "",
+            "",
+            CELL_FAILED,
+        ),
+        (
+            "telemetry_exit_code_3_error_code_none",
+            telemetry_clean_receipt,
+            "",
+            "",
+            CELL_NO_FIX,
+        ),
+        (
+            "success_empty_patch_msg",
+            make_receipt("SUCCESS", 0, None),
+            "",
+            "Empty patch produced for finding f1",
+            CELL_NO_FIX,
+        ),
+        (
+            "success_not_found_msg",
+            make_receipt("SUCCESS", 0, None),
+            "",
+            "Patch artifact not found for finding f1",
+            CELL_NO_FIX,
+        ),
+        (
+            "success_blank_diff",
+            make_receipt("SUCCESS", 0, None),
+            "  \n",
+            "",
+            CELL_NO_FIX,
+        ),
+        (
+            "exit_code_1_crash",
+            make_receipt("FAILURE", 1, "boom"),
+            "",
+            "boom",
+            CELL_FAILED,
+        ),
+        (
+            "exit_code_124_timeout",
+            make_receipt("FAILURE", 124, "timeout"),
+            "",
+            "timeout",
+            CELL_FAILED,
+        ),
+        (
+            "oversized_patch_error",
+            make_receipt("SUCCESS", 0, None),
+            "",
+            "Patch for finding f1 exceeded maximum size",
+            CELL_FAILED,
+        ),
     ]
     sarif = make_sarif([
         {"path": "src/app.py", "line": 10, "fingerprint": "fp_one"}
@@ -709,27 +831,66 @@ class TestWorkflowFindDeliveryOverlapAndGates(WorkflowCaseBase):
         )
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
   def test_req_0005_exact_security_gate_descriptions(self) -> None:
     host_bad = InMemoryRepoHost(
         change_context=make_change_context(change_id="42", base_sha="invalid")
     )
     out_bad = Workflow(host_bad, self.launcher, self.config).run_find()
     self.assertEqual(out_bad.status, FindStatus.ERROR)
-    self.assertTrue(
-        host_bad.latest_security_gate.description.startswith(
-            "CodeMender: Scan execution failed: "
-        )
+    self.assertEqual(
+        host_bad.latest_security_gate.description,
+        "CodeMender: Scan execution failed (see CI logs)",
     )
+    self.assertIn("Invalid or missing change context", out_bad.error or "")
 
     sarif = make_sarif([
         {"path": "src/app.py", "line": 10, "fingerprint": "fp_crash"}
     ])
     self.launcher.find.return_value = make_find_outcome(sarif, ("finding-001",))
-    for label, exc, expected_desc in (
-        ("launcher-error", LauncherError("Docker daemon died"),
-         "CodeMender: Scan execution failed: Docker daemon died"),
-        ("keyboard-interrupt", KeyboardInterrupt(),
-         "CodeMender: Scan interrupted or cancelled"),
+
+    def _sourced_error(message: str, source: str) -> LauncherError:
+      err = LauncherError(message)
+      err.error_source = source  # type: ignore[attr-defined]
+      return err
+
+    for label, exc, expected_desc, expected_outcome_fragment in (
+        (
+            "launcher-error-generic",
+            LauncherError("Docker daemon died\n::error::bad"),
+            "CodeMender: Scan execution failed (see CI logs)",
+            "Docker daemon died : :error: :bad",
+        ),
+        (
+            "launcher-error-timeout",
+            _sourced_error("find-diff failed: raw detail", "timeout"),
+            "CodeMender: Scan timed out (see CI logs)",
+            "find-diff failed: raw detail",
+        ),
+        (
+            "launcher-error-cm-prefix",
+            LauncherError("cm: analysis crashed"),
+            "CodeMender: Scan failed during analysis (see CI logs)",
+            "cm: analysis crashed",
+        ),
+        (
+            "launcher-error-transit",
+            _sourced_error("GCS 503", "transit"),
+            "CodeMender: Scan failed during artifact transit (see CI logs)",
+            "GCS 503",
+        ),
+        (
+            "launcher-error-runner",
+            LauncherError("runner: dispatch error"),
+            "CodeMender: Scan runner failed (see CI logs)",
+            "runner: dispatch error",
+        ),
+        (
+            "keyboard-interrupt",
+            KeyboardInterrupt(),
+            "CodeMender: Scan interrupted or cancelled",
+            "cancelled",
+        ),
     ):
       with self.subTest(label=label):
         self.launcher.fix.side_effect = exc
@@ -741,7 +902,65 @@ class TestWorkflowFindDeliveryOverlapAndGates(WorkflowCaseBase):
             host.latest_security_gate.state, SecurityGateState.ERROR
         )
         self.assertEqual(host.latest_security_gate.description, expected_desc)
+        self.assertIn(expected_outcome_fragment, outcome.error or "")
+        self.assertNotIn("\n", outcome.error or "")
         self.launcher.stop.assert_called_once()
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
+  def test_abort_fixes_timeout_renders_templated_summary_idempotently(
+      self,
+  ) -> None:
+    sarif = make_sarif([
+        {"path": "src/app.py", "line": 10, "fingerprint": "fp_abort"}
+    ])
+    self.launcher.find.return_value = make_find_outcome(sarif, ("finding-001",))
+    err = LauncherError("raw\ntraceback\n::error::injected")
+    err.error_source = "timeout"  # type: ignore[attr-defined]
+    expected_summary_err = format_summary_error(None, source="timeout")
+
+    gha_renderer = gha_runner._build_summary_renderer({
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_REPOSITORY": "org/repo",
+        "GITHUB_RUN_ID": "999",
+    })
+    seen_custom_errors: list[str | None] = []
+
+    def _custom_renderer(findings, cell_statuses=None, error=None):
+      del findings, cell_statuses
+      seen_custom_errors.append(error)
+      return f"{STICKY_SUMMARY_MARKER}\nCUSTOM: {error}"
+
+    for label, renderer in (
+        ("default_render_summary", None),
+        ("gha_build_summary_renderer", gha_renderer),
+        ("custom_renderer", _custom_renderer),
+    ):
+      with self.subTest(renderer=label):
+        self.launcher.fix.side_effect = err
+        host = InMemoryRepoHost(change_context=self.change_ctx)
+        outcome = Workflow(
+            host, self.launcher, self.config, render_summary=renderer
+        ).run_find()
+        self.assertEqual(outcome.status, FindStatus.ERROR)
+        self.assertEqual(
+            outcome.error, "raw traceback : :error: :injected"
+        )
+        self.assertEqual(
+            host.latest_security_gate.description,
+            "CodeMender: Scan timed out (see CI logs)",
+        )
+        summary = host.current_summary or ""
+        self.assertIn(expected_summary_err, summary)
+        self.assertNotIn("Scan execution failed.", summary)
+        for leaked in ("raw", "traceback", "::error::", "injected"):
+          self.assertNotIn(leaked, summary)
+        if label == "gha_build_summary_renderer":
+          self.assertIn(
+              "[Workflow run logs](https://github.com/org/repo/actions/runs/999)",
+              summary,
+          )
+    self.assertEqual(seen_custom_errors[-1], expected_summary_err)
 
 
 class TestSharedWorkflowCompositionHelpers(unittest.TestCase):

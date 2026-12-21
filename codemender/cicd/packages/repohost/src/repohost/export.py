@@ -30,7 +30,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from codemender.log_format import align_truncated_tail
+from codemender.log_format import align_truncated_tail, sanitize_log_error
 from launcher.cache import (
     ArtifactCache,
     ArtifactCacheError,
@@ -127,7 +127,11 @@ def _export_cached_file(
   except ArtifactNotFoundError:
     pass
   except (ArtifactCacheError, OSError, ValueError) as error:
-    logger.warning("Could not export %s: %s", relative_destination, error)
+    logger.warning(
+        "Could not export %s: %s",
+        relative_destination,
+        sanitize_log_error(str(error)),
+    )
 
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
@@ -214,7 +218,9 @@ def _read_task_receipt(
   except ArtifactNotFoundError:
     return state
   except ArtifactCacheError as error:
-    logger.warning("Could not read %s: %s", receipt_key, error)
+    logger.warning(
+        "Could not read %s: %s", receipt_key, sanitize_log_error(str(error))
+    )
     receipt_entry["status"] = "error"
     return state
 
@@ -372,11 +378,14 @@ def _export_scan_mode_artifacts(
     try:
       scan_meta = cache.get_scan_meta()
     except ArtifactNotFoundError as error:
-      logger.debug("No scan metadata to export per-finding files: %s", error)
+      logger.debug(
+          "No scan metadata to export per-finding files: %s",
+          sanitize_log_error(str(error)),
+      )
     except ArtifactCacheError as error:
       logger.warning(
           "Could not read scan metadata to export per-finding files: %s",
-          error,
+          sanitize_log_error(str(error)),
       )
     if scan_meta is not None:
       for finding_id in scan_meta.finding_ids:
@@ -423,7 +432,7 @@ def _resolve_verify_sarif_key(
     logger.warning(
         "Could not read verify receipt for %s to resolve SARIF key: %s",
         v_task,
-        error,
+        sanitize_log_error(str(error)),
     )
 
   if receipt is not None and isinstance(receipt.artifacts, Mapping):
@@ -536,7 +545,11 @@ def _export_log_bundle(
         try:
           write_artifact_bytes(out_root, rel_dest, raw_bytes)
         except (OSError, ValueError) as error:
-          logger.warning("Could not export %s: %s", rel_dest, error)
+          logger.warning(
+              "Could not export %s: %s",
+              rel_dest,
+              sanitize_log_error(str(error)),
+          )
           state.receipt_entry["status"] = "error"
         else:
           remaining_files -= 1
@@ -560,7 +573,9 @@ def _export_log_bundle(
       state.log_entry["status"] = "missing"
       continue
     except ArtifactCacheError as error:
-      logger.warning("Could not read %s: %s", log_key, error)
+      logger.warning(
+          "Could not read %s: %s", log_key, sanitize_log_error(str(error))
+      )
       state.log_entry["status"] = "error"
       continue
 
@@ -585,7 +600,9 @@ def _export_log_bundle(
     try:
       write_artifact_bytes(out_root, rel_dest, payload)
     except (OSError, ValueError) as error:
-      logger.warning("Could not export %s: %s", rel_dest, error)
+      logger.warning(
+          "Could not export %s: %s", rel_dest, sanitize_log_error(str(error))
+      )
       state.log_entry["status"] = "error"
       continue
     size = len(payload)
@@ -675,7 +692,11 @@ def _export_log_bundle(
     try:
       write_artifact_bytes(out_root, summary_rel, summary_bytes)
     except (OSError, ValueError) as error:
-      logger.warning("Could not export %s: %s", summary_rel, error)
+      logger.warning(
+          "Could not export %s: %s",
+          summary_rel,
+          sanitize_log_error(str(error)),
+      )
   else:
     logger.warning(
         "Skipping %s/%s because it would exceed bundle limits"
@@ -727,7 +748,10 @@ def export_artifacts(
   try:
     out_root.mkdir(parents=True, exist_ok=True)
   except OSError as error:
-    logger.warning("Could not create artifact output directory: %s", error)
+    logger.warning(
+        "Could not create artifact output directory: %s",
+        sanitize_log_error(str(error)),
+    )
     return
 
   valid_tasks = _validate_attempted_tasks(attempted_tasks)

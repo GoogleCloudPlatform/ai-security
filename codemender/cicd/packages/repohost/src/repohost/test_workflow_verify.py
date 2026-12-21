@@ -380,6 +380,8 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     self.assertEqual(len(replies), 2)
     self.assertIn(verify_tag("in-progress", "finding_001"), replies[0])
     self.assertIn(verify_tag("failed", "finding_001"), replies[1])
+    self.assertNotIn("unexpected bug", replies[1])
+    self.assertIn("Check the CI job logs or `cm-logs` artifact", replies[1])
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
@@ -695,7 +697,25 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
             ),
             False, False, VerifyStatus.ERROR, "false",
             verify_tag("failed", "finding_001"),
-            "Worker crashed with SIGKILL", "Worker crashed",
+            "Verification failed** for finding finding_001. Check the CI job"
+            " logs or `cm-logs` artifact for details.",
+            "Worker crashed with SIGKILL",
+            "Worker crashed",
+        ),
+        (
+            "launcher_error_timeout_source",
+            RecordingLauncher(
+                cache=self.cache,
+                verify_error=LauncherError(
+                    "timeout: verify exceeded 55m\nTraceback raw"
+                ),
+            ),
+            False, False, VerifyStatus.ERROR, "false",
+            verify_tag("failed", "finding_001"),
+            "Verification failed** for finding finding_001: verification timed"
+            " out. Check the CI job logs or `cm-logs` artifact for details.",
+            "Traceback raw",
+            "timeout: verify exceeded 55m Traceback raw",
         ),
         (
             "cancelled",
@@ -703,7 +723,10 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
                 cache=self.cache, verify_error=KeyboardInterrupt()
             ),
             False, False, VerifyStatus.ERROR, "false",
-            verify_tag("failed", "finding_001"), "cancelled", "cancelled",
+            verify_tag("failed", "finding_001"),
+            "Verification cancelled** for finding finding_001. You can retry",
+            None,
+            "cancelled",
         ),
         (
             "worker_not_ok",
@@ -717,13 +740,46 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
                 ],
             ),
             False, False, VerifyStatus.ERROR, "false",
-            verify_tag("failed", "finding_001"), "OOM", "OOM",
+            verify_tag("failed", "finding_001"),
+            "Verification failed** for finding finding_001. Check the CI job"
+            " logs or `cm-logs` artifact for details.",
+            "OOM",
+            "OOM",
+        ),
+        (
+            "worker_not_ok_cm_source",
+            RecordingLauncher(
+                cache=self.cache,
+                outcomes=[
+                    make_verify_outcome(
+                        "finding_001", status="ERROR",
+                        receipt_status="FAILURE",
+                        error="cm: verify exited with code 3\nraw stderr",
+                    )
+                ],
+            ),
+            False, False, VerifyStatus.ERROR, "false",
+            verify_tag("failed", "finding_001"),
+            "Verification failed** for finding finding_001: CodeMender"
+            " verification encountered an error. Check the CI job logs or"
+            " `cm-logs` artifact for details.",
+            "raw stderr",
+            "cm: verify exited with code 3 raw stderr",
         ),
     ]
-    for (
-        label, launcher, expect_ok, expect_dismissed, expect_status,
-        expect_out, expect_tag, expect_prose, expect_err,
-    ) in cases:
+    for case in cases:
+      if len(case) == 9:
+        (
+            label, launcher, expect_ok, expect_dismissed, expect_status,
+            expect_out, expect_tag, expect_prose, expect_err,
+        ) = case
+        forbidden_in_reply = None
+      else:
+        (
+            label, launcher, expect_ok, expect_dismissed, expect_status,
+            expect_out, expect_tag, expect_prose, forbidden_in_reply,
+            expect_err,
+        ) = case
       with self.subTest(case=label):
         host = InMemoryRepoHost(change_context=self.change_ctx)
         outcome = Workflow(
@@ -744,6 +800,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
           self.assertIn(
               expect_err, err_text.lower() if expect_err.islower() else err_text
           )
+          self.assertNotIn("\n", err_text)
         if label == "cancelled":
           self.assertTrue(launcher.stop_called)
         replies = [text for cid, text in host.replies if cid == "c100"]
@@ -755,8 +812,52 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
             expect_prose,
             replies[1].lower() if expect_prose.islower() else replies[1],
         )
+        if forbidden_in_reply is not None:
+          self.assertNotIn(forbidden_in_reply, replies[1])
         self.assertIsNotNone(VERIFY_TAG_RE.search(replies[0]))
         self.assertIsNotNone(VERIFY_TAG_RE.search(replies[1]))
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
+  def test_fail_verify_passes_closed_set_phrase_to_custom_renderer(
+      self,
+  ) -> None:
+    store = self.make_store()
+    cases = [
+        ("transit", "artifact transit failed"),
+        ("runner", "verification runner encountered an error"),
+        ("timeout", "verification timed out"),
+        ("cm", "CodeMender verification encountered an error"),
+        (None, None),
+    ]
+    for source, expected_clause in cases:
+      with self.subTest(source=source):
+        err = LauncherError("raw internal detail\nTraceback\n::error::bad")
+        if source is not None:
+          err.error_source = source  # type: ignore[attr-defined]
+        seen_reasons: list[str | None] = []
+
+        def _custom_reply(fid, status, reason=None):
+          del fid, status
+          seen_reasons.append(reason)
+          return f"CUSTOM REPLY: {reason}"
+
+        host = InMemoryRepoHost(change_context=self.change_ctx)
+        launcher = RecordingLauncher(cache=self.cache, verify_error=err)
+        outcome = Workflow(
+            host,
+            launcher,
+            self.config,
+            artifact_store=store,
+            render_verify_reply=_custom_reply,
+        ).run_verify("c100", "finding_001", verify_reply_id="lock-1")
+        self.assertEqual(outcome.status, VerifyStatus.ERROR)
+        self.assertEqual(
+            outcome.error, "raw internal detail Traceback : :error: :bad"
+        )
+        self.assertEqual(seen_reasons, [expected_clause])
+        self.assertNotIn("raw internal detail", host.replies[-1][1])
+        self.assertNotIn("Traceback", host.replies[-1][1])
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
   def test_dismiss_reason_forwarded_for_all_verify_statuses(self) -> None:
