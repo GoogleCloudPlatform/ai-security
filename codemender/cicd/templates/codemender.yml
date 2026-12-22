@@ -110,4 +110,3 @@ codemender-verify:
     expire_in: 7 days
     paths:
       - verified/
-      - cm-logs/

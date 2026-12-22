@@ -314,7 +314,7 @@ class TestCodemenderVerifyJob(unittest.TestCase):
             "access": "developer",
             "when": "always",
             "expire_in": "7 days",
-            "paths": ["verified/", "cm-logs/"],
+            "paths": ["verified/"],
         },
     )
 

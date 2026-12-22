@@ -153,6 +153,20 @@ class TestGitLabRunnerConfigValidation(_IsolatedEnvironTestCase):
     )
     self.assertEqual(empty_finding.verify_finding, "")
 
+    for blank in ("", "   "):
+      with self.subTest(blank_log_level=blank):
+        blank_level = runner.GitLabRunnerConfig.from_env(
+            _valid_env(CODEMENDER_LOG_LEVEL=blank)
+        )
+        self.assertEqual(blank_level.log_level, "info")
+
+    for crit in ("critical", " CRITICAL \n"):
+      with self.subTest(critical_log_level=crit):
+        crit_level = runner.GitLabRunnerConfig.from_env(
+            _valid_env(CODEMENDER_LOG_LEVEL=crit)
+        )
+        self.assertEqual(crit_level.log_level, "error")
+
     all_findings = runner.GitLabRunnerConfig.from_env(
         _valid_env(CODEMENDER_VERIFY_FINDING="all")
     )
@@ -176,9 +190,8 @@ class TestGitLabRunnerConfigValidation(_IsolatedEnvironTestCase):
   def test_invalid_optional_variables_and_cli_findings_exit_one(self) -> None:
     env_cases = (
         ("CODEMENDER_GITLAB_TOKEN", "bad token"),
-        ("CODEMENDER_LOG_LEVEL", ""),
-        ("CODEMENDER_LOG_LEVEL", "   "),
         ("CODEMENDER_LOG_LEVEL", "trace"),
+        ("CODEMENDER_LOG_LEVEL", "info\x00"),
         ("CODEMENDER_FAIL_ON_FINDINGS", "fasle"),
         ("CODEMENDER_FIX_ENABLED", "maybe"),
         ("CODEMENDER_MAX_WORKERS", "0"),
@@ -485,7 +498,7 @@ class TestCmGitLabCliEntrypoint(_IsolatedEnvironTestCase):
 
     crit_no_gl = _valid_env(CODEMENDER_LOG_LEVEL="critical")
     self.assertEqual(
-        runner.GitLabRunnerConfig.from_env(crit_no_gl).log_level, "critical"
+        runner.GitLabRunnerConfig.from_env(crit_no_gl).log_level, "error"
     )
     del crit_no_gl["CODEMENDER_GITLAB_TOKEN"]
     code, _, crit_err = _run_cli(["verify"], crit_no_gl)

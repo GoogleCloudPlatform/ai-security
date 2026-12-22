@@ -143,7 +143,7 @@ def _open_scan_resources(
       job_name=config.cloud_run_job_name,
       region=config.gcp_region,
       cache=scan_cache,
-      log_level=log_format.effective_log_level(config.log_level),
+      log_level=config.log_level,
       max_parallel=config.max_workers,
   )
 

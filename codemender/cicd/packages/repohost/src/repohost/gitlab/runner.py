@@ -54,9 +54,6 @@ DEFAULT_FIX_ENABLED = True
 DEFAULT_MAX_WORKERS = 4
 # Empty string means "scan merge-request @codemender verify replies" by default.
 DEFAULT_VERIFY_FINDING = ""
-ALLOWED_LOG_LEVELS = frozenset(
-    {"debug", "info", "warning", "error", "critical"}
-)
 
 # Env vars set while WIF credentials are active and restored afterward.
 _WIF_MANAGED_ENV_VARS = (
@@ -227,17 +224,15 @@ def _parse_optional_vars(
     env: Mapping[str, str], errors: list[str]
 ) -> tuple[str, bool, bool, int, str]:
   """Parses optional `CODEMENDER_*` settings, filling in defaults when unset."""
-  raw_level = env.get("CODEMENDER_LOG_LEVEL", DEFAULT_LOG_LEVEL)
-  level_ok = (
-      validators.non_empty_str_error(raw_level) is None
-      and raw_level.strip().lower() in ALLOWED_LOG_LEVELS
-  )
-  log_level = raw_level.strip().lower() if level_ok else DEFAULT_LOG_LEVEL
-  if not level_ok:
-    errors.append(
-        "CODEMENDER_LOG_LEVEL must be one of: debug, info, warning, error, "
-        "critical"
+  try:
+    parsed_level = log_format.parse_log_level(
+        env.get("CODEMENDER_LOG_LEVEL"), allow_critical=True
     )
+  except ValueError as exc:
+    errors.append(f"CODEMENDER_LOG_LEVEL: {exc}")
+    log_level = DEFAULT_LOG_LEVEL
+  else:
+    log_level = "error" if parsed_level == "critical" else parsed_level
 
   fail_on_findings = _parse_bool_var(
       env, "CODEMENDER_FAIL_ON_FINDINGS", DEFAULT_FAIL_ON_FINDINGS, errors
