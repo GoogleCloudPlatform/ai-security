@@ -52,6 +52,7 @@ from repohost.test_workflow_helpers import (
     single_hunk_diff,
 )
 from repohost.testing import InMemoryRepoHost
+from repohost import export as export_mod
 from repohost import workflow as wf_mod
 from repohost.workflow import (
     AttemptedTask,
@@ -117,7 +118,22 @@ class WorkflowLoggingAndHelpersTest(unittest.TestCase):
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
   def test_module_logger_name_and_cloudrun_default_log_level(self) -> None:
     self.assertEqual(wf_mod.logger.name, "repohost.workflow")
+    self.assertEqual(export_mod.logger.name, "repohost.export")
     self.assertFalse(hasattr(wf_mod, "export_scan_artifacts"))
+    for sym in (
+        "AttemptedTask",
+        "LOG_BUNDLE_DIR",
+        "LOG_BUNDLE_SUMMARY_FILE",
+        "LOG_BUNDLE_MAX_LOG_BYTES",
+        "LOG_BUNDLE_MAX_RECEIPT_BYTES",
+        "LOG_BUNDLE_MAX_SUMMARY_BYTES",
+        "LOG_BUNDLE_MAX_TOTAL_BYTES",
+        "LOG_BUNDLE_MAX_FILES",
+        "verify_cache_id",
+        "write_artifact_bytes",
+        "export_artifacts",
+    ):
+      self.assertIs(getattr(wf_mod, sym), getattr(export_mod, sym))
 
     fake_mod = types.ModuleType("launcher.cloudrun")
     fake_mod.CloudRunConfig = lambda **kw: types.SimpleNamespace(**kw)
@@ -388,7 +404,7 @@ class WorkflowExportTrackingTest(WorkflowCaseBase):
             "get_scan_meta",
             side_effect=ArtifactCacheError("corrupt meta"),
         ),
-        self.assertLogs("repohost.workflow", level="WARNING"),
+        self.assertLogs("repohost.export", level="WARNING"),
     ):
       export_artifacts(
           self.cache,
@@ -885,7 +901,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
     # 2. Unsafe verify_sarif_key is rejected with warning and falls back to
     # cache.get_receipt(v_task), which is NOT limited by max_receipt_bytes.
     out_unsafe_key = self.root / "out-unsafe-key"
-    with self.assertLogs("repohost.workflow", level="WARNING"):
+    with self.assertLogs("repohost.export", level="WARNING"):
       export_artifacts(
           self.cache,
           out_unsafe_key,
@@ -954,7 +970,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
         f"tasks/{v_task}/output/{cache_id}.sarif", b'{"verified":"hashed"}'
     )
     out_hashed = self.root / "out-hashed"
-    with self.assertLogs("repohost.workflow", level="WARNING"):
+    with self.assertLogs("repohost.export", level="WARNING"):
       export_artifacts(
           self.cache,
           out_hashed,
@@ -989,7 +1005,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
   def test_invalid_task_ids_are_skipped_with_warning(self) -> None:
     self.cache.put_bytes("tasks/find/output/runner.log", b"ok\n")
-    with self.assertLogs("repohost.workflow", level="WARNING"):
+    with self.assertLogs("repohost.export", level="WARNING"):
       export_artifacts(
           self.cache,
           self.out_dir,
@@ -1145,7 +1161,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
         ),
     )
     out_verify = self.root / "out-verify-mismatch"
-    with self.assertLogs("repohost.workflow", level="WARNING"):
+    with self.assertLogs("repohost.export", level="WARNING"):
       export_artifacts(
           self.cache,
           out_verify,
@@ -1210,7 +1226,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
 
     with (
         patch.object(self.cache, "get_tail_bytes", side_effect=_flaky_tail),
-        self.assertLogs("repohost.workflow", level="WARNING"),
+        self.assertLogs("repohost.export", level="WARNING"),
     ):
       export_artifacts(
           self.cache,
@@ -1444,7 +1460,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
         [p.name for p in _bundle_files(out_one)], ["summary.json"]
     )
     out_zero = self.root / "out-zero"
-    with self.assertLogs("repohost.workflow", level="WARNING"):
+    with self.assertLogs("repohost.export", level="WARNING"):
       export_artifacts(
           self.cache, out_zero, mode="scan", attempted_tasks=tasks, max_files=0
       )
@@ -1636,7 +1652,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
     # Tight max_total_bytes skips summary.json without evicting exported files,
     # while never exceeding max_total_bytes.
     out_too_small = self.root / "out-too-small"
-    with self.assertLogs("repohost.workflow", level="WARNING"):
+    with self.assertLogs("repohost.export", level="WARNING"):
       export_artifacts(
           self.cache,
           out_too_small,
@@ -1656,7 +1672,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
     )
 
     out_tiny_budget = self.root / "out-tiny-budget"
-    with self.assertLogs("repohost.workflow", level="WARNING"):
+    with self.assertLogs("repohost.export", level="WARNING"):
       export_artifacts(
           self.cache,
           out_tiny_budget,
@@ -1683,7 +1699,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
     # Symlinked out_dir.
     sym_out = self.root / "sym-out"
     sym_out.symlink_to(outside)
-    with self.assertLogs("repohost.workflow", level="WARNING"):
+    with self.assertLogs("repohost.export", level="WARNING"):
       export_artifacts(
           self.cache,
           sym_out,
@@ -1696,7 +1712,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
     # Regular-file out_dir.
     file_out = self.root / "file-out"
     file_out.write_text("blocker", encoding="utf-8")
-    with self.assertLogs("repohost.workflow", level="WARNING"):
+    with self.assertLogs("repohost.export", level="WARNING"):
       export_artifacts(
           self.cache,
           file_out,
@@ -1712,7 +1728,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
       out = self.root / name
       out.mkdir()
       (out / LOG_BUNDLE_DIR).symlink_to(target)
-      with self.assertLogs("repohost.workflow", level="WARNING"):
+      with self.assertLogs("repohost.export", level="WARNING"):
         export_artifacts(
             self.cache,
             out,
@@ -1730,7 +1746,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
     out_file_logs = self.root / "file-logs"
     out_file_logs.mkdir()
     (out_file_logs / LOG_BUNDLE_DIR).write_bytes(b"repo-file")
-    with self.assertLogs("repohost.workflow", level="WARNING"):
+    with self.assertLogs("repohost.export", level="WARNING"):
       export_artifacts(
           self.cache,
           out_file_logs,
@@ -1753,7 +1769,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
     (out_sym_summary / LOG_BUNDLE_DIR / LOG_BUNDLE_SUMMARY_FILE).symlink_to(
         escape_target
     )
-    with self.assertLogs("repohost.workflow", level="WARNING"):
+    with self.assertLogs("repohost.export", level="WARNING"):
       export_artifacts(
           self.cache, out_sym_summary, mode="scan", attempted_tasks=()
       )
