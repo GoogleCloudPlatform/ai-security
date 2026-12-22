@@ -30,6 +30,7 @@ from unittest.mock import MagicMock, patch
 
 from launcher.base import LauncherError
 from launcher.cache import LocalArtifactCache, ScanMetadata
+from repohost import export as export_mod
 from repohost import workflow as wf_mod
 from repohost.formatting import (
     CELL_FAILED,
@@ -776,7 +777,8 @@ class TestSharedWorkflowCompositionHelpers(unittest.TestCase):
     self.assertEqual(built.config.max_parallel, 3)
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
-  def test_export_scan_artifacts_exports_reports_and_blocks_symlinks(
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def test_export_artifacts_exports_reports_and_blocks_symlinks(
       self,
   ) -> None:
     with tempfile.TemporaryDirectory() as tmp_str:
@@ -805,7 +807,22 @@ class TestSharedWorkflowCompositionHelpers(unittest.TestCase):
       symlink_parent.symlink_to(real_parent)
       out_dir = symlink_parent / "out"
 
-      wf_mod.export_scan_artifacts(cache, out_dir)
+      attempted = (
+          export_mod.AttemptedTask("find", "find-diff"),
+          export_mod.AttemptedTask(
+              "fix-finding-001",
+              "fix",
+              finding_id="finding-001",
+              fingerprint="fp1",
+          ),
+          export_mod.AttemptedTask(
+              "fix-finding-002",
+              "fix",
+              finding_id="finding-002",
+              fingerprint="fp2",
+          ),
+      )
+      export_mod.export_artifacts(cache, out_dir, attempted_tasks=attempted)
       self.assertEqual(
           (out_dir / "report.sarif").read_bytes(), b'{"runs":[{}]}'
       )
@@ -822,23 +839,25 @@ class TestSharedWorkflowCompositionHelpers(unittest.TestCase):
           b'{"finding":2}',
       )
       self.assertFalse((out_dir / "fixes/finding-002.diff").exists())
+      self.assertTrue((out_dir / "cm-logs/summary.json").is_file())
 
       outside = root / "outside"
       outside.mkdir()
       sym_out = root / "sym_out"
       sym_out.symlink_to(outside)
-      wf_mod.export_scan_artifacts(cache, sym_out)
+      export_mod.export_artifacts(cache, sym_out, attempted_tasks=attempted)
       self.assertFalse((outside / "report.sarif").exists())
+      self.assertFalse((outside / "cm-logs").exists())
       with self.assertRaisesRegex(ValueError, "symlink"):
-        wf_mod.write_artifact_bytes(sym_out, "report.sarif", b"bad")
+        export_mod.write_artifact_bytes(sym_out, "report.sarif", b"bad")
 
       (out_dir / "link").symlink_to(outside)
       with self.assertRaisesRegex(ValueError, "symlink"):
-        wf_mod.write_artifact_bytes(out_dir, "link/escape.txt", b"bad")
+        export_mod.write_artifact_bytes(out_dir, "link/escape.txt", b"bad")
       with self.assertRaisesRegex(ValueError, "Unsafe"):
-        wf_mod.write_artifact_bytes(out_dir, "../escape.txt", b"bad")
+        export_mod.write_artifact_bytes(out_dir, "../escape.txt", b"bad")
       with self.assertRaisesRegex(ValueError, "Unsafe"):
-        wf_mod.write_artifact_bytes(out_dir, "", b"bad")
+        export_mod.write_artifact_bytes(out_dir, "", b"bad")
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0006
   def test_stop_on_signal_raises_once_without_side_effects_and_restores(

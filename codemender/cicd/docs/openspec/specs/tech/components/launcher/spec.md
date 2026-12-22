@@ -102,6 +102,9 @@ This specification is governed by and references:
 
 `Launcher` MUST be an abstract base class whose constructor accepts an `ArtifactCache` instance ([ArtifactCache](../artifact-cache/spec.md))
 via constructor dependency injection (`Launcher(cache: ArtifactCache)`).
+The constructor MUST also accept an optional `log_level` argument defaulting to
+`"info"`. It MUST validate and normalize `log_level` against
+`{"debug", "info", "warning", "error"}` and MUST reject invalid values.
 
 The `Launcher` component and all launcher backends MUST NOT
 import repository-hosting modules (`repohost`), and `Launcher` MUST NOT accept a `RepoHost` instance
@@ -182,8 +185,9 @@ over default configuration values ([Timeouts REQ-0002](../timeouts/spec.md#req-0
 `find` MUST execute the following sequential stages:
 1. **Snapshot Repository**: Stage `"shared/repo.bundle"` via `ensure_repo_snapshot(repo_dir, base_ref=base_ref)`.
 2. **Stage RunManifest**: Write `tasks/find/input/manifest.json` in the injected cache where `manifest` specifies
-   `command="find-diff"`, `task_id="find"`, `base_ref=base_ref`, and
-   `diff_workers=diff_workers`.
+   `command="find-diff"`, `task_id="find"`, `base_ref=base_ref`,
+   `diff_workers=diff_workers`, and `log_level` set to the launcher's
+   `log_level` (without passing extra flags to upstream `cm`).
 3. **Dispatch Worker**: Run task `"find"` via `run_worker("find", timeout_seconds=timeout_seconds)` to obtain `receipt`.
 4. **Evaluate Receipt**: Check `receipt.status` and `receipt.exit_code`.
    - If `receipt.exit_code != 0` or `receipt.status != "SUCCESS"`, `find` MUST raise
@@ -244,7 +248,8 @@ over default configuration values ([Timeouts REQ-0002](../timeouts/spec.md#req-0
 For each selected finding ID (`finding_id`):
 1. Construct task identifier `task_id = f"fix-{finding_id}"`.
 2. Stage `tasks/{task_id}/input/manifest.json` with `command="fix"`, `task_id=task_id`,
-   and `finding_key=f"findings/{finding_id}.sarif"`.
+   `finding_key=f"findings/{finding_id}.sarif"`, and `log_level` set to the
+   launcher's `log_level` (without passing extra flags to upstream `cm`).
 3. Dispatch execution concurrently via `run_parallel(...)`.
 4. As each worker completes, read `tasks/{task_id}/output/receipt.json`,
    `tasks/{task_id}/output/runner.log`, and `tasks/{task_id}/output/{finding_id}.diff`
@@ -287,7 +292,8 @@ dispatching workers.
 For each selected finding ID (`finding_id`):
 1. Construct task identifier `task_id = f"verify-{finding_id}"`.
 2. Stage `tasks/{task_id}/input/manifest.json` with `command="verify"`, `task_id=task_id`,
-   and `finding_key=f"findings/{finding_id}.sarif"`.
+   `finding_key=f"findings/{finding_id}.sarif"`, and `log_level` set to the
+   launcher's `log_level` (without passing extra flags to upstream `cm`).
 3. Dispatch execution concurrently via `run_parallel(...)`.
 4. As each worker completes:
    - Read `tasks/{task_id}/output/receipt.json` and `tasks/{task_id}/output/runner.log`.
@@ -362,7 +368,11 @@ MUST dispatch execution via the concrete backend while keeping outer `stdout` cl
    - `run_worker` MUST write the synthesized receipt back to
      `tasks/{task_id}/output/receipt.json` in the injected cache so
      downstream CI steps find a valid receipt.
-3. **Failure-Spill `runner.log`**: On unexpected failures or abnormal termination (including missing outputs or non-zero exits other than expected `fix` exit `3` `NO_FIX`), bounded `tasks/{task_id}/output/runner.log` tails MUST spill strictly to `stderr`.
+3. **Failure-Spill `runner.log` & Task Log Context**:
+   - On unexpected failures or abnormal termination (including a missing or unreadable receipt, or non-zero exits other than expected `fix` exit `3` `NO_FIX`), when `tasks/{task_id}/output/runner.log` exists, `run_worker` MUST fetch its tail via `ArtifactCache.get_tail_bytes` ([ArtifactCache REQ-0001](../artifact-cache/spec.md#req-0001)) rather than an unbounded read.
+   - The spilled tail MUST be capped at 64 KiB (`65,536` bytes) and the trailing `100` lines. When byte truncation occurs, the spilled text MUST start at a line boundary when the tail contains an interior newline, or otherwise avoid starting mid-UTF-8-character.
+   - `run_worker` MUST write the spill atomically to `stderr`, wrapped in a header and footer that identify `task_id` and the line count.
+   - `run_worker` MUST scope the active task logging context to `task_id` so concurrent host logs carry `[task_id]` ([RepoHost REQ-0013](../repohost/spec.md#req-0013)).
 
 #### Scenario: Synthesized Fail-Closed Receipt on Container OOM Kill
 - **GIVEN** a worker container running task `"fix-finding-001"` that gets OOM-killed (exit `137`)
@@ -455,13 +465,13 @@ MUST dispatch execution via the concrete backend while keeping outer `stdout` cl
 
 | Requirement | Description | Governing ADR / Spec | Realized Component |
 | :--- | :--- | :--- | :--- |
-| **REQ-0001** | ABC & Dependency Injection Seam (`ArtifactCache`) | [CodeMender Runner REQ-0001](../../systems/codemender-runner/spec.md#req-0001), [REQ-0003](../../systems/codemender-runner/spec.md#req-0003), ADR-0005 | `Launcher` |
+| **REQ-0001** | ABC, DI Seam (`ArtifactCache`) & `log_level` | [CodeMender Runner REQ-0001](../../systems/codemender-runner/spec.md#req-0001), [REQ-0003](../../systems/codemender-runner/spec.md#req-0003), [ArtifactCache REQ-0006](../artifact-cache/spec.md#req-0006), [RepoHost REQ-0013](../repohost/spec.md#req-0013), ADR-0005 | `Launcher` |
 | **REQ-0002** | Repository Snapshot Bundling & Transit (`ensure_repo_snapshot`) | [Security & Trust Zones REQ-0003](../../systems/security-and-trust-zones/spec.md#req-0003), [Dec 4](../../systems/security-and-trust-zones/design.md#decision-4-boundary-enforced-workspace-gitconfig-and-environment-sanitization-in-launcher), [CodeMender Runner REQ-0005](../../systems/codemender-runner/spec.md#req-0005), [Distributed Execution & Transit REQ-0001](../../systems/distributed-execution-and-transit/spec.md#req-0001) | `Launcher.ensure_repo_snapshot` |
 | **REQ-0003** | Differential Scan Orchestration (`find`) | [CodeMender Runner REQ-0003](../../systems/codemender-runner/spec.md#req-0003), [Find-Diff](../find-diff/spec.md) | `Launcher.find` |
 | **REQ-0004** | Patch Generation Generator (`fix`) | [CodeMender Runner REQ-0003](../../systems/codemender-runner/spec.md#req-0003), [REQ-0004](../../systems/codemender-runner/spec.md#req-0004), [Fix](../fix/spec.md) | `Launcher.fix` |
 | **REQ-0005** | Patch Verification Generator (`verify`) | [CodeMender Runner REQ-0003](../../systems/codemender-runner/spec.md#req-0003), [REQ-0004](../../systems/codemender-runner/spec.md#req-0004), [Verify](../verify/spec.md) | `Launcher.verify` |
 | **REQ-0006** | Bounded Concurrency Engine (`run_parallel`) | [CodeMender Runner REQ-0004](../../systems/codemender-runner/spec.md#req-0004) | `Launcher.run_parallel` |
-| **REQ-0007** | Template Dispatch & Guaranteed `ExecutionReceipt` (`run_worker`) | [CodeMender Runner REQ-0006](../../systems/codemender-runner/spec.md#req-0006), [Distributed Execution & Transit REQ-0004](../../systems/distributed-execution-and-transit/spec.md#req-0004), ADR-0002 | `Launcher.run_worker` |
+| **REQ-0007** | Template Dispatch, Guaranteed `ExecutionReceipt` & Failure Spill (`run_worker`) | [CodeMender Runner REQ-0006](../../systems/codemender-runner/spec.md#req-0006), [Distributed Execution & Transit REQ-0004](../../systems/distributed-execution-and-transit/spec.md#req-0004), [ArtifactCache REQ-0001](../artifact-cache/spec.md#req-0001), [RepoHost REQ-0013](../repohost/spec.md#req-0013), ADR-0002 | `Launcher.run_worker` |
 | **REQ-0008** | Concrete Local Backend (`LocalDockerLauncher`) | [Security & Trust Zones Dec 3](../../systems/security-and-trust-zones/design.md#decision-3-mode-switched-least-privilege-gcp-wif-local-single-sa-vs-cloud_run-coordinatorworker-dual-sa-split), [CodeMender Runner REQ-0006](../../systems/codemender-runner/spec.md#req-0006), ADR-0003, [Worker](../worker/spec.md) | `LocalDockerLauncher` |
 | **REQ-0009** | Concrete Cloud Backend (`CloudRunLauncher`) | [Security & Trust Zones REQ-0004](../../systems/security-and-trust-zones/spec.md#req-0004), [Dec 3](../../systems/security-and-trust-zones/design.md#decision-3-mode-switched-least-privilege-gcp-wif-local-single-sa-vs-cloud_run-coordinatorworker-dual-sa-split), [CodeMender Runner REQ-0002](../../systems/codemender-runner/spec.md#req-0002), [REQ-0006](../../systems/codemender-runner/spec.md#req-0006), [ArtifactCache](../artifact-cache/spec.md) | `CloudRunLauncher` |
 | **REQ-0010** | Context Management & Lifecycle (`stop`) | [Distributed Execution & Transit REQ-0005](../../systems/distributed-execution-and-transit/spec.md#req-0005), [CodeMender Runner Design](../../systems/codemender-runner/design.md), ADR-0002 | `Launcher.__enter__`, `__exit__`, `stop` |

@@ -44,7 +44,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from codemender import timeouts as _timeouts
 
 
-logger = logging.getLogger("codemender-orchestrator")
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------

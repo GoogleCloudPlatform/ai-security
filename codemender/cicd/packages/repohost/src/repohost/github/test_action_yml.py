@@ -15,6 +15,7 @@
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0003
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
 
 """Unit tests for dual-mode PKG_DIR and explicit runner_image validation in composite actions."""
 
@@ -24,6 +25,8 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+
+import yaml
 
 
 _TESTS_DIR = Path(__file__).resolve().parent
@@ -360,6 +363,75 @@ class TestCompositeActionsDualModeAndRunnerImage(unittest.TestCase):
         "CODEMENDER_MAX_PARALLEL_FIXES: ${{ inputs.max_parallel_fixes }}",
         content,
     )
+
+  # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
+  def test_both_actions_pass_log_level_to_preflight_via_env(self):
+    for action_yml in (_CODEMENDER_YML, _CODEMENDER_LOCAL_YML):
+      with self.subTest(action=action_yml.parent.name):
+        manifest = yaml.safe_load(action_yml.read_text(encoding="utf-8"))
+        steps = manifest["runs"]["steps"]
+        preflight = next(
+            (s for s in steps if s.get("name") == "Pre-flight check"), None
+        )
+        self.assertIsNotNone(preflight, "Pre-flight check step missing")
+        self.assertEqual(
+            preflight.get("env", {}).get("CODEMENDER_LOG_LEVEL"),
+            "${{ inputs.log_level }}",
+        )
+        self.assertNotIn("${{", preflight.get("run", ""))
+
+  # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
+  # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
+  def test_both_actions_upload_report_and_log_artifacts_separately(self):
+    expected_if = "always() && steps.preflight.outputs.should_run == 'true'"
+    for action_yml in (_CODEMENDER_YML, _CODEMENDER_LOCAL_YML):
+      with self.subTest(action=action_yml.parent.name):
+        manifest = yaml.safe_load(action_yml.read_text(encoding="utf-8"))
+        steps = manifest["runs"]["steps"]
+        upload_indices = [
+            i
+            for i, s in enumerate(steps)
+            if str(s.get("uses", "")).startswith("actions/upload-artifact")
+        ]
+        self.assertEqual(len(upload_indices), 2)
+        report_idx, log_idx = upload_indices
+        self.assertEqual(log_idx, report_idx + 1)
+
+        report_step = steps[report_idx]
+        log_step = steps[log_idx]
+        self.assertEqual(
+            report_step.get("name"), "Upload CodeMender report artifacts"
+        )
+        self.assertEqual(
+            log_step.get("name"), "Upload CodeMender log artifacts"
+        )
+
+        for step in (report_step, log_step):
+          self.assertEqual(step.get("if"), expected_if)
+          self.assertEqual(step.get("uses"), "actions/upload-artifact@v4")
+          step_with = step.get("with", {})
+          self.assertEqual(step_with.get("if-no-files-found"), "ignore")
+          self.assertEqual(
+              step_with.get("retention-days"),
+              "${{ inputs.artifact_retention_days }}",
+          )
+
+        report_with = report_step["with"]
+        self.assertEqual(
+            report_with["name"],
+            "codemender-report-pr-${{ github.event.pull_request.number || github.run_id }}",
+        )
+        self.assertNotIn("cm-logs", report_with["path"])
+
+        log_with = log_step["with"]
+        self.assertEqual(
+            log_with["name"],
+            "codemender-logs-pr-${{ github.event.pull_request.number || github.run_id }}",
+        )
+        self.assertEqual(
+            log_with["path"],
+            "${{ runner.temp }}/codemender-out-${{ github.run_id }}-${{ github.run_attempt }}/cm-logs",
+        )
 
   # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0001
   # Governing: docs/openspec/specs/tech/components/runner-container-packaging/spec.md#req-0005

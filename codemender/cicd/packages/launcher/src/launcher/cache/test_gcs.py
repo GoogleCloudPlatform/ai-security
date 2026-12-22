@@ -23,6 +23,8 @@
 from __future__ import annotations
 
 import errno
+import io
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -181,6 +183,10 @@ def test_importing_launcher_cache_loads_no_cloud_sdks(tmp_path: Path) -> None:
       f"cache = open_artifact_cache({cache_uri!r})",
       "cache.put_bytes('tasks/find/output/runner.log', b'ok')",
       "assert cache.get_bytes('tasks/find/output/runner.log') == b'ok'",
+      (
+          "assert cache.get_tail_bytes('tasks/find/output/runner.log', 1) =="
+          " (b'k', 2)"
+      ),
       "prefixes = ('gcsfs', 'google.cloud', 'google.auth')",
       "loaded = sorted(m for m in sys.modules if m.startswith(prefixes))",
       "print(','.join(loaded))",
@@ -254,3 +260,55 @@ def test_backend_error_translation(monkeypatch: pytest.MonkeyPatch) -> None:
       uri="gs://bucket/prefix",
   )
   assert isinstance(err, CacheConfigurationError)
+
+
+# Governing: docs/openspec/specs/tech/components/artifact-cache/spec.md#req-0001
+def test_gcs_get_tail_bytes_seeks_tail_without_cat_file_and_translates_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  mem_fs, _ = _install_fake_gcsfs(monkeypatch)
+  cache = GcsArtifactCache("gs://test-bucket/org/repo/prs/1/sha")
+  key = "tasks/find/output/runner.log"
+  full_path = f"test-bucket/org/repo/prs/1/sha/{key}"
+  data = (b"a" * 2048) + b"tail-bytes"
+  seeks: list[tuple[int, int]] = []
+
+  class _TrackingBytesIO(io.BytesIO):
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+      seeks.append((offset, whence))
+      return super().seek(offset, whence)
+
+  def _forbid_cat(*args: Any, **kwargs: Any) -> bytes:
+    raise AssertionError("cat_file must not be called by get_tail_bytes")
+
+  def _fake_open(path: str, mode: str = "rb", **kwargs: Any) -> Any:
+    del kwargs
+    assert path == full_path
+    assert mode == "rb"
+    return _TrackingBytesIO(data)
+
+  monkeypatch.setattr(mem_fs, "cat_file", _forbid_cat)
+  monkeypatch.setattr(mem_fs, "open", _fake_open)
+
+  assert cache.get_tail_bytes(key, 10) == (b"tail-bytes", len(data))
+  assert seeks == [(0, os.SEEK_END), (2048, os.SEEK_SET)]
+
+  class _Http404(Exception):
+    code = 404
+
+  monkeypatch.setattr(
+      mem_fs, "open", lambda *a, **kw: (_ for _ in ()).throw(_Http404("404"))
+  )
+  with pytest.raises(ArtifactNotFoundError) as nf_exc:
+    cache.get_tail_bytes(key, 10)
+  assert nf_exc.value.op == "get_tail_bytes"
+
+  monkeypatch.setattr(
+      mem_fs,
+      "open",
+      lambda *a, **kw: (_ for _ in ()).throw(IsADirectoryError("is dir")),
+  )
+  with pytest.raises(ArtifactNotFoundError) as dir_exc:
+    cache.get_tail_bytes("tasks/find", 10)
+  assert dir_exc.value.op == "get_tail_bytes"

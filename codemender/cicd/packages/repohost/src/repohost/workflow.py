@@ -22,6 +22,8 @@
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0009
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 
 """Host-agnostic CI Workflow Orchestrator for CodeMender."""
 
@@ -30,7 +32,6 @@ import contextlib
 import dataclasses
 import datetime
 import enum
-import hashlib
 import json
 import logging
 import os
@@ -43,6 +44,7 @@ import threading
 from typing import Any
 
 from codemender.cm import Finding
+from codemender.log_format import DEFAULT_LOG_LEVEL
 from codemender.sarif import SarifDocument, SarifError
 from codemender.vcs.git import (
     SuggestionHunk,
@@ -58,14 +60,14 @@ from launcher.base import (
     LauncherConfig,
     VerifyOutcome,
 )
-from launcher.cache import (
-    ArtifactCache,
-    ArtifactCacheError,
-    ArtifactNotFoundError,
-)
-from launcher.validators import finding_id_error
+from launcher.cache import ArtifactCache
 from repohost import formatting
 from repohost.base import RepoHost
+from repohost.export import (
+    AttemptedTask,
+    export_artifacts,
+    verify_cache_id,
+)
 from repohost.formatting import (
     CELL_FAILED,
     CELL_NO_FIX,
@@ -105,7 +107,8 @@ from repohost.store import (
     ArtifactStoreError,
 )
 
-logger = logging.getLogger("codemender-workflow")
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+logger = logging.getLogger(__name__)
 
 DEFAULT_VERIFY_LOCK_TTL_SECONDS = 45 * 60
 DEFAULT_MAX_CONCURRENT_VERIFIES = 4
@@ -511,6 +514,53 @@ class Workflow:
     self._active_findings: list[Finding] = []
     self._cell_statuses: dict[str, str] = {}
     self._cell_urls: dict[str, str] = {}
+    self._last_run_mode: str | None = None
+    self._attempted_tasks: dict[str, AttemptedTask] = {}
+    self._last_run_status: str | None = None
+    self._last_run_error: str | None = None
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def _reset_run_tracking(self, mode: str) -> None:
+    """Resets invocation-scoped task and status metadata at run start."""
+    self._last_run_mode = mode
+    self._attempted_tasks = {}
+    self._last_run_status = None
+    self._last_run_error = None
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def _record_attempted_task(
+      self,
+      task_id: str,
+      command: str,
+      *,
+      finding_id: str | None = None,
+      fingerprint: str | None = None,
+  ) -> None:
+    """Records a task ID and metadata immediately before launcher dispatch."""
+    self._attempted_tasks[task_id] = AttemptedTask(
+        task_id=task_id,
+        command=command,
+        finding_id=finding_id,
+        fingerprint=fingerprint,
+    )
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def export_artifacts(self, out_dir: str | Path | None) -> None:
+    """Exports mode outputs and the bounded `cm-logs/` bundle for the last run.
+
+    Returns without creating `out_dir` or `cm-logs/` when neither `run_find()`
+    nor `run_verify()` has been entered on this instance.
+    """
+    if self._last_run_mode is None:
+      return
+    export_artifacts(
+        getattr(self.launcher, "cache", None),
+        out_dir,
+        mode=self._last_run_mode,
+        attempted_tasks=tuple(self._attempted_tasks.values()),
+        run_status=self._last_run_status,
+        run_error=self._last_run_error,
+    )
 
   def _rendered_cell_statuses(self) -> dict[str, str]:
     """Builds summary cell display strings, linking cells with valid URLs."""
@@ -530,9 +580,13 @@ class Workflow:
       logger.warning("Could not post or update sticky summary: %s", exc)
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0006
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
   def cancel(self) -> None:
     """Cancels active workflow execution, stops launcher, and marks gates."""
     self._cancelled = True
+    if self._last_run_mode is not None and self._last_run_status is None:
+      self._last_run_status = "CANCELLED"
+      self._last_run_error = "Run was cancelled or interrupted."
     try:
       self.launcher.stop()
     except Exception as e:  # pylint: disable=broad-exception-caught
@@ -1190,6 +1244,14 @@ class Workflow:
     posted_fixes: list[Workflow._PostedFix] = []
 
     try:
+      if novel_task_ids:
+        for tid in novel_task_ids:
+          self._record_attempted_task(
+              f"fix-{tid}",
+              "fix",
+              finding_id=tid,
+              fingerprint=task_to_fp.get(tid, tid),
+          )
       fix_generator = self.launcher.fix(
           finding_ids=novel_task_ids,
           max_workers=self.config.max_parallel,
@@ -1244,6 +1306,7 @@ class Workflow:
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0002
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0003
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
   def run_find(self) -> WorkflowFindOutcome:
     """Orchestrates differential find and parallel remediation.
 
@@ -1251,6 +1314,25 @@ class Workflow:
       `WorkflowFindOutcome` summarizing find status, findings, published
       security gate state, and any fatal error.
     """
+    self._reset_run_tracking("scan")
+    try:
+      outcome = self._run_find_impl()
+    except KeyboardInterrupt:
+      self._last_run_status = "CANCELLED"
+      self._last_run_error = "Run was cancelled or interrupted."
+      raise
+    except BaseException as exc:
+      if self._last_run_status is None:
+        self._last_run_status = "ERROR"
+        self._last_run_error = str(exc) or type(exc).__name__
+      raise
+    if self._last_run_status is None:
+      self._last_run_status = outcome.status.value
+      self._last_run_error = outcome.error
+    return outcome
+
+  def _run_find_impl(self) -> WorkflowFindOutcome:
+    """Executes differential find and remediation within tracked run state."""
     if self._cancelled:
       return self._cancelled_find_outcome()
 
@@ -1288,6 +1370,7 @@ class Workflow:
       )
 
     try:
+      self._record_attempted_task("find", "find-diff")
       find_outcome = self.launcher.find(
           repo_dir=self.config.workspace_dir,
           base_ref=ctx.base_sha,
@@ -1434,11 +1517,7 @@ class Workflow:
       sarif_data: Mapping[str, Any] | None,
   ) -> str:
     """Computes a cache-safe ID and stages finding SARIF into launcher cache."""
-    if finding_id_error(finding_id) is None:
-      cache_id = finding_id
-    else:
-      digest = hashlib.sha256(finding_id.encode("utf-8")).hexdigest()[:16]
-      cache_id = f"verify_{digest}"
+    cache_id = verify_cache_id(finding_id)
 
     cache = getattr(self.launcher, "cache", None)
     if cache is not None and sarif_data is not None:
@@ -1630,6 +1709,7 @@ class Workflow:
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
   def run_verify(
       self,
       comment_id: str,
@@ -1650,6 +1730,33 @@ class Workflow:
       `WorkflowVerifyOutcome` recording verification verdict, `dismissed` flag,
       and optional reason or error.
     """
+    self._reset_run_tracking("verify")
+    try:
+      outcome = self._run_verify_impl(
+          comment_id, finding_id, verify_reply_id=verify_reply_id
+      )
+    except KeyboardInterrupt:
+      self._last_run_status = "CANCELLED"
+      self._last_run_error = "Run was cancelled or interrupted."
+      raise
+    except BaseException as exc:
+      if self._last_run_status is None:
+        self._last_run_status = "ERROR"
+        self._last_run_error = str(exc) or type(exc).__name__
+      raise
+    if self._last_run_status is None:
+      self._last_run_status = outcome.status.value
+      self._last_run_error = outcome.error
+    return outcome
+
+  def _run_verify_impl(
+      self,
+      comment_id: str,
+      finding_id: str,
+      *,
+      verify_reply_id: str | None = None,
+  ) -> WorkflowVerifyOutcome:
+    """Executes on-demand verification within tracked run state."""
     if not comment_id:
       self._safe_emit_ci_outputs({"dismissed": "false"})
       return WorkflowVerifyOutcome(
@@ -1702,6 +1809,8 @@ class Workflow:
     try:
       sarif_data, existing_comments = self._hydrate_verify_sarif(finding_id)
     except KeyboardInterrupt:
+      self._last_run_status = "CANCELLED"
+      self._last_run_error = "Verification cancelled."
       self.launcher.stop()
       return self._fail_verify(
           comment_id,
@@ -1724,6 +1833,12 @@ class Workflow:
     verify_outcome: VerifyOutcome | None = None
     try:
       cache_id = self._stage_verify_sarif(finding_id, sarif_data)
+      self._record_attempted_task(
+          f"verify-{cache_id}",
+          "verify",
+          finding_id=finding_id,
+          fingerprint=finding_id,
+      )
       outcomes = self.launcher.verify(
           repo_dir=self.config.workspace_dir,
           finding_ids=[cache_id],
@@ -1731,6 +1846,8 @@ class Workflow:
       )
       verify_outcome = next(iter(outcomes), None)
     except KeyboardInterrupt:
+      self._last_run_status = "CANCELLED"
+      self._last_run_error = "Verification cancelled."
       self.launcher.stop()
       return self._fail_verify(
           comment_id,
@@ -2140,6 +2257,7 @@ class Workflow:
 
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0001
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 # Governing: docs/openspec/specs/tech/components/runner-attribution/spec.md#req-0002
 def create_cloudrun_launcher(
     *,
@@ -2148,7 +2266,7 @@ def create_cloudrun_launcher(
     job_name: str,
     region: str,
     cache: ArtifactCache,
-    log_level: str = "info",
+    log_level: str = DEFAULT_LOG_LEVEL,
     max_parallel: int = DEFAULT_MAX_PARALLEL,
     team_id: str | None = None,
 ) -> Launcher:
@@ -2179,114 +2297,6 @@ def create_cloudrun_launcher(
       cache=cache,
       config=LauncherConfig(max_parallel=max_parallel),
   )
-
-
-def write_artifact_bytes(
-    out_root: Path, rel_path: str, data: bytes
-) -> None:
-  """Safely writes artifact bytes inside `out_root` without symlink escape."""
-  if out_root.is_symlink():
-    raise ValueError(f"Refusing symlinked artifact directory: {out_root}")
-  parts = Path(rel_path).parts
-  if not parts or rel_path.endswith(("/", "\\")):
-    raise ValueError(f"Unsafe relative artifact path: {rel_path!r}")
-  resolved_root = out_root.resolve()
-  current = resolved_root
-  for part in parts:
-    if part in ("", ".", "..") or Path(part).is_absolute():
-      raise ValueError(f"Unsafe relative artifact path: {rel_path!r}")
-    current = current / part
-    if current.is_symlink():
-      raise ValueError(f"Refusing to write through symlink: {current}")
-  resolved_target = current.resolve()
-  if not resolved_target.is_relative_to(resolved_root):
-    raise ValueError(f"Artifact path escapes out_dir: {rel_path!r}")
-  current.parent.mkdir(parents=True, exist_ok=True)
-  flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-  if hasattr(os, "O_NOFOLLOW"):
-    flags |= os.O_NOFOLLOW
-  fd = os.open(current, flags, 0o644)
-  try:
-    fh = os.fdopen(fd, "wb")
-  except Exception:
-    os.close(fd)
-    raise
-  with fh:
-    fh.write(data)
-
-
-def _export_cached_file(
-    cache: ArtifactCache,
-    out_root: Path,
-    cache_key: str,
-    relative_destination: str,
-    *,
-    skip_blank: bool = False,
-) -> None:
-  """Best-effort writes one cached artifact under `out_root` when present."""
-  try:
-    payload = cache.get_bytes(cache_key)
-    if payload and (not skip_blank or payload.strip()):
-      write_artifact_bytes(out_root, relative_destination, payload)
-  except ArtifactNotFoundError:
-    pass
-  except (ArtifactCacheError, OSError, ValueError) as error:
-    logger.warning("Could not export %s: %s", relative_destination, error)
-
-
-# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
-def export_scan_artifacts(
-    cache: ArtifactCache | None,
-    out_dir: str | Path | None,
-) -> None:
-  """Exports `report.sarif`, `report.md`, `findings/*.sarif`, `fixes/*.diff`."""
-  if cache is None or not out_dir or not str(out_dir).strip():
-    return
-  out_root = Path(out_dir).expanduser()
-  if out_root.is_symlink():
-    logger.warning(
-        "Refusing symlinked artifact output directory: %s", out_root
-    )
-    return
-  try:
-    out_root.mkdir(parents=True, exist_ok=True)
-  except OSError as error:
-    logger.warning("Could not create artifact output directory: %s", error)
-    return
-
-  for cache_key, relative_destination in (
-      ("tasks/find/output/report.sarif", "report.sarif"),
-      ("tasks/find/output/report.md", "report.md"),
-  ):
-    _export_cached_file(cache, out_root, cache_key, relative_destination)
-
-  try:
-    scan_meta = cache.get_scan_meta()
-  except ArtifactNotFoundError as error:
-    logger.debug("No scan metadata to export per-finding files: %s", error)
-    return
-  except ArtifactCacheError as error:
-    logger.warning(
-        "Could not read scan metadata to export per-finding files: %s",
-        error,
-    )
-    return
-
-  for finding_id in scan_meta.finding_ids:
-    _export_cached_file(
-        cache,
-        out_root,
-        f"findings/{finding_id}.sarif",
-        f"findings/{finding_id}.sarif",
-    )
-    # Skip blank diffs because they indicate the fix produced no patch.
-    _export_cached_file(
-        cache,
-        out_root,
-        f"tasks/fix-{finding_id}/output/{finding_id}.diff",
-        f"fixes/{finding_id}.diff",
-        skip_blank=True,
-    )
 
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0006

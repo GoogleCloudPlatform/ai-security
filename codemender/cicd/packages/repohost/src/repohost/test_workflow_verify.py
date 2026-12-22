@@ -276,7 +276,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     store = InMemoryArtifactStore(
         {"finding_001": sarif}, default_change_id="123"
     )
-    with self.assertNoLogs("codemender-workflow", level="WARNING"):
+    with self.assertNoLogs("repohost.workflow", level="WARNING"):
       host, launcher, outcome = self.run_verify_case(
           status="VERIFIED", store=store, wrap_host=True
       )
@@ -320,7 +320,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
             body=default_render_summary([finding], {"finding_001": "Fixed"}),
         ),
     ]
-    with self.assertLogs("codemender-workflow", level="WARNING") as cm:
+    with self.assertLogs("repohost.workflow", level="WARNING") as cm:
       _, _, outcome = self.run_verify_case(
           existing=existing, store=InMemoryArtifactStore()
       )
@@ -342,7 +342,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
   def test_artifact_store_error_logs_warning_and_falls_back(self) -> None:
     store = MagicMock()
     store.get_finding_sarif.side_effect = ArtifactStoreError("store timeout")
-    with self.assertLogs("codemender-workflow", level="WARNING") as cm:
+    with self.assertLogs("repohost.workflow", level="WARNING") as cm:
       host, _, outcome = self.run_verify_case(store=store)
 
     self.assertTrue(outcome.ok)
@@ -370,7 +370,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     )
     wf = Workflow(host, launcher, self.config, artifact_store=store)
 
-    with self.assertLogs("codemender-workflow", level="ERROR"):
+    with self.assertLogs("repohost.workflow", level="ERROR"):
       with self.assertRaises(RuntimeError):
         wf.run_verify("c100", "finding_001")
 
@@ -410,7 +410,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
   def test_no_artifact_store_logs_warning_and_stages_reconstructed(
       self,
   ) -> None:
-    with self.assertLogs("codemender-workflow", level="WARNING") as cm:
+    with self.assertLogs("repohost.workflow", level="WARNING") as cm:
       _, _, outcome = self.run_verify_case(store=None)
 
     self.assertTrue(outcome.ok)
@@ -442,7 +442,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
             "c2", kind="summary", body=spoofed_summary, is_bot_comment=False
         ),
     ]
-    with self.assertLogs("codemender-workflow", level="WARNING"):
+    with self.assertLogs("repohost.workflow", level="WARNING"):
       self.run_verify_case(
           "fp_001", comment_id="c1", status="VERIFIED", existing=existing
       )
@@ -467,7 +467,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
             ),
         ),
     ]
-    with self.assertLogs("codemender-workflow", level="WARNING"):
+    with self.assertLogs("repohost.workflow", level="WARNING"):
       self.run_verify_case(
           "fp_001", comment_id="c_patch", status="VERIFIED", existing=existing
       )
@@ -486,7 +486,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
         "| :--- | :--- | :--- | :--- | :--- |\n"
         "| fp_002 | CWE-89 | src/db/query.py:42-45 | SQL Injection | Fixed |\n"
     )
-    with self.assertLogs("codemender-workflow", level="WARNING"):
+    with self.assertLogs("repohost.workflow", level="WARNING"):
       self.run_verify_case(
           "fp_002", status="VERIFIED",
           existing=[make_comment("c_sum", kind="summary", body=sticky_body)],
@@ -531,7 +531,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
             ),
             make_comment("c_sum", kind="summary", body=sticky_body),
         ]
-        with self.assertLogs("codemender-workflow", level="WARNING"):
+        with self.assertLogs("repohost.workflow", level="WARNING"):
           self.run_verify_case(
               "aabbcc112233", status="VERIFIED", existing=existing
           )
@@ -553,7 +553,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     )
     wf = Workflow(host, launcher, self.config, artifact_store=None)
 
-    with self.assertLogs("codemender-workflow", level="WARNING") as cm:
+    with self.assertLogs("repohost.workflow", level="WARNING") as cm:
       outcome = wf.run_verify("c100", "finding_001")
 
     self.assertTrue(outcome.ok)
@@ -924,7 +924,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     )
     wf = Workflow(host, launcher, self.config, artifact_store=self.make_store())
 
-    with self.assertLogs("codemender-workflow", level="WARNING") as cm:
+    with self.assertLogs("repohost.workflow", level="WARNING") as cm:
       outcome = wf.run_verify("c100", "finding_001")
 
     self.assertTrue(outcome.ok)
@@ -997,7 +997,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
         artifact_store=InMemoryArtifactStore(),
     )
 
-    with self.assertLogs("codemender-workflow", level="WARNING"):
+    with self.assertLogs("repohost.workflow", level="WARNING"):
       outcome = wf.run_verify("c100", fid, verify_reply_id="reply-1")
 
     self.assertTrue(outcome.ok)
@@ -1176,7 +1176,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
         make_comment("c_sum_1", kind="summary", body=first_summary),
         make_comment("c_sum_2", kind="summary", body=second_summary),
     ]
-    with self.assertLogs("codemender-workflow", level="WARNING"):
+    with self.assertLogs("repohost.workflow", level="WARNING"):
       host, _, outcome = self.run_verify_case(existing=existing, store=None)
 
     self.assertTrue(outcome.ok)
@@ -1212,7 +1212,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     wf = Workflow(
         host, launcher, self.config, artifact_store=self.make_store()
     )
-    with self.assertLogs("codemender-workflow", level="ERROR"):
+    with self.assertLogs("repohost.workflow", level="ERROR"):
       outcome = wf.run_verify("c100", "finding_001")
 
     self.assertFalse(outcome.ok)
@@ -1232,7 +1232,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     wf2 = Workflow(
         host2, launcher2, self.config, artifact_store=self.make_store()
     )
-    with self.assertLogs("codemender-workflow", level="ERROR"):
+    with self.assertLogs("repohost.workflow", level="ERROR"):
       outcome2 = wf2.run_verify("c100", "finding_001")
 
     self.assertFalse(outcome2.ok)
@@ -1251,7 +1251,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     wf3 = Workflow(
         host3, launcher3, self.config, artifact_store=self.make_store()
     )
-    with self.assertLogs("codemender-workflow", level="WARNING"):
+    with self.assertLogs("repohost.workflow", level="WARNING"):
       outcome3 = wf3.run_verify(
           "c100", "finding_001", verify_reply_id="reply-1"
       )

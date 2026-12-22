@@ -44,7 +44,7 @@ from repohost.base import RepoHost
 from repohost.formatting import UNTESTED_NOTE, same_lines_note
 from repohost.models import SuggestedEdit
 
-logger = logging.getLogger("codemender-github-actions")
+logger = logging.getLogger(__name__)
 
 # Fix outcomes and Sticky-comment Fix column statuses.
 FIXED = "fixed"
