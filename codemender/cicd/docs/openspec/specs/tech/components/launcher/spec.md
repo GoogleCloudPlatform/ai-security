@@ -369,7 +369,7 @@ MUST dispatch execution via the concrete backend while keeping outer `stdout` cl
      `tasks/{task_id}/output/receipt.json` in the injected cache so
      downstream CI steps find a valid receipt.
 3. **Failure-Spill `runner.log` & Task Log Context**:
-   - On unexpected failures or abnormal termination (including missing outputs or non-zero exits other than expected `fix` exit `3` `NO_FIX`), when `tasks/{task_id}/output/runner.log` exists, `run_worker` MUST fetch its tail via `ArtifactCache.get_tail_bytes` ([ArtifactCache REQ-0001](../artifact-cache/spec.md#req-0001)) rather than an unbounded read.
+   - On unexpected failures or abnormal termination (including a missing or unreadable receipt, or non-zero exits other than expected `fix` exit `3` `NO_FIX`), when `tasks/{task_id}/output/runner.log` exists, `run_worker` MUST fetch its tail via `ArtifactCache.get_tail_bytes` ([ArtifactCache REQ-0001](../artifact-cache/spec.md#req-0001)) rather than an unbounded read.
    - The spilled tail MUST be capped at 64 KiB (`65,536` bytes) and the trailing `100` lines. When byte truncation occurs, the spilled text MUST align to an interior newline boundary (a newline before the final byte of the fetched tail) unless the fetched tail contains no interior newline, in which case leading UTF-8 continuation bytes (`0x80`–`0xBF`) MUST be stripped.
    - `run_worker` MUST write the spill atomically to `stderr`, wrapped in a header and footer that identify `task_id` and the line count.
    - `run_worker` MUST scope the active task logging context to `task_id` so concurrent host logs carry `[task_id]` ([RepoHost REQ-0013](../repohost/spec.md#req-0013)).
