@@ -806,7 +806,22 @@ class TestSharedWorkflowCompositionHelpers(unittest.TestCase):
       symlink_parent.symlink_to(real_parent)
       out_dir = symlink_parent / "out"
 
-      wf_mod.export_artifacts(cache, out_dir)
+      attempted = (
+          wf_mod.AttemptedTask("find", "find-diff"),
+          wf_mod.AttemptedTask(
+              "fix-finding-001",
+              "fix",
+              finding_id="finding-001",
+              fingerprint="fp1",
+          ),
+          wf_mod.AttemptedTask(
+              "fix-finding-002",
+              "fix",
+              finding_id="finding-002",
+              fingerprint="fp2",
+          ),
+      )
+      wf_mod.export_artifacts(cache, out_dir, attempted_tasks=attempted)
       self.assertEqual(
           (out_dir / "report.sarif").read_bytes(), b'{"runs":[{}]}'
       )
@@ -829,7 +844,7 @@ class TestSharedWorkflowCompositionHelpers(unittest.TestCase):
       outside.mkdir()
       sym_out = root / "sym_out"
       sym_out.symlink_to(outside)
-      wf_mod.export_artifacts(cache, sym_out)
+      wf_mod.export_artifacts(cache, sym_out, attempted_tasks=attempted)
       self.assertFalse((outside / "report.sarif").exists())
       self.assertFalse((outside / "cm-logs").exists())
       with self.assertRaisesRegex(ValueError, "symlink"):

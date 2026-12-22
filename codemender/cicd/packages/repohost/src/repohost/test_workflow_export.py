@@ -29,9 +29,10 @@ from unittest.mock import MagicMock, patch
 
 from artifactstore.testing import InMemoryArtifactStore
 from codemender.log_format import DEFAULT_LOG_LEVEL
-from launcher.base import Launcher, LauncherError
+from launcher.base import Launcher, LauncherError, VerifyOutcome
 from launcher.cache import (
     ArtifactCacheError,
+    ExecutionReceipt,
     LocalArtifactCache,
     ScanMetadata,
 )
@@ -53,10 +54,12 @@ from repohost.test_workflow_helpers import (
 from repohost.testing import InMemoryRepoHost
 from repohost import workflow as wf_mod
 from repohost.workflow import (
+    AttemptedTask,
     LOG_BUNDLE_DIR,
     LOG_BUNDLE_MAX_FILES,
     LOG_BUNDLE_MAX_LOG_BYTES,
     LOG_BUNDLE_MAX_RECEIPT_BYTES,
+    LOG_BUNDLE_MAX_SUMMARY_BYTES,
     LOG_BUNDLE_MAX_TOTAL_BYTES,
     LOG_BUNDLE_SUMMARY_FILE,
     TriggerEvent,
@@ -138,6 +141,7 @@ class WorkflowLoggingAndHelpersTest(unittest.TestCase):
     self.assertEqual(LOG_BUNDLE_SUMMARY_FILE, "summary.json")
     self.assertEqual(LOG_BUNDLE_MAX_LOG_BYTES, 5 * 1024 * 1024)
     self.assertEqual(LOG_BUNDLE_MAX_RECEIPT_BYTES, 1 * 1024 * 1024)
+    self.assertEqual(LOG_BUNDLE_MAX_SUMMARY_BYTES, 1 * 1024 * 1024)
     self.assertEqual(LOG_BUNDLE_MAX_TOTAL_BYTES, 50 * 1024 * 1024)
     self.assertEqual(LOG_BUNDLE_MAX_FILES, 100)
 
@@ -161,6 +165,8 @@ class WorkflowLoggingAndHelpersTest(unittest.TestCase):
     for bad_kw in (
         {"max_log_bytes": -1},
         {"max_receipt_bytes": -2},
+        {"max_summary_bytes": -1},
+        {"max_summary_bytes": False},
         {"max_total_bytes": True},
         {"max_files": -1},
     ):
@@ -312,9 +318,12 @@ class WorkflowExportTrackingTest(WorkflowCaseBase):
             "max_files": LOG_BUNDLE_MAX_FILES,
             "max_log_bytes": LOG_BUNDLE_MAX_LOG_BYTES,
             "max_receipt_bytes": LOG_BUNDLE_MAX_RECEIPT_BYTES,
+            "max_summary_bytes": LOG_BUNDLE_MAX_SUMMARY_BYTES,
             "max_total_bytes": LOG_BUNDLE_MAX_TOTAL_BYTES,
         },
     )
+    self.assertEqual(summary["task_count"], 3)
+    self.assertEqual(summary["omitted_tasks"], 0)
     files_on_disk = _bundle_files(self.out_dir)
     self.assertEqual(summary["exported_files"], len(files_on_disk))
     self.assertEqual(
@@ -385,8 +394,7 @@ class WorkflowExportTrackingTest(WorkflowCaseBase):
           self.cache,
           self.out_dir,
           mode="scan",
-          task_ids=("find",),
-          task_commands={"find": "find-diff"},
+          attempted_tasks=(AttemptedTask("find", "find-diff"),),
       )
     self.assertEqual(
         (self.out_dir / "cm-logs/tasks/find/runner.log").read_bytes(),
@@ -495,6 +503,13 @@ class WorkflowExportTrackingTest(WorkflowCaseBase):
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
   def test_cancelled_verify_runs_record_cancelled_status(self) -> None:
+    # Seed a stale verified SARIF from a prior run on the shared cache prefix.
+    # Pre-dispatch cancelled verifies MUST NOT export it.
+    self.cache.put_bytes(
+        "tasks/verify-finding-001/output/finding-001.sarif",
+        b'{"stale":"prior-run"}',
+    )
+
     # 1. KeyboardInterrupt during SARIF hydration returns ERROR outcome but
     # records CANCELLED in cm-logs/summary.json with no tasks dispatched.
     bad_store = MagicMock()
@@ -511,6 +526,7 @@ class WorkflowExportTrackingTest(WorkflowCaseBase):
     self.assertEqual(summary_hydrate["status"], "CANCELLED")
     self.assertEqual(summary_hydrate["error"], "Verification cancelled.")
     self.assertEqual(summary_hydrate["tasks"], [])
+    self.assertFalse((out_hydrate / "verified").exists())
 
     # 2. KeyboardInterrupt during launcher.verify() records CANCELLED and
     # exports the attempted verify task's partial log.
@@ -543,7 +559,7 @@ class WorkflowExportTrackingTest(WorkflowCaseBase):
     )
 
     # 3. Uncaught KeyboardInterrupt before hydration propagates and records
-    # CANCELLED with empty tasks.
+    # CANCELLED with empty tasks and no stale verified SARIF export.
     host_ki = InMemoryRepoHost(change_context=self.change_ctx)
     wf_ki = Workflow(host_ki, self.launcher, self.config, artifact_store=store)
     with (
@@ -560,6 +576,157 @@ class WorkflowExportTrackingTest(WorkflowCaseBase):
     self.assertEqual(summary_ki["status"], "CANCELLED")
     self.assertEqual(summary_ki["error"], "Run was cancelled or interrupted.")
     self.assertEqual(summary_ki["tasks"], [])
+    self.assertFalse((out_ki / "verified").exists())
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def test_scan_mode_gates_reports_and_fix_diffs_on_attempted_tasks(
+      self,
+  ) -> None:
+    # Seed stale reports, findings, and fix diffs on the shared cache prefix.
+    self.cache.put_bytes("tasks/find/output/report.sarif", b'{"runs":[{}]}')
+    self.cache.put_bytes("tasks/find/output/report.md", b"# Stale\n")
+    self.cache.put_scan_meta(
+        ScanMetadata(
+            base_ref=VALID_BASE_SHA,
+            head_sha=VALID_HEAD_SHA,
+            finding_ids=("finding-001", "finding-002"),
+            fingerprints={"finding-001": "fp-one", "finding-002": "fp-two"},
+        )
+    )
+    self.cache.put_bytes("findings/finding-001.sarif", b'{"id":1}')
+    self.cache.put_bytes("findings/finding-002.sarif", b'{"id":2}')
+    self.cache.put_bytes(
+        "tasks/fix-finding-001/output/finding-001.diff", b"+stale-1\n"
+    )
+    self.cache.put_bytes(
+        "tasks/fix-finding-002/output/finding-002.diff", b"+fresh-2\n"
+    )
+
+    # 1. Scan failing before `find` is dispatched exports no mode artifacts.
+    bad_host = InMemoryRepoHost(
+        change_context=make_change_context(
+            change_id="1", base_sha="not-a-sha", head_sha=""
+        )
+    )
+    wf_pre = Workflow(bad_host, self.launcher, self.config)
+    with self.assertLogs("repohost.workflow", level="ERROR"):
+      wf_pre.run_find()
+    out_pre = self.workspace / "out-pre-find"
+    wf_pre.export_artifacts(out_pre)
+    self.assertFalse((out_pre / "report.sarif").exists())
+    self.assertFalse((out_pre / "report.md").exists())
+    self.assertFalse((out_pre / "findings").exists())
+    self.assertFalse((out_pre / "fixes").exists())
+
+    # 2. Scan with fix_enabled=False exports reports + findings but no diffs.
+    sarif = make_sarif([
+        {
+            "finding_id": "finding-001",
+            "fingerprint": "fp-one",
+            "path": "src/app.py",
+        },
+        {
+            "finding_id": "finding-002",
+            "fingerprint": "fp-two",
+            "path": "src/db.py",
+        },
+    ])
+    self.launcher.find.return_value = make_find_outcome(
+        sarif_report=sarif,
+        finding_ids=("finding-001", "finding-002"),
+        fingerprints={"finding-001": "fp-one", "finding-002": "fp-two"},
+    )
+    no_fix_cfg = WorkflowConfig(
+        workspace_dir=self.workspace, fix_enabled=False
+    )
+    wf_nofix = Workflow(self.host, self.launcher, no_fix_cfg)
+    wf_nofix.run_find()
+    out_nofix = self.workspace / "out-nofix"
+    wf_nofix.export_artifacts(out_nofix)
+    self.assertTrue((out_nofix / "report.sarif").is_file())
+    self.assertTrue((out_nofix / "report.md").is_file())
+    self.assertTrue((out_nofix / "findings/finding-001.sarif").is_file())
+    self.assertTrue((out_nofix / "findings/finding-002.sarif").is_file())
+    self.assertFalse((out_nofix / "fixes").exists())
+
+    # 3. Direct export with only fix-finding-002 attempted skips stale fix-1.
+    out_partial = self.workspace / "out-partial-fix"
+    export_artifacts(
+        self.cache,
+        out_partial,
+        mode="scan",
+        attempted_tasks=(
+            AttemptedTask("find", "find-diff"),
+            AttemptedTask(
+                "fix-finding-002",
+                "fix",
+                finding_id="finding-002",
+                fingerprint="fp-two",
+            ),
+        ),
+    )
+    self.assertTrue((out_partial / "report.sarif").is_file())
+    self.assertFalse((out_partial / "fixes/finding-001.diff").exists())
+    self.assertEqual(
+        (out_partial / "fixes/finding-002.diff").read_bytes(), b"+fresh-2\n"
+    )
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def test_verify_reuses_outcome_receipt_sarif_even_when_cached_receipt_oversized(
+      self,
+  ) -> None:
+    custom_key = "tasks/verify-finding-001/output/custom-verified.sarif"
+    self.cache.put_bytes(custom_key, b'{"verified":"from-outcome"}')
+    # Write an oversized (>1 MiB) receipt in cache so cm-logs marks it oversized.
+    oversized_receipt = _receipt_bytes(
+        task_id="verify-finding-001",
+        command="verify",
+        artifacts={"sarif": custom_key},
+        extra={"padding": "x" * (LOG_BUNDLE_MAX_RECEIPT_BYTES + 1024)},
+    )
+    self.cache.put_bytes(
+        "tasks/verify-finding-001/output/receipt.json", oversized_receipt
+    )
+    self.cache.put_bytes("tasks/verify-finding-001/output/runner.log", b"ok\n")
+
+    store = InMemoryArtifactStore(
+        {"finding-001": single_finding_sarif("finding-001")}
+    )
+    verify_receipt = ExecutionReceipt(
+        status="SUCCESS",
+        exit_code=0,
+        command="verify",
+        task_id="verify-finding-001",
+        started_at="2026-12-18T00:00:00Z",
+        completed_at="2026-12-18T00:00:01Z",
+        artifacts={"sarif": custom_key},
+    )
+    self.launcher.verify.return_value = iter([
+        VerifyOutcome(
+            finding_id="finding-001",
+            status="DISMISSED",
+            verified_sarif={"runs": []},
+            receipt=verify_receipt,
+        )
+    ])
+
+    wf = Workflow(self.host, self.launcher, self.config, artifact_store=store)
+    outcome = wf.run_verify("c1", "finding-001")
+    self.assertTrue(outcome.ok)
+
+    with patch.object(
+        self.cache, "get_receipt", wraps=self.cache.get_receipt
+    ) as spy_get_receipt:
+      wf.export_artifacts(self.out_dir)
+
+    spy_get_receipt.assert_not_called()
+    self.assertEqual(
+        (self.out_dir / "verified/finding-finding-001.sarif").read_bytes(),
+        b'{"verified":"from-outcome"}',
+    )
+    summary = _read_summary(self.out_dir)
+    self.assertTrue(summary["truncated"])
+    self.assertEqual(summary["tasks"][0]["receipt"]["status"], "oversized")
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
   def test_workflow_reuse_resets_tracked_state(self) -> None:
@@ -621,7 +788,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
     self.temp_dir.cleanup()
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
-  def test_scan_infers_fix_finding_id_and_fingerprint_from_scan_meta(
+  def test_attempted_tasks_recorded_metadata_used_directly_and_deduplicated(
       self,
   ) -> None:
     self.cache.put_scan_meta(
@@ -640,19 +807,40 @@ class StatelessExportArtifactsTest(unittest.TestCase):
         self.cache,
         self.out_dir,
         mode="scan",
-        task_ids=("fix-finding-007", "fix-finding-007"),
+        attempted_tasks=(
+            AttemptedTask(
+                "fix-finding-007",
+                "fix",
+                finding_id="finding-007",
+                fingerprint="fp-recorded-007",
+            ),
+            AttemptedTask(
+                "fix-finding-007",
+                "fix",
+                finding_id="finding-999",
+                fingerprint="fp-dup-ignored",
+            ),
+            AttemptedTask("fix-no-meta", "fix"),
+        ),
     )
     summary = _read_summary(self.out_dir)
-    self.assertEqual(len(summary["tasks"]), 1)
-    task = summary["tasks"][0]
-    self.assertEqual(task["finding_id"], "finding-007")
-    self.assertEqual(task["fingerprint"], "fp-meta-007")
+    self.assertEqual(summary["task_count"], 2)
+    self.assertEqual(summary["omitted_tasks"], 0)
+    by_id = {t["task_id"]: t for t in summary["tasks"]}
+    self.assertEqual(by_id["fix-finding-007"]["finding_id"], "finding-007")
+    self.assertEqual(
+        by_id["fix-finding-007"]["fingerprint"], "fp-recorded-007"
+    )
+    # Must NOT reconstruct finding_id or fingerprint from task name/scan_meta.
+    self.assertIsNone(by_id["fix-no-meta"]["finding_id"])
+    self.assertIsNone(by_id["fix-no-meta"]["fingerprint"])
+    self.assertEqual(by_id["fix-no-meta"]["command"], "fix")
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
-  def test_verify_exports_safe_and_hashed_ids_and_custom_receipt_sarif(
+  def test_verify_exports_safe_and_hashed_ids_and_sarif_key_fallbacks(
       self,
   ) -> None:
-    # Safe ID using receipt.artifacts["sarif"] (single receipt read).
+    # 1. Explicit safe verify_sarif_key exports directly without cache.get_receipt.
     custom_key = "tasks/verify-finding-001/output/custom-verified.sarif"
     self.cache.put_bytes(custom_key, b'{"verified":"custom"}')
     self.cache.put_bytes(
@@ -665,32 +853,92 @@ class StatelessExportArtifactsTest(unittest.TestCase):
     )
     self.cache.put_bytes("tasks/verify-finding-001/output/runner.log", b"ok\n")
     with patch.object(
-        self.cache, "get_tail_bytes", wraps=self.cache.get_tail_bytes
-    ) as spy_tail:
+        self.cache, "get_receipt", wraps=self.cache.get_receipt
+    ) as spy_receipt:
       export_artifacts(
           self.cache,
           self.out_dir,
           mode="verify",
-          task_ids=("verify-finding-001",),
+          attempted_tasks=(
+              AttemptedTask(
+                  "verify-finding-001",
+                  "verify",
+                  finding_id="finding-001",
+                  fingerprint="finding-001",
+              ),
+          ),
           verify_finding_id="finding-001",
-          task_finding_ids={"verify-finding-001": "finding-001"},
-          task_fingerprints={"verify-finding-001": "finding-001"},
+          verify_sarif_key=custom_key,
           run_status="DISMISSED",
       )
-    receipt_reads = [
-        c for c in spy_tail.call_args_list if c.args[0].endswith("receipt.json")
-    ]
-    self.assertEqual(len(receipt_reads), 1)
+    spy_receipt.assert_not_called()
     self.assertEqual(
         (self.out_dir / "verified/finding-finding-001.sarif").read_bytes(),
         b'{"verified":"custom"}',
     )
     self.assertTrue(
-        (self.out_dir / "cm-logs/tasks/verify-finding-001/receipt.json").is_file()
+        (
+            self.out_dir / "cm-logs/tasks/verify-finding-001/receipt.json"
+        ).is_file()
     )
 
-    # Hashed ID (contains '.' and ':') using default output SARIF path and
-    # unsafe artifacts["sarif"] fallback.
+    # 2. Unsafe verify_sarif_key is rejected with warning and falls back to
+    # cache.get_receipt(v_task), which is NOT limited by max_receipt_bytes.
+    out_unsafe_key = self.root / "out-unsafe-key"
+    with self.assertLogs("repohost.workflow", level="WARNING"):
+      export_artifacts(
+          self.cache,
+          out_unsafe_key,
+          mode="verify",
+          attempted_tasks=(
+              AttemptedTask(
+                  "verify-finding-001",
+                  "verify",
+                  finding_id="finding-001",
+                  fingerprint="finding-001",
+              ),
+          ),
+          verify_finding_id="finding-001",
+          verify_sarif_key="../escape.sarif",
+          max_receipt_bytes=20,
+      )
+    self.assertEqual(
+        (out_unsafe_key / "verified/finding-finding-001.sarif").read_bytes(),
+        b'{"verified":"custom"}',
+    )
+    self.assertEqual(
+        _read_summary(out_unsafe_key)["tasks"][0]["receipt"]["status"],
+        "oversized",
+    )
+
+    # 3. verify_sarif_key=None falls back to cache.get_receipt(v_task) even
+    # when cached receipt exceeds max_receipt_bytes.
+    out_cache_fallback = self.root / "out-cache-fallback"
+    export_artifacts(
+        self.cache,
+        out_cache_fallback,
+        mode="verify",
+        attempted_tasks=(
+            AttemptedTask(
+                "verify-finding-001",
+                "verify",
+                finding_id="finding-001",
+                fingerprint="finding-001",
+            ),
+        ),
+        verify_finding_id="finding-001",
+        verify_sarif_key=None,
+        max_receipt_bytes=20,
+    )
+    self.assertEqual(
+        (
+            out_cache_fallback / "verified/finding-finding-001.sarif"
+        ).read_bytes(),
+        b'{"verified":"custom"}',
+    )
+
+    # 4. Hashed ID with unsafe artifacts["sarif"] in cached receipt falls back
+    # to default output SARIF path.
     raw_id = "rule.cwe:42"
     cache_id = verify_cache_id(raw_id)
     v_task = f"verify-{cache_id}"
@@ -711,7 +959,11 @@ class StatelessExportArtifactsTest(unittest.TestCase):
           self.cache,
           out_hashed,
           mode="verify",
-          task_ids=(v_task,),
+          attempted_tasks=(
+              AttemptedTask(
+                  v_task, "verify", finding_id=raw_id, fingerprint=raw_id
+              ),
+          ),
           verify_finding_id=raw_id,
       )
     self.assertEqual(
@@ -722,6 +974,18 @@ class StatelessExportArtifactsTest(unittest.TestCase):
         (out_hashed / f"cm-logs/tasks/{v_task}/receipt.json").is_file()
     )
 
+    # 5. Unattempted verify task does NOT export stale verified SARIF.
+    out_unattempted = self.root / "out-verify-unattempted"
+    export_artifacts(
+        self.cache,
+        out_unattempted,
+        mode="verify",
+        attempted_tasks=(),
+        verify_finding_id="finding-001",
+        verify_sarif_key=custom_key,
+    )
+    self.assertFalse((out_unattempted / "verified").exists())
+
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
   def test_invalid_task_ids_are_skipped_with_warning(self) -> None:
     self.cache.put_bytes("tasks/find/output/runner.log", b"ok\n")
@@ -730,7 +994,12 @@ class StatelessExportArtifactsTest(unittest.TestCase):
           self.cache,
           self.out_dir,
           mode="scan",
-          task_ids=("../evil", "a/b", ".tmp.x", "find"),
+          attempted_tasks=(
+              AttemptedTask("../evil", "fix"),
+              AttemptedTask("a/b", "fix"),
+              AttemptedTask(".tmp.x", "fix"),
+              AttemptedTask("find", "find-diff"),
+          ),
       )
     summary = _read_summary(self.out_dir)
     self.assertEqual([t["task_id"] for t in summary["tasks"]], ["find"])
@@ -741,8 +1010,9 @@ class StatelessExportArtifactsTest(unittest.TestCase):
     non_object = b"[1, 2, 3]\n"
     empty_receipt = b""
     additive = (
-        b'{"status": "SUCCESS", "exit_code": true, "command": "fix",'
-        b' "duration_seconds": NaN, "future_field": {"nested": 42}}\n'
+        b'{"task_id": "fix-add", "status": "SUCCESS", "exit_code": true,'
+        b' "command": "fix", "duration_seconds": NaN,'
+        b' "future_field": {"nested": 42}}\n'
     )
     self.cache.put_bytes("tasks/fix-bad/output/receipt.json", malformed)
     self.cache.put_bytes("tasks/fix-list/output/receipt.json", non_object)
@@ -753,7 +1023,12 @@ class StatelessExportArtifactsTest(unittest.TestCase):
         self.cache,
         self.out_dir,
         mode="scan",
-        task_ids=("fix-bad", "fix-list", "fix-empty", "fix-add"),
+        attempted_tasks=(
+            AttemptedTask("fix-bad", "fix"),
+            AttemptedTask("fix-list", "fix"),
+            AttemptedTask("fix-empty", "fix"),
+            AttemptedTask("fix-add", "fix"),
+        ),
     )
     self.assertEqual(
         (self.out_dir / "cm-logs/tasks/fix-bad/receipt.json").read_bytes(),
@@ -783,6 +1058,114 @@ class StatelessExportArtifactsTest(unittest.TestCase):
     self.assertEqual(by_id["fix-add"]["status"], "SUCCESS")
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def test_receipt_task_id_mismatch_preserved_raw_and_untrusted(self) -> None:
+    mismatched = _receipt_bytes(
+        task_id="fix-other",
+        command="forged-cmd",
+        status="SUCCESS",
+        exit_code=0,
+        duration_seconds=9.5,
+        error="forged-error",
+        artifacts={"sarif": "tasks/forged/output/secret.sarif"},
+    )
+    missing_tid = b'{"status": "SUCCESS", "exit_code": 0, "command": "fix"}\n'
+    self.cache.put_bytes("tasks/fix-mismatch/output/receipt.json", mismatched)
+    self.cache.put_bytes("tasks/fix-mismatch/output/runner.log", b"mis-log\n")
+    self.cache.put_bytes("tasks/fix-notid/output/receipt.json", missing_tid)
+    self.cache.put_bytes(
+        "tasks/find/output/receipt.json",
+        _receipt_bytes(task_id="find", command="find-diff"),
+    )
+    self.cache.put_bytes("tasks/find/output/runner.log", b"find-log\n")
+    self.cache.put_bytes(
+        "tasks/fix-pass/output/receipt.json",
+        _receipt_bytes(task_id="fix-pass", command="fix"),
+    )
+    self.cache.put_bytes("tasks/fix-pass/output/runner.log", b"pass-log\n")
+
+    # Tight max_files=4: summary.json (1) + fix-mismatch receipt & log (2) +
+    # fix-notid receipt (1) -> mismatched/missing-tid receipts beat `find`
+    # and passing tasks!
+    export_artifacts(
+        self.cache,
+        self.out_dir,
+        mode="scan",
+        attempted_tasks=(
+            AttemptedTask("fix-pass", "fix", finding_id="pass"),
+            AttemptedTask("find", "find-diff"),
+            AttemptedTask("fix-mismatch", "fix", finding_id="mismatch"),
+            AttemptedTask("fix-notid", "fix", finding_id="notid"),
+        ),
+        max_files=4,
+    )
+    # Raw mismatched receipt preserved verbatim for troubleshooting.
+    self.assertEqual(
+        (self.out_dir / "cm-logs/tasks/fix-mismatch/receipt.json").read_bytes(),
+        mismatched,
+    )
+    self.assertEqual(
+        (self.out_dir / "cm-logs/tasks/fix-mismatch/runner.log").read_bytes(),
+        b"mis-log\n",
+    )
+    self.assertEqual(
+        (self.out_dir / "cm-logs/tasks/fix-notid/receipt.json").read_bytes(),
+        missing_tid,
+    )
+    self.assertFalse((self.out_dir / "cm-logs/tasks/find/receipt.json").exists())
+    self.assertFalse(
+        (self.out_dir / "cm-logs/tasks/fix-pass/receipt.json").exists()
+    )
+
+    summary = _read_summary(self.out_dir)
+    by_id = {t["task_id"]: t for t in summary["tasks"]}
+    mis = by_id["fix-mismatch"]
+    self.assertTrue(mis["receipt"]["parse_error"])
+    self.assertEqual(mis["receipt"]["status"], "exported")
+    # Command comes from AttemptedTask, not the forged receipt; fields untrusted.
+    self.assertEqual(mis["command"], "fix")
+    self.assertIsNone(mis["status"])
+    self.assertIsNone(mis["exit_code"])
+    self.assertIsNone(mis["duration_seconds"])
+    self.assertIsNone(mis["error"])
+    self.assertTrue(by_id["fix-notid"]["receipt"]["parse_error"])
+    self.assertIsNone(by_id["fix-notid"]["status"])
+
+    # In verify mode, a mismatched task_id receipt must not attribute artifact keys.
+    forged_key = "tasks/forged/output/secret.sarif"
+    self.cache.put_bytes(forged_key, b'{"forged":true}')
+    self.cache.put_bytes(
+        "tasks/verify-f1/output/f1.sarif", b'{"default":"safe"}'
+    )
+    self.cache.put_bytes(
+        "tasks/verify-f1/output/receipt.json",
+        _receipt_bytes(
+            task_id="verify-other",
+            command="verify",
+            artifacts={"sarif": forged_key},
+        ),
+    )
+    out_verify = self.root / "out-verify-mismatch"
+    with self.assertLogs("repohost.workflow", level="WARNING"):
+      export_artifacts(
+          self.cache,
+          out_verify,
+          mode="verify",
+          attempted_tasks=(
+              AttemptedTask(
+                  "verify-f1", "verify", finding_id="f1", fingerprint="f1"
+              ),
+          ),
+          verify_finding_id="f1",
+      )
+    self.assertEqual(
+        (out_verify / "verified/finding-f1.sarif").read_bytes(),
+        b'{"default":"safe"}',
+    )
+    self.assertTrue(
+        _read_summary(out_verify)["tasks"][0]["receipt"]["parse_error"]
+    )
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
   def test_oversized_receipt_skipped_and_marks_truncated(self) -> None:
     exact = b"{" + b" " * 18 + b"}"  # 20 bytes
     too_big = b"{" + b" " * 19 + b"}"  # 21 bytes
@@ -793,7 +1176,10 @@ class StatelessExportArtifactsTest(unittest.TestCase):
         self.cache,
         self.out_dir,
         mode="scan",
-        task_ids=("fix-ok", "fix-big"),
+        attempted_tasks=(
+            AttemptedTask("fix-ok", "fix"),
+            AttemptedTask("fix-big", "fix"),
+        ),
         max_receipt_bytes=20,
     )
     self.assertEqual(
@@ -830,7 +1216,11 @@ class StatelessExportArtifactsTest(unittest.TestCase):
           self.cache,
           self.out_dir,
           mode="scan",
-          task_ids=("fix-empty", "fix-missing", "fix-err"),
+          attempted_tasks=(
+              AttemptedTask("fix-empty", "fix"),
+              AttemptedTask("fix-missing", "fix"),
+              AttemptedTask("fix-err", "fix"),
+          ),
       )
     empty_path = self.out_dir / "cm-logs/tasks/fix-empty/runner.log"
     self.assertTrue(empty_path.is_file())
@@ -870,7 +1260,10 @@ class StatelessExportArtifactsTest(unittest.TestCase):
         self.cache,
         out_zero_cap,
         mode="scan",
-        task_ids=("fix-empty", "fix-missing"),
+        attempted_tasks=(
+            AttemptedTask("fix-empty", "fix"),
+            AttemptedTask("fix-missing", "fix"),
+        ),
         max_log_bytes=0,
     )
     self.assertTrue(
@@ -895,7 +1288,11 @@ class StatelessExportArtifactsTest(unittest.TestCase):
         self.cache,
         self.out_dir,
         mode="scan",
-        task_ids=("fix-lines", "fix-utf8", "fix-nl"),
+        attempted_tasks=(
+            AttemptedTask("fix-lines", "fix"),
+            AttemptedTask("fix-utf8", "fix"),
+            AttemptedTask("fix-nl", "fix"),
+        ),
         max_log_bytes=cap,
     )
     summary = _read_summary(self.out_dir)
@@ -939,7 +1336,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
         self.cache,
         out_tiny,
         mode="scan",
-        task_ids=("fix-lines",),
+        attempted_tasks=(AttemptedTask("fix-lines", "fix"),),
         max_log_bytes=40,
     )
     self.assertFalse(
@@ -978,11 +1375,23 @@ class StatelessExportArtifactsTest(unittest.TestCase):
     # Missing receipt classifies as failed/missing ahead of find.
     self.cache.put_bytes("tasks/fix-miss/output/runner.log", b"miss\n")
 
-    task_ids = ("fix-pass-b", "fix-pass-a", "find", "fix-fail", "fix-miss")
-    # 1 summary + 4 existing receipts + 3 highest-priority logs = 8 files.
-    # Log priority order: fix-fail, fix-miss, find, (omitted: fix-pass-a, fix-pass-b).
+    tasks = (
+        AttemptedTask("fix-pass-b", "fix"),
+        AttemptedTask("fix-pass-a", "fix"),
+        AttemptedTask("find", "find-diff"),
+        AttemptedTask("fix-fail", "fix"),
+        AttemptedTask("fix-miss", "fix"),
+    )
+    # Task-priority-first ordering with max_files=8:
+    # 1 summary + fix-fail (receipt+log=2) + fix-miss (log=1) +
+    # find (receipt+log=2) + fix-pass-a (receipt+log=2) = 8 files.
+    # fix-pass-b receipt AND log are omitted.
     export_artifacts(
-        self.cache, self.out_dir, mode="scan", task_ids=task_ids, max_files=8
+        self.cache,
+        self.out_dir,
+        mode="scan",
+        attempted_tasks=tasks,
+        max_files=8,
     )
     files = _bundle_files(self.out_dir)
     self.assertEqual(len(files), 8)
@@ -994,26 +1403,42 @@ class StatelessExportArtifactsTest(unittest.TestCase):
         {
             "summary.json",
             "tasks/fix-fail/receipt.json",
-            "tasks/find/receipt.json",
-            "tasks/fix-pass-a/receipt.json",
-            "tasks/fix-pass-b/receipt.json",
             "tasks/fix-fail/runner.log",
             "tasks/fix-miss/runner.log",
+            "tasks/find/receipt.json",
             "tasks/find/runner.log",
+            "tasks/fix-pass-a/receipt.json",
+            "tasks/fix-pass-a/runner.log",
         },
     )
     summary = _read_summary(self.out_dir)
     self.assertTrue(summary["truncated"])
     self.assertEqual(summary["exported_files"], 8)
     by_id = {t["task_id"]: t for t in summary["tasks"]}
-    self.assertEqual(by_id["fix-pass-a"]["log"]["status"], "omitted")
-    self.assertIsNone(by_id["fix-pass-a"]["log"]["total_bytes"])
+    self.assertEqual(by_id["fix-pass-b"]["receipt"]["status"], "omitted")
     self.assertEqual(by_id["fix-pass-b"]["log"]["status"], "omitted")
+    self.assertIsNone(by_id["fix-pass-b"]["log"]["total_bytes"])
+
+    # With max_files=7, fix-pass-a gets its receipt.json before its runner.log.
+    out_seven = self.root / "out-seven"
+    export_artifacts(
+        self.cache,
+        out_seven,
+        mode="scan",
+        attempted_tasks=tasks,
+        max_files=7,
+    )
+    rel_seven = {
+        p.relative_to(out_seven / LOG_BUNDLE_DIR).as_posix()
+        for p in _bundle_files(out_seven)
+    }
+    self.assertIn("tasks/fix-pass-a/receipt.json", rel_seven)
+    self.assertNotIn("tasks/fix-pass-a/runner.log", rel_seven)
 
     # max_files=1 writes only summary.json; max_files=0 writes nothing.
     out_one = self.root / "out-one"
     export_artifacts(
-        self.cache, out_one, mode="scan", task_ids=task_ids, max_files=1
+        self.cache, out_one, mode="scan", attempted_tasks=tasks, max_files=1
     )
     self.assertEqual(
         [p.name for p in _bundle_files(out_one)], ["summary.json"]
@@ -1021,84 +1446,225 @@ class StatelessExportArtifactsTest(unittest.TestCase):
     out_zero = self.root / "out-zero"
     with self.assertLogs("repohost.workflow", level="WARNING"):
       export_artifacts(
-          self.cache, out_zero, mode="scan", task_ids=task_ids, max_files=0
+          self.cache, out_zero, mode="scan", attempted_tasks=tasks, max_files=0
       )
     self.assertEqual(_bundle_files(out_zero), [])
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
-  def test_total_bytes_evicts_lowest_priority_log_before_receipt(self) -> None:
+  def test_hundred_file_cap_exports_failed_receipt_and_log_ahead_of_passing(
+      self,
+  ) -> None:
+    attempted: list[AttemptedTask] = []
+    for idx in range(1, 100):
+      tid = f"fix-pass-{idx:03d}"
+      self.cache.put_bytes(
+          f"tasks/{tid}/output/receipt.json", _receipt_bytes(task_id=tid)
+      )
+      self.cache.put_bytes(
+          f"tasks/{tid}/output/runner.log", f"pass-{idx:03d}\n".encode("ascii")
+      )
+      attempted.append(AttemptedTask(tid, "fix", finding_id=f"p-{idx:03d}"))
+
+    failed_tid = "fix-zfail-999"
     self.cache.put_bytes(
-        "tasks/fix-fail/output/receipt.json",
+        f"tasks/{failed_tid}/output/receipt.json",
         _receipt_bytes(
-            task_id="fix-fail", status="FAILURE", exit_code=1, error="e"
+            task_id=failed_tid, status="FAILURE", exit_code=1, error="boom"
         ),
     )
-    self.cache.put_bytes("tasks/fix-fail/output/runner.log", b"F" * 180)
     self.cache.put_bytes(
-        "tasks/fix-pass/output/receipt.json",
-        _receipt_bytes(task_id="fix-pass"),
+        f"tasks/{failed_tid}/output/runner.log", b"failed trace\n"
     )
-    self.cache.put_bytes("tasks/fix-pass/output/runner.log", b"P" * 180)
-
-    # First measure an unconstrained summary size to pick a cap that triggers
-    # Pass 4 eviction while keeping summary.json + receipts + failing log.
-    probe_dir = self.root / "probe"
-    export_artifacts(
-        self.cache,
-        probe_dir,
-        mode="scan",
-        task_ids=("fix-fail", "fix-pass"),
-    )
-    probe_summary_len = (probe_dir / "cm-logs/summary.json").stat().st_size
-    r_fail = (probe_dir / "cm-logs/tasks/fix-fail/receipt.json").stat().st_size
-    r_pass = (probe_dir / "cm-logs/tasks/fix-pass/receipt.json").stat().st_size
-    cap = probe_summary_len + r_fail + r_pass + 180 + 40
-    # Confirm Pass 3 fits both logs inside the initial budget so Pass 4 evicts.
-    self.assertLessEqual(r_fail + r_pass + 360, cap - cap // 4)
+    attempted.append(AttemptedTask(failed_tid, "fix", finding_id="fail-999"))
 
     export_artifacts(
         self.cache,
         self.out_dir,
         mode="scan",
-        task_ids=("fix-fail", "fix-pass"),
-        max_total_bytes=cap,
+        attempted_tasks=attempted,
+        max_files=LOG_BUNDLE_MAX_FILES,
     )
     files = _bundle_files(self.out_dir)
-    total_size = sum(p.stat().st_size for p in files)
-    self.assertLessEqual(total_size, cap)
+    self.assertEqual(len(files), LOG_BUNDLE_MAX_FILES)
+    self.assertTrue(
+        (self.out_dir / f"cm-logs/tasks/{failed_tid}/receipt.json").is_file()
+    )
+    self.assertEqual(
+        (self.out_dir / f"cm-logs/tasks/{failed_tid}/runner.log").read_bytes(),
+        b"failed trace\n",
+    )
+    # Passing tasks beyond the 100-file budget are omitted, not the failed log.
+    self.assertFalse(
+        (self.out_dir / "cm-logs/tasks/fix-pass-099/receipt.json").exists()
+    )
     summary = _read_summary(self.out_dir)
     self.assertTrue(summary["truncated"])
-    self.assertEqual(summary["exported_files"], len(files))
-    self.assertEqual(summary["exported_bytes"], total_size)
+    self.assertEqual(summary["exported_files"], LOG_BUNDLE_MAX_FILES)
+    self.assertEqual(summary["task_count"], 100)
+    self.assertEqual(summary["omitted_tasks"], 0)
+    by_id = {t["task_id"]: t for t in summary["tasks"]}
+    self.assertEqual(by_id[failed_tid]["receipt"]["status"], "exported")
+    self.assertEqual(by_id[failed_tid]["log"]["status"], "exported")
+    self.assertEqual(by_id["fix-pass-099"]["receipt"]["status"], "omitted")
+    self.assertEqual(by_id["fix-pass-099"]["log"]["status"], "omitted")
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def test_huge_errors_shortened_in_summary_without_evicting_logs(self) -> None:
+    huge_task_error = "T" * (600 * 1024)
+    huge_run_error = "R" * (LOG_BUNDLE_MAX_SUMMARY_BYTES + 4096)
+    self.cache.put_bytes(
+        "tasks/fix-fail/output/receipt.json",
+        _receipt_bytes(
+            task_id="fix-fail",
+            status="FAILURE",
+            exit_code=1,
+            error=huge_task_error,
+        ),
+    )
+    self.cache.put_bytes(
+        "tasks/fix-fail/output/runner.log", b"keep this failure log\n"
+    )
+
+    export_artifacts(
+        self.cache,
+        self.out_dir,
+        mode="scan",
+        attempted_tasks=(
+            AttemptedTask("fix-fail", "fix", finding_id="finding-001"),
+        ),
+        run_status="ERROR",
+        run_error=huge_run_error,
+    )
+    summary_path = self.out_dir / LOG_BUNDLE_DIR / LOG_BUNDLE_SUMMARY_FILE
+    self.assertLessEqual(
+        summary_path.stat().st_size, LOG_BUNDLE_MAX_SUMMARY_BYTES
+    )
+    # Exported runner.log must remain on disk (no disk-eviction loop).
+    self.assertEqual(
+        (self.out_dir / "cm-logs/tasks/fix-fail/runner.log").read_bytes(),
+        b"keep this failure log\n",
+    )
     self.assertTrue(
         (self.out_dir / "cm-logs/tasks/fix-fail/receipt.json").is_file()
     )
-    self.assertTrue(
-        (self.out_dir / "cm-logs/tasks/fix-pass/receipt.json").is_file()
+    summary = _read_summary(self.out_dir)
+    self.assertTrue(summary["truncated"])
+    self.assertEqual(summary["task_count"], 1)
+    self.assertEqual(summary["omitted_tasks"], 0)
+    self.assertTrue(summary["error"].endswith("... [truncated]"))
+    self.assertLessEqual(len(summary["error"]), 4096)
+    self.assertTrue(summary["tasks"][0]["error"].endswith("... [truncated]"))
+    self.assertLessEqual(len(summary["tasks"][0]["error"]), 4096)
+    files = _bundle_files(self.out_dir)
+    self.assertEqual(summary["exported_files"], len(files))
+    self.assertEqual(
+        summary["exported_bytes"], sum(p.stat().st_size for p in files)
     )
-    self.assertTrue(
-        (self.out_dir / "cm-logs/tasks/fix-fail/runner.log").is_file()
-    )
-    self.assertFalse(
-        (self.out_dir / "cm-logs/tasks/fix-pass/runner.log").exists()
-    )
-    by_id = {t["task_id"]: t for t in summary["tasks"]}
-    self.assertEqual(by_id["fix-pass"]["log"]["status"], "omitted")
-    self.assertIsNone(by_id["fix-pass"]["log"]["path"])
-    self.assertEqual(by_id["fix-pass"]["log"]["bytes"], 0)
-    self.assertTrue(by_id["fix-pass"]["log"]["truncated"])
 
-    # When even summary.json exceeds max_total_bytes, nothing is written.
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def test_tight_summary_cap_keeps_failed_tasks_first_and_tracks_omitted(
+      self,
+  ) -> None:
+    attempted: list[AttemptedTask] = [AttemptedTask("find", "find-diff")]
+    self.cache.put_bytes(
+        "tasks/find/output/receipt.json",
+        _receipt_bytes(task_id="find", command="find-diff"),
+    )
+    self.cache.put_bytes("tasks/find/output/runner.log", b"find-log\n")
+
+    for fail_id in ("fix-fail-a", "fix-fail-b"):
+      self.cache.put_bytes(
+          f"tasks/{fail_id}/output/receipt.json",
+          _receipt_bytes(
+              task_id=fail_id, status="FAILURE", exit_code=1, error="err"
+          ),
+      )
+      self.cache.put_bytes(
+          f"tasks/{fail_id}/output/runner.log", f"{fail_id}-log\n".encode("ascii")
+      )
+      attempted.append(AttemptedTask(fail_id, "fix"))
+
+    # Missing receipt classifies as failed/missing ahead of find.
+    self.cache.put_bytes("tasks/fix-miss/output/runner.log", b"miss-log\n")
+    attempted.append(AttemptedTask("fix-miss", "fix"))
+
+    for idx in range(1, 9):
+      tid = f"fix-pass-{idx:02d}"
+      self.cache.put_bytes(
+          f"tasks/{tid}/output/receipt.json", _receipt_bytes(task_id=tid)
+      )
+      self.cache.put_bytes(
+          f"tasks/{tid}/output/runner.log", f"p{idx}\n".encode("ascii")
+      )
+      attempted.append(AttemptedTask(tid, "fix"))
+
+    summary_cap = 2600
+    export_artifacts(
+        self.cache,
+        self.out_dir,
+        mode="scan",
+        attempted_tasks=attempted,
+        run_status="ERROR",
+        run_error="One or more tasks failed",
+        max_summary_bytes=summary_cap,
+        max_total_bytes=50_000,
+    )
+    summary_path = self.out_dir / LOG_BUNDLE_DIR / LOG_BUNDLE_SUMMARY_FILE
+    self.assertLessEqual(summary_path.stat().st_size, summary_cap)
+    summary = _read_summary(self.out_dir)
+    self.assertTrue(summary["truncated"])
+    self.assertEqual(summary["task_count"], 12)
+    self.assertGreater(summary["omitted_tasks"], 0)
+    self.assertEqual(
+        len(summary["tasks"]) + summary["omitted_tasks"],
+        summary["task_count"],
+    )
+    kept_ids = [t["task_id"] for t in summary["tasks"]]
+    self.assertGreaterEqual(len(kept_ids), 3)
+    self.assertEqual(kept_ids[:3], ["fix-fail-a", "fix-fail-b", "fix-miss"])
+    # Exported runner logs remain on disk untouched.
+    self.assertEqual(
+        (self.out_dir / "cm-logs/tasks/fix-fail-a/runner.log").read_bytes(),
+        b"fix-fail-a-log\n",
+    )
+    files = _bundle_files(self.out_dir)
+    self.assertEqual(summary["exported_files"], len(files))
+    self.assertEqual(
+        summary["exported_bytes"], sum(p.stat().st_size for p in files)
+    )
+
+    # Tight max_total_bytes skips summary.json without evicting exported files,
+    # while never exceeding max_total_bytes.
     out_too_small = self.root / "out-too-small"
     with self.assertLogs("repohost.workflow", level="WARNING"):
       export_artifacts(
           self.cache,
           out_too_small,
           mode="scan",
-          task_ids=("fix-fail",),
-          max_total_bytes=100,
+          attempted_tasks=(AttemptedTask("fix-fail-a", "fix"),),
+          max_total_bytes=50,
       )
-    self.assertEqual(_bundle_files(out_too_small), [])
+    self.assertFalse(
+        (out_too_small / LOG_BUNDLE_DIR / LOG_BUNDLE_SUMMARY_FILE).exists()
+    )
+    self.assertEqual(
+        (out_too_small / "cm-logs/tasks/fix-fail-a/runner.log").read_bytes(),
+        b"fix-fail-a-log\n",
+    )
+    self.assertLessEqual(
+        sum(p.stat().st_size for p in _bundle_files(out_too_small)), 50
+    )
+
+    out_tiny_budget = self.root / "out-tiny-budget"
+    with self.assertLogs("repohost.workflow", level="WARNING"):
+      export_artifacts(
+          self.cache,
+          out_tiny_budget,
+          mode="scan",
+          attempted_tasks=(AttemptedTask("fix-fail-a", "fix"),),
+          max_total_bytes=10,
+      )
+    self.assertEqual(_bundle_files(out_tiny_budget), [])
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
   def test_symlinks_and_file_blockers_refused_without_raising(self) -> None:
@@ -1108,6 +1674,11 @@ class StatelessExportArtifactsTest(unittest.TestCase):
     self.cache.put_bytes("tasks/verify-f1/output/runner.log", b"log\n")
     outside = self.root / "outside"
     outside.mkdir()
+    verify_task = (
+        AttemptedTask(
+            "verify-f1", "verify", finding_id="f1", fingerprint="f1"
+        ),
+    )
 
     # Symlinked out_dir.
     sym_out = self.root / "sym-out"
@@ -1117,7 +1688,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
           self.cache,
           sym_out,
           mode="verify",
-          task_ids=("verify-f1",),
+          attempted_tasks=verify_task,
           verify_finding_id="f1",
       )
     self.assertEqual(list(outside.iterdir()), [])
@@ -1126,7 +1697,12 @@ class StatelessExportArtifactsTest(unittest.TestCase):
     file_out = self.root / "file-out"
     file_out.write_text("blocker", encoding="utf-8")
     with self.assertLogs("repohost.workflow", level="WARNING"):
-      export_artifacts(self.cache, file_out, mode="scan", task_ids=("find",))
+      export_artifacts(
+          self.cache,
+          file_out,
+          mode="scan",
+          attempted_tasks=(AttemptedTask("find", "find-diff"),),
+      )
 
     # Symlinked cm-logs directory (and dangling symlink) still exports verify.
     for target, name in (
@@ -1141,7 +1717,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
             self.cache,
             out,
             mode="verify",
-            task_ids=("verify-f1",),
+            attempted_tasks=verify_task,
             verify_finding_id="f1",
         )
       self.assertEqual(
@@ -1159,7 +1735,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
           self.cache,
           out_file_logs,
           mode="verify",
-          task_ids=("verify-f1",),
+          attempted_tasks=verify_task,
           verify_finding_id="f1",
       )
     self.assertEqual(
@@ -1179,7 +1755,7 @@ class StatelessExportArtifactsTest(unittest.TestCase):
     )
     with self.assertLogs("repohost.workflow", level="WARNING"):
       export_artifacts(
-          self.cache, out_sym_summary, mode="scan", task_ids=()
+          self.cache, out_sym_summary, mode="scan", attempted_tasks=()
       )
     self.assertFalse(escape_target.exists())
 
