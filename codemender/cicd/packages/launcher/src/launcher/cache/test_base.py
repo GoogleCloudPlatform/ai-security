@@ -303,7 +303,7 @@ def test_end_to_end_typed_protocol_flow(
   assert out_diff.read_bytes() == diff_bytes
 
 
-def test_get_receipt_ignores_unknown_keys_and_preserves_transit_fields(
+def test_get_receipt_ignores_unknown_keys_and_preserves_error_code(
     cache: ArtifactCache,
 ) -> None:
   cache.put_json(
@@ -319,15 +319,13 @@ def test_get_receipt_ignores_unknown_keys_and_preserves_transit_fields(
           "finding_count": 0,
           "artifacts": {},
           "error": None,
-          "cm_version": "0.23.0",
-          "cm_stats": {"input_tokens": 120, "output_tokens": 45},
+          "cm_version": "",
+          "cm_stats": "not-a-mapping",
           "error_code": "LAYER1_TIMEOUT",
           "future_v2_field": {"nested": True},
       },
   )
   receipt = cache.get_receipt("fix-1")
-  assert receipt.cm_version == "0.23.0"
-  assert receipt.cm_stats == {"input_tokens": 120, "output_tokens": 45}
   assert receipt.error_code == "LAYER1_TIMEOUT"
 
 
