@@ -106,11 +106,30 @@ non-normative.
 
 | Category | Information Captured (Examples) | Behavioral Invariants |
 | :--- | :--- | :--- |
-| Identity and correlation | Schema version, attempt ID, UTC emission timestamp, run ID, task ID, optional CI and sandbox execution IDs | Run ID accepts any non-empty opaque string; correlation IDs MUST be persisted unmodified (never hashed or truncated). |
+| Identity and correlation | Schema version, attempt ID, UTC emission timestamp, run ID, task ID, optional CI and sandbox execution IDs | Telemetry MUST preserve run, task, CI run, and sandbox execution IDs exactly as supplied, without a length cap, trimming, hashing, or truncation. |
 | Repository and PR context | Host provider, optional domain, org, repo slug, optional PR/MR number and commit SHA | Host, domain, org, and repo MUST be trimmed, lowercased open strings; repo slug MUST be host-relative and reject URLs, credentials, or local paths (`://`, `@`). |
 | Execution and timings | Task type (`find-diff`, `fix`, `verify`), mode (`cloud_run`, `local`), status (`SUCCESS`, `NO_FIX`, `TIMEOUT`, `CANCELLED`, `FAILURE`), exit code, optional failure category, durations, versions | Task type, mode, and failure category MUST stay open strings; observed exit codes MUST NOT be remapped; clean `fix` exit `3` with no worker error MUST map to `NO_FIX` (not `FAILURE`); durations MUST be non-negative finite numbers. |
 | Run outcomes | Task-scoped scalars (finding count, patch produced, verification verdict) | Outcomes for non-matching tasks MUST be null; counts and verdicts MUST be null on non-`SUCCESS` (`FALSE_POSITIVE` maps to `DISMISSED`); `fix` patch-produced MUST be `false` on non-`SUCCESS`. |
 | Engine usage | Optional usage summary (deduplicated sorted model IDs, token/turn/tool counts, engine duration) | Missing or unparseable usage MUST degrade to null without dropping the record. |
+
+Telemetry MUST treat empty or whitespace-only optional host strings (commit SHA,
+CI run ID, sandbox execution ID, host domain, and runner version) as absent.
+Required IDs MUST NOT be blank. Nonblank correlation IDs MAY contain Unicode
+format and private-use characters but MUST NOT contain control characters,
+surrogates, or line or paragraph separators.
+
+If a valid outcome conflicts with the task type or status, telemetry MUST warn
+on `stderr` without logging the supplied value, apply the outcome rules above,
+and preserve the record and its usage. A missing patch flag on an unsuccessful
+`fix` defaults to `false` without a warning.
+
+#### Scenario: A failed verification retains its token usage
+
+- **GIVEN** a failed `verify` attempt with a valid verdict, a blank optional
+  commit SHA, a 513-character task ID, and a valid token count
+- **WHEN** telemetry builds the record
+- **THEN** it MUST warn without echoing the verdict, set the verdict and SHA
+  to null, and preserve the full task ID and token count.
 
 #### Illustrative Example (Non-Normative): One PR Run
 
@@ -141,10 +160,12 @@ all usage and version data from the untrusted sandbox as untrusted input.
   any extra keys, and MUST NOT include source code, diffs, file paths, prompts,
   finding text, dismissal reasons, raw `cm` output, stack traces, free-form
   error text, or credentials. Failure categories MUST be validated as
-  single-line, length-bounded safe identifiers. If an outer-host field fails
-  validation (such as a credentialed URL in the repository slug), the component
-  MUST skip writing that record, log a warning to `stderr` without echoing raw
-  rejected values, and fail open without failing the workflow.
+  single-line, length-bounded safe identifiers.
+- **Outer-host validation:** For malformed host fields, including invalid
+  outcome values (such as a negative finding count or an unknown verdict),
+  the component MUST skip the record, warn on `stderr` without echoing rejected
+  values, and let the workflow continue. Blank optional host strings and valid
+  but inapplicable outcomes follow [REQ-0002](#req-0002) instead.
 - **Untrusted sandbox input validation:** Usage and version data from the
   sandbox MUST be validated before emission; any violation MUST log a warning
   to `stderr` and degrade as follows while still emitting the rest of the
