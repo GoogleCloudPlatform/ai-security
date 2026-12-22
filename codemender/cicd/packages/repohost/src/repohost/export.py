@@ -53,9 +53,9 @@ LOG_BUNDLE_MAX_RECEIPT_BYTES = 1 * 1024 * 1024
 LOG_BUNDLE_MAX_SUMMARY_BYTES = 1 * 1024 * 1024
 LOG_BUNDLE_MAX_TOTAL_BYTES = 50 * 1024 * 1024
 LOG_BUNDLE_MAX_FILES = 100
+LOG_BUNDLE_MAX_ERROR_CHARS = 4096
 _LOG_BUNDLE_SCHEMA_VERSION = 1
 _ERROR_TRUNCATED_SUFFIX = "... [truncated]"
-_ERROR_TRUNCATION_CAPS = (4096, 512, 128)
 
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
@@ -154,25 +154,16 @@ class _TaskBundleState:
   exit_code: int | None = None
   duration_seconds: int | float | None = None
   error: str | None = None
-  parse_error: bool = False
-  receipt_oversized: bool = False
 
   @property
   def is_failed_or_missing(self) -> bool:
     """Returns True when the receipt is unavailable, invalid, or failed."""
     return (
         self.raw_receipt_bytes is None
-        or self.parse_error
+        or bool(self.receipt_entry["parse_error"])
         or self.status == "FAILURE"
         or (self.exit_code is not None and self.exit_code != 0)
     )
-
-
-def _check_non_negative_int(value: Any, name: str) -> int:
-  """Validates that `value` is a non-negative `int` (rejecting `bool`)."""
-  if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-    raise ValueError(f"{name} must be a non-negative integer, got {value!r}.")
-  return value
 
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
@@ -182,14 +173,10 @@ def _validate_attempted_tasks(
   """Filters invalid task IDs and deduplicates `AttemptedTask` by `task_id`."""
   valid_tasks: dict[str, AttemptedTask] = {}
   for task in attempted_tasks:
-    if (
-        not isinstance(task, AttemptedTask)
-        or not isinstance(task.task_id, str)
-        or single_segment_error(task.task_id) is not None
-    ):
+    if single_segment_error(task.task_id) is not None:
       logger.warning(
           "Skipping invalid task during artifact export: %r",
-          task.task_id if isinstance(task, AttemptedTask) else task,
+          task.task_id,
       )
       continue
     if task.task_id not in valid_tasks:
@@ -201,9 +188,9 @@ def _validate_attempted_tasks(
 def _read_task_receipt(
     cache: ArtifactCache,
     task_id: str,
-    max_receipt_bytes: int,
 ) -> _TaskBundleState:
   """Reads a bounded `receipt.json` and leniently parses metadata for summary."""
+  max_receipt_bytes = LOG_BUNDLE_MAX_RECEIPT_BYTES
   receipt_entry: dict[str, Any] = {
       "path": None,
       "bytes": 0,
@@ -234,25 +221,21 @@ def _read_task_receipt(
   receipt_entry["total_bytes"] = total_bytes
   if total_bytes > max_receipt_bytes:
     receipt_entry["status"] = "oversized"
-    state.receipt_oversized = True
     return state
 
   state.raw_receipt_bytes = data
   try:
     parsed = json.loads(data.decode("utf-8"))
   except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-    state.parse_error = True
     receipt_entry["parse_error"] = True
     return state
 
   if not isinstance(parsed, dict):
-    state.parse_error = True
     receipt_entry["parse_error"] = True
     return state
 
   raw_task_id = parsed.get("task_id")
   if not isinstance(raw_task_id, str) or raw_task_id != task_id:
-    state.parse_error = True
     receipt_entry["parse_error"] = True
     return state
 
@@ -304,113 +287,70 @@ def _format_truncated_log(
 
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
-def _shorten_error(value: str | None, max_chars: int) -> str | None:
-  """Shortens an error string to at most `max_chars` characters."""
-  if value is None:
-    return None
+def _cap_error(value: str | None, max_chars: int) -> tuple[str | None, bool]:
+  """Caps an error string once upfront, returning `(value, was_truncated)`."""
+  if value is None or len(value) <= max_chars:
+    return value, False
   if max_chars <= 0:
-    return None
-  if len(value) <= max_chars:
-    return value
+    return None, True
   if max_chars <= len(_ERROR_TRUNCATED_SUFFIX):
-    return _ERROR_TRUNCATED_SUFFIX[:max_chars]
-  return value[: max_chars - len(_ERROR_TRUNCATED_SUFFIX)] + _ERROR_TRUNCATED_SUFFIX
+    return _ERROR_TRUNCATED_SUFFIX[:max_chars], True
+  return (
+      value[: max_chars - len(_ERROR_TRUNCATED_SUFFIX)]
+      + _ERROR_TRUNCATED_SUFFIX,
+      True,
+  )
 
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
-def _serialize_summary(
-    summary: dict[str, Any],
-    *,
-    task_files: int,
-    task_bytes: int,
-) -> bytes:
-  """Deterministically serializes `summary.json` with converged byte totals."""
-  summary["exported_files"] = task_files + 1
-  summary["exported_bytes"] = task_bytes
-  encoded = b""
-  for _ in range(5):
-    encoded = (
-        json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n"
-    ).encode("utf-8")
-    expected_bytes = task_bytes + len(encoded)
-    if summary["exported_bytes"] == expected_bytes:
-      break
-    summary["exported_bytes"] = expected_bytes
-  return encoded
+def _serialize_summary(summary: dict[str, Any]) -> bytes:
+  """Deterministically serializes `summary.json` to UTF-8 JSON bytes."""
+  return (
+      json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n"
+  ).encode("utf-8")
 
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
 def _fit_summary_json(
     summary: dict[str, Any],
-    all_tasks: Sequence[dict[str, Any]],
     prioritized_tasks: Sequence[dict[str, Any]],
     *,
-    run_error: str | None,
-    task_files: int,
-    task_bytes: int,
     summary_cap: int,
 ) -> bytes | None:
   """Fits `summary.json` within `summary_cap` without evicting exported files."""
-  encoded = _serialize_summary(
-      summary, task_files=task_files, task_bytes=task_bytes
-  )
+  encoded = _serialize_summary(summary)
   if len(encoded) <= summary_cap:
     return encoded
 
+  total_tasks = len(prioritized_tasks)
   summary["truncated"] = True
+  summary["tasks"] = []
+  summary["omitted_tasks"] = total_tasks
+  base_encoded = _serialize_summary(summary)
+  if len(base_encoded) > summary_cap:
+    return None
 
-  # Step 2: Progressively shorten error strings while keeping all tasks.
-  for error_cap in _ERROR_TRUNCATION_CAPS:
-    summary["error"] = _shorten_error(run_error, error_cap)
-    summary["tasks"] = [
-        {**task, "error": _shorten_error(task["error"], error_cap)}
-        for task in all_tasks
-    ]
-    summary["omitted_tasks"] = 0
-    encoded = _serialize_summary(
-        summary, task_files=task_files, task_bytes=task_bytes
-    )
-    if len(encoded) <= summary_cap:
-      return encoded
+  kept: list[dict[str, Any]] = []
+  used_bytes = len(base_encoded)
+  for entry in prioritized_tasks:
+    entry_bytes = json.dumps(
+        entry, indent=2, sort_keys=True, allow_nan=False
+    ).encode("utf-8")
+    indented_len = len(entry_bytes) + 4 * (entry_bytes.count(b"\n") + 1)
+    delta = indented_len + (4 if not kept else 2)
+    if used_bytes + delta > summary_cap:
+      break
+    kept.append(entry)
+    used_bytes += delta
 
-  def _search_task_prefix(
-      tasks_pool: Sequence[dict[str, Any]],
-  ) -> tuple[int, bytes] | None:
-    lo, hi = 0, len(tasks_pool)
-    best: tuple[int, bytes] | None = None
-    while lo <= hi:
-      mid = (lo + hi) // 2
-      summary["tasks"] = list(tasks_pool[:mid])
-      summary["omitted_tasks"] = len(all_tasks) - mid
-      candidate = _serialize_summary(
-          summary, task_files=task_files, task_bytes=task_bytes
-      )
-      if len(candidate) <= summary_cap:
-        best = (mid, candidate)
-        lo = mid + 1
-      else:
-        hi = mid - 1
-    return best
-
-  # Step 3: Keep highest-priority prefix of tasks with capped error strings.
-  min_error_cap = _ERROR_TRUNCATION_CAPS[-1]
-  shortened_prioritized = [
-      {**task, "error": _shorten_error(task["error"], min_error_cap)}
-      for task in prioritized_tasks
-  ]
-  best = _search_task_prefix(shortened_prioritized)
-  if best is not None and (best[0] > 0 or not all_tasks):
-    return best[1]
-
-  # Final fallback: drop error strings to None to fit core metadata or tasks.
-  summary["error"] = None
-  cleared_prioritized = [{**task, "error": None} for task in prioritized_tasks]
-  best_cleared = _search_task_prefix(cleared_prioritized)
-  if best_cleared is not None and (
-      best is None or best_cleared[0] > best[0]
-  ):
-    return best_cleared[1]
-  return best[1] if best is not None else None
+  summary["tasks"] = kept
+  summary["omitted_tasks"] = total_tasks - len(kept)
+  encoded = _serialize_summary(summary)
+  while kept and len(encoded) > summary_cap:
+    kept.pop()
+    summary["omitted_tasks"] = total_tasks - len(kept)
+    encoded = _serialize_summary(summary)
+  return encoded if len(encoded) <= summary_cap else None
 
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
@@ -472,18 +412,8 @@ def _resolve_verify_sarif_key(
     cache: ArtifactCache,
     cache_id: str,
     v_task: str,
-    verify_sarif_key: str | None,
 ) -> str:
   """Resolves a validated cache key for the verified finding SARIF."""
-  if isinstance(verify_sarif_key, str) and verify_sarif_key.strip():
-    if relative_key_error(verify_sarif_key) is None:
-      return verify_sarif_key
-    logger.warning(
-        "Ignoring unsafe verify SARIF artifact key for %s: %r",
-        v_task,
-        verify_sarif_key,
-    )
-
   receipt = None
   try:
     receipt = cache.get_receipt(v_task)
@@ -516,17 +446,13 @@ def _export_verify_mode_artifacts(
     out_root: Path,
     verify_finding_id: str,
     valid_tasks: Mapping[str, AttemptedTask],
-    *,
-    verify_sarif_key: str | None = None,
 ) -> None:
   """Exports `verified/finding-<cache_id>.sarif` when the task was attempted."""
   cache_id = verify_cache_id(verify_finding_id)
   v_task = f"verify-{cache_id}"
   if v_task not in valid_tasks:
     return
-  sarif_key = _resolve_verify_sarif_key(
-      cache, cache_id, v_task, verify_sarif_key
-  )
+  sarif_key = _resolve_verify_sarif_key(cache, cache_id, v_task)
   _export_cached_file(
       cache, out_root, sarif_key, f"verified/finding-{cache_id}.sarif"
   )
@@ -541,13 +467,15 @@ def _export_log_bundle(
     valid_tasks: Mapping[str, AttemptedTask],
     run_status: str | None,
     run_error: str | None,
-    max_log_bytes: int,
-    max_receipt_bytes: int,
-    max_summary_bytes: int,
-    max_total_bytes: int,
-    max_files: int,
 ) -> None:
   """Exports bounded `cm-logs/` receipts, logs, and deterministic summary."""
+  max_log_bytes = LOG_BUNDLE_MAX_LOG_BYTES
+  max_receipt_bytes = LOG_BUNDLE_MAX_RECEIPT_BYTES
+  max_summary_bytes = LOG_BUNDLE_MAX_SUMMARY_BYTES
+  max_total_bytes = LOG_BUNDLE_MAX_TOTAL_BYTES
+  max_files = LOG_BUNDLE_MAX_FILES
+  max_error_chars = LOG_BUNDLE_MAX_ERROR_CHARS
+
   bundle_dir = out_root / LOG_BUNDLE_DIR
   if bundle_dir.is_symlink() or (
       bundle_dir.exists() and not bundle_dir.is_dir()
@@ -560,10 +488,11 @@ def _export_log_bundle(
 
   # Pass 1: Read and leniently inspect receipts (bounded to max_receipt_bytes).
   states: dict[str, _TaskBundleState] = {
-      tid: _read_task_receipt(cache, tid, max_receipt_bytes)
-      for tid in valid_tasks
+      tid: _read_task_receipt(cache, tid) for tid in valid_tasks
   }
-  bundle_truncated = any(s.receipt_oversized for s in states.values())
+  bundle_truncated = any(
+      s.receipt_entry["status"] == "oversized" for s in states.values()
+  )
 
   prioritized = sorted(
       states.values(),
@@ -576,7 +505,7 @@ def _export_log_bundle(
 
   # Reserve summary.json first (1 file slot + summary byte reserve).
   remaining_files = max(0, max_files - 1)
-  summary_reserve = min(max_summary_bytes, max_total_bytes // 4)
+  summary_reserve = min(max_summary_bytes, max_total_bytes)
   remaining_bytes = max(0, max_total_bytes - summary_reserve)
   task_files = 0
   task_bytes = 0
@@ -660,8 +589,16 @@ def _export_log_bundle(
       bundle_truncated = True
 
   # Pass 3: Fit deterministic summary.json within summary_cap without eviction.
+  capped_run_error, run_error_truncated = _cap_error(run_error, max_error_chars)
+  if run_error_truncated:
+    bundle_truncated = True
+
   def _build_task_entry(state: _TaskBundleState) -> dict[str, Any]:
+    nonlocal bundle_truncated
     task = valid_tasks[state.task_id]
+    capped_error, err_truncated = _cap_error(state.error, max_error_chars)
+    if err_truncated:
+      bundle_truncated = True
     return {
         "task_id": state.task_id,
         "command": state.command or task.command or None,
@@ -670,7 +607,7 @@ def _export_log_bundle(
         "status": state.status,
         "exit_code": state.exit_code,
         "duration_seconds": state.duration_seconds,
-        "error": state.error,
+        "error": capped_error,
         "receipt": state.receipt_entry,
         "log": state.log_entry,
     }
@@ -693,8 +630,9 @@ def _export_log_bundle(
           "%Y-%m-%dT%H:%M:%SZ"
       ),
       "status": run_status,
-      "error": run_error,
+      "error": capped_run_error,
       "limits": {
+          "max_error_chars": max_error_chars,
           "max_files": max_files,
           "max_log_bytes": max_log_bytes,
           "max_receipt_bytes": max_receipt_bytes,
@@ -702,8 +640,8 @@ def _export_log_bundle(
           "max_total_bytes": max_total_bytes,
       },
       "truncated": bundle_truncated,
-      "exported_files": 0,
-      "exported_bytes": 0,
+      "exported_files": task_files,
+      "exported_bytes": task_bytes,
       "task_count": len(all_tasks),
       "omitted_tasks": 0,
       "tasks": all_tasks,
@@ -713,11 +651,7 @@ def _export_log_bundle(
   summary_bytes = (
       _fit_summary_json(
           summary,
-          all_tasks,
           prioritized_tasks,
-          run_error=run_error,
-          task_files=task_files,
-          task_bytes=task_bytes,
           summary_cap=summary_cap,
       )
       if max_files >= 1
@@ -751,14 +685,8 @@ def export_artifacts(
     mode: str = "scan",
     attempted_tasks: Sequence[AttemptedTask] = (),
     verify_finding_id: str | None = None,
-    verify_sarif_key: str | None = None,
     run_status: str | None = None,
     run_error: str | None = None,
-    max_log_bytes: int = LOG_BUNDLE_MAX_LOG_BYTES,
-    max_receipt_bytes: int = LOG_BUNDLE_MAX_RECEIPT_BYTES,
-    max_summary_bytes: int = LOG_BUNDLE_MAX_SUMMARY_BYTES,
-    max_total_bytes: int = LOG_BUNDLE_MAX_TOTAL_BYTES,
-    max_files: int = LOG_BUNDLE_MAX_FILES,
 ) -> None:
   """Exports mode artifacts and a bounded `cm-logs/` diagnostic bundle.
 
@@ -770,18 +698,12 @@ def export_artifacts(
   `cm-logs/` bundle scoped strictly to `attempted_tasks`.
 
   Raises:
-    ValueError: If `mode` is not `"scan"` or `"verify"`, or if any numeric
-      bundle limit is a `bool`, non-integer, or negative.
+    ValueError: If `mode` is not `"scan"` or `"verify"`.
   """
   if mode not in ("scan", "verify"):
     raise ValueError(
         f"Invalid export mode {mode!r}; expected 'scan' or 'verify'."
     )
-  _check_non_negative_int(max_log_bytes, "max_log_bytes")
-  _check_non_negative_int(max_receipt_bytes, "max_receipt_bytes")
-  _check_non_negative_int(max_summary_bytes, "max_summary_bytes")
-  _check_non_negative_int(max_total_bytes, "max_total_bytes")
-  _check_non_negative_int(max_files, "max_files")
 
   if cache is None or not out_dir or not str(out_dir).strip():
     return
@@ -807,11 +729,6 @@ def export_artifacts(
       valid_tasks=valid_tasks,
       run_status=run_status,
       run_error=run_error,
-      max_log_bytes=max_log_bytes,
-      max_receipt_bytes=max_receipt_bytes,
-      max_summary_bytes=max_summary_bytes,
-      max_total_bytes=max_total_bytes,
-      max_files=max_files,
   )
   if mode == "verify" and verify_finding_id:
     _export_verify_mode_artifacts(
@@ -819,5 +736,4 @@ def export_artifacts(
         out_root,
         verify_finding_id,
         valid_tasks,
-        verify_sarif_key=verify_sarif_key,
     )

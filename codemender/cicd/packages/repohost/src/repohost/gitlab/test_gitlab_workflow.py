@@ -40,6 +40,7 @@ from unittest import mock
 from launcher import base as launcher_base
 from launcher import cache as launcher_cache
 from launcher.cloudrun import client as cloudrun_client
+from repohost import export as repohost_export
 from repohost import formatting
 from repohost import models
 from repohost import test_workflow_helpers as helpers
@@ -231,7 +232,9 @@ def _load_log_bundle(
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
   """Reads `cm-logs/summary.json` and verifies core REQ-0012 metadata."""
   summary_path = (
-      repo_dir / workflow.LOG_BUNDLE_DIR / workflow.LOG_BUNDLE_SUMMARY_FILE
+      repo_dir
+      / repohost_export.LOG_BUNDLE_DIR
+      / repohost_export.LOG_BUNDLE_SUMMARY_FILE
   )
   test_case.assertTrue(summary_path.is_file())
   summary = json.loads(summary_path.read_text("utf-8"))

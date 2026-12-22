@@ -242,15 +242,14 @@ The sticky summary MUST display each finding's severity as a human-readable labe
    - For both modes, it MUST also export the bounded `cm-logs/` directory described below when `run_find` or `run_verify` was entered.
    - Export MUST run on a best-effort basis and MUST reject symlinked export roots and symlinked targets without raising.
 2. **Invocation-Scoped Task Selection:**
-   - For both mode artifacts and `cm-logs/`, `Workflow` MUST select only the task IDs attempted during that `Workflow` invocation, recorded immediately before dispatch (`find` for scan reports and `findings/*.sarif`, `fix-<finding_id>` for `fixes/<finding_id>.diff`, and `verify-<cache_id>` for `verified/finding-<cache_id>.sarif`).
-   - Restricting selection to recorded attempted task IDs prevents stale pre-dispatch or cross-task exports on shared `<pr>/<head-sha>` cache prefixes and keeps untrusted Zone 2 directories out of the export list.
-   - Known caveat: if a retry runs the same task ID on a shared prefix and fails before overwriting its output, export can still read the prior attempt's output until per-run prefixes exist.
-   - Known caveat: export writes only the invocation's own files and does not delete or count pre-existing files under `cm-logs/`; when exporting directly into a repository checkout (such as GitLab CI), any pre-existing or committed files under `cm-logs/` remain alongside the exported bundle and are outside the bundle's task-selection, size, and file-count bounds (matching `findings/` and `fixes/`).
+   - For both mode artifacts and `cm-logs/`, `Workflow` MUST select only the task IDs attempted during that `Workflow` invocation (`find` for scan reports and `findings/*.sarif`, `fix-<finding_id>` for `fixes/<finding_id>.diff`, and `verify-<cache_id>` for `verified/finding-<cache_id>.sarif`).
+   - Restricting selection to attempted tasks prevents stale pre-dispatch or cross-task exports on shared `<pr>/<head-sha>` cache prefixes and keeps untrusted Zone 2 directories out of the export list.
 3. **Directory Layout:** `cm-logs/` MUST use the layout `cm-logs/summary.json` and `cm-logs/tasks/<task_id>/{receipt.json,runner.log}`.
 4. **Deterministic `summary.json`, Hard Cap & Entry Conditions:**
-   - `cm-logs/summary.json` MUST be serialized as deterministic JSON containing `schema_version` (`1`), `mode` (`"scan"` or `"verify"`), `generated_at`, `limits`, `truncated`, `exported_files`, `exported_bytes`, `task_count`, `omitted_tasks`, optional run `status` and `error`, and `tasks`.
+   - `cm-logs/summary.json` MUST be serialized as deterministic JSON containing `schema_version` (`1`), `mode` (`"scan"` or `"verify"`), `generated_at`, `limits`, `truncated`, `exported_files`, `exported_bytes`, `task_count`, `omitted_tasks`, optional run `status` and `error`, and `tasks`. `exported_files` and `exported_bytes` MUST count exported task files under `cm-logs/tasks/` (excluding `summary.json` itself, which stays within its reserved `1 MiB` and `1`-file budget).
    - Each entry in `tasks` MUST map `task_id`, `finding_id`, SARIF `fingerprint`, receipt metadata, and per-file `receipt` and `log` export status.
-   - `cm-logs/summary.json` MUST enforce a hard `1 MiB` cap (or `min(1 MiB, remaining budget)` when the total bundle size is smaller) rather than evicting already-exported diagnostic files on disk. When serialized output would exceed that summary cap, `summary.json` MUST preserve core run metadata (`schema_version`, `mode`, `generated_at`, `limits`, `truncated`, `exported_files`, `exported_bytes`, `task_count`, `omitted_tasks`, and run `status`), MAY shorten long `error` strings, and if still over the summary cap MUST keep higher-priority (failed or missing-receipt) task entries first while omitting excess lower-priority entries from `tasks`, recording `omitted_tasks` and `truncated: true`.
+   - Run-level `error` and each task's `error` string in `summary.json` MUST be capped at `4,096` characters (appending a truncation suffix and setting `truncated: true` when shortened; the raw `receipt.json` file on disk remains verbatim).
+   - `cm-logs/summary.json` MUST enforce a hard `1 MiB` cap (or `min(1 MiB, total bundle cap)` when the total bundle budget is smaller) rather than evicting already-exported diagnostic files on disk. When serialized output still exceeds that summary cap, `summary.json` MUST preserve core run metadata (`schema_version`, `mode`, `generated_at`, `limits`, `truncated`, `exported_files`, `exported_bytes`, `task_count`, `omitted_tasks`, and run `status`) and MUST keep higher-priority (failed or missing-receipt) task entries first while omitting excess lower-priority entries from `tasks`, recording `omitted_tasks` and `truncated: true`.
    - When a `Workflow` scan or verify invocation exits before dispatching any task, export MUST write `cm-logs/summary.json` with `tasks: []`, `task_count: 0`, and `omitted_tasks: 0`.
    - If neither `run_find` nor `run_verify` was entered, export MUST skip writing `cm-logs/`.
 5. **Raw Receipts, Integrity & Empty Logs:**
@@ -262,23 +261,23 @@ The sticky summary MUST display each finding's severity as a human-readable labe
 
      | Limit | Value | Behavior When Exceeded |
      | :--- | :--- | :--- |
-     | `summary.json` | `1 MiB` hard cap (or `min(1 MiB, remaining budget)`) | Preserve core run metadata without evicting already-exported diagnostic files on disk; shorten long `error` strings and, if still over the cap, keep higher-priority (failed or missing-receipt) task entries first while omitting excess lower-priority entries, recording `omitted_tasks` and `truncated: true`. |
-     | Per `runner.log` | `5 MiB` | Keep the tail, trimmed to an interior newline boundary (stripping leading UTF-8 continuation bytes `0x80`–`0xBF` when the tail contains no interior newline), prepend a truncation marker line, and set `truncated: true` in `summary.json`. |
+     | `summary.json` | `1 MiB` hard cap (or `min(1 MiB, total bundle cap)`) | Cap run and task `error` strings to `4,096` characters (setting `truncated: true` when shortened); if serialized output still exceeds the cap, preserve core run metadata without evicting already-exported diagnostic files on disk and keep higher-priority (failed or missing-receipt) task entries first while omitting excess lower-priority entries, recording `omitted_tasks` and `truncated: true`. |
+     | Per `runner.log` | `5 MiB` | Keep the tail, starting at a line boundary when the tail contains an interior newline or otherwise avoiding starting mid-UTF-8-character, prepend a truncation marker line, and set `truncated: true` in `summary.json`. |
      | Per `receipt.json` | `1 MiB` | Skip the file and record its status as `oversized` rather than truncating mid-JSON. |
-     | Total bundle size | `50 MiB` uncompressed (including `summary.json`) | Enforce across `cm-logs/` in the priority order below; do not exceed `50 MiB`. |
-     | Total file count | `100` files max (including `summary.json`) | Skip files that exceed the remaining slot count. |
+     | Total bundle size | `50 MiB` uncompressed (including `summary.json`'s reserved `1 MiB` budget) | Enforce across `cm-logs/` in the priority order below; do not exceed `50 MiB`. |
+     | Total file count | `100` files max (including `summary.json`'s reserved `1`-file slot) | Skip files that exceed the remaining slot count. |
 
    - Export MUST apply a task-priority-first order: reserve `summary.json` first, then order tasks with failed or missing receipts first, then `find`, then remaining tasks sorted by `task_id`, exporting each task's `receipt.json` and `runner.log` in that order so failed or missing-receipt tasks' `runner.log` files always outrank `find` and passing tasks' `receipt.json` files.
 
 #### Scenario: Failed scan without `scan-meta.json` still exports `find` log and summary
-- **GIVEN** `Workflow.run_find()` starts, records task `"find"` before dispatch, and fails before `shared/scan-meta.json` is written while `tasks/find/output/receipt.json` and `tasks/find/output/runner.log` exist in the cache
+- **GIVEN** `Workflow.run_find()` attempts task `"find"` and fails before `shared/scan-meta.json` is written while `tasks/find/output/receipt.json` and `tasks/find/output/runner.log` exist in the cache
 - **WHEN** the shared export entrypoint runs
 - **THEN** it MUST still write `cm-logs/summary.json`, `cm-logs/tasks/find/receipt.json`, and `cm-logs/tasks/find/runner.log` without raising.
 
 #### Scenario: Bounds and task-priority-first order keep failed logs ahead of passing receipts
 - **GIVEN** a scan that attempted `find`, a passing `fix-finding-001`, and a failing `fix-finding-002` whose `runner.log` exceeds `5 MiB`, alongside a receipt larger than `1 MiB`
 - **WHEN** the shared export entrypoint runs
-- **THEN** it MUST reserve `cm-logs/summary.json` first (bounded by its `1 MiB` hard cap without evicting already-exported diagnostic files), skip the oversized receipt with status `oversized` without truncating it mid-JSON, order failed or missing-receipt tasks ahead of `find` and remaining tasks sorted by `task_id`, export each task's `receipt.json` and `runner.log` in that order so failing `fix-finding-002`'s `runner.log` outranks passing `fix-finding-001`'s `receipt.json`, trim the oversized `runner.log` to its `5 MiB` tail on an interior newline boundary (when present) with a leading truncation marker line and `truncated: true` in `summary.json`, and stay within `50 MiB` uncompressed and `100` files total.
+- **THEN** it MUST reserve `cm-logs/summary.json` first (bounded by its `1 MiB` hard cap without evicting already-exported diagnostic files, with `exported_files` and `exported_bytes` counting exported task files), skip the oversized receipt with status `oversized` without truncating it mid-JSON, order failed or missing-receipt tasks ahead of `find` and remaining tasks sorted by `task_id`, export each task's `receipt.json` and `runner.log` in that order so failing `fix-finding-002`'s `runner.log` outranks passing `fix-finding-001`'s `receipt.json`, trim the oversized `runner.log` to its `5 MiB` tail starting at a line boundary when an interior newline is present with a leading truncation marker line and `truncated: true` in `summary.json`, and stay within `50 MiB` uncompressed and `100` files total.
 
 #### Scenario: Shared cache prefix does not sweep unattempted tasks or stale mode artifacts
 - **GIVEN** a shared `<pr>/<head-sha>` cache prefix containing outputs for `tasks/fix-stale-999` (including `stale-999.diff`), a prior `tasks/verify-finding-001/output/finding-001.sarif`, and an untrusted directory `tasks/rogue`
@@ -298,7 +297,7 @@ Host and worker components MUST use a shared plain-text log formatter and canoni
    - Canonical verbosity levels MUST be `debug`, `info`, `warning`, and `error`, defaulting to `info`.
    - The selected level MUST apply to Layer 1 host logging and MUST propagate to Layer 2 via `RunManifest.log_level` ([ArtifactCache REQ-0006](../artifact-cache/spec.md#req-0006), [Launcher REQ-0001](../launcher/spec.md#req-0001)) without passing verbosity flags to `cm`.
 3. **Package-Scoped `DEBUG`:**
-   - When `debug` is selected, `DEBUG` MUST apply to the repository's own package logger roots while keeping the root logger at `INFO`, and third-party `DEBUG` logs MUST be suppressed even if a third-party logger explicitly sets its own level to `DEBUG` (not only via root logger inheritance).
+   - When `debug` is selected, `DEBUG` records from the repository's own packages MUST emit, third-party `DEBUG` records MUST be suppressed (even when a third-party logger explicitly enables `DEBUG`), and third-party `INFO` and higher records MUST still emit.
 
 #### Scenario: Debug mode emits package logs with `[task_id]` and suppresses third-party `DEBUG`
 - **GIVEN** host logging is configured at level `debug` and the active task logging context is `"fix-finding-001"`

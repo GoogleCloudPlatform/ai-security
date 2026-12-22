@@ -65,16 +65,8 @@ from repohost import formatting
 from repohost.base import RepoHost
 from repohost.export import (
     AttemptedTask,
-    LOG_BUNDLE_DIR,
-    LOG_BUNDLE_MAX_FILES,
-    LOG_BUNDLE_MAX_LOG_BYTES,
-    LOG_BUNDLE_MAX_RECEIPT_BYTES,
-    LOG_BUNDLE_MAX_SUMMARY_BYTES,
-    LOG_BUNDLE_MAX_TOTAL_BYTES,
-    LOG_BUNDLE_SUMMARY_FILE,
     export_artifacts,
     verify_cache_id,
-    write_artifact_bytes,
 )
 from repohost.formatting import (
     CELL_FAILED,
@@ -525,7 +517,6 @@ class Workflow:
     self._last_run_mode: str | None = None
     self._attempted_tasks: dict[str, AttemptedTask] = {}
     self._verify_finding_id: str | None = None
-    self._verify_sarif_key: str | None = None
     self._last_run_status: str | None = None
     self._last_run_error: str | None = None
 
@@ -535,7 +526,6 @@ class Workflow:
     self._last_run_mode = mode
     self._attempted_tasks = {}
     self._verify_finding_id = None
-    self._verify_sarif_key = None
     self._last_run_status = None
     self._last_run_error = None
 
@@ -571,7 +561,6 @@ class Workflow:
         mode=self._last_run_mode,
         attempted_tasks=tuple(self._attempted_tasks.values()),
         verify_finding_id=self._verify_finding_id,
-        verify_sarif_key=self._verify_sarif_key,
         run_status=self._last_run_status,
         run_error=self._last_run_error,
     )
@@ -1879,14 +1868,6 @@ class Workflow:
           str(e),
           fallback_reply="Verification failed.",
       )
-
-    if verify_outcome is not None:
-      receipt = getattr(verify_outcome, "receipt", None)
-      artifacts = getattr(receipt, "artifacts", None)
-      if isinstance(artifacts, Mapping):
-        raw_sarif_key = artifacts.get("sarif")
-        if isinstance(raw_sarif_key, str) and raw_sarif_key.strip():
-          self._verify_sarif_key = raw_sarif_key
 
     if verify_outcome is None or not verify_outcome.ok:
       err = (
