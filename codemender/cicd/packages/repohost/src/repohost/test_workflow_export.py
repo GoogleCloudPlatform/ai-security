@@ -494,6 +494,74 @@ class WorkflowExportTrackingTest(WorkflowCaseBase):
     self.assertEqual(summary_ve["tasks"], [])
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def test_cancelled_verify_runs_record_cancelled_status(self) -> None:
+    # 1. KeyboardInterrupt during SARIF hydration returns ERROR outcome but
+    # records CANCELLED in cm-logs/summary.json with no tasks dispatched.
+    bad_store = MagicMock()
+    bad_store.get_finding_sarif.side_effect = KeyboardInterrupt()
+    wf_hydrate = Workflow(
+        self.host, self.launcher, self.config, artifact_store=bad_store
+    )
+    outcome_hydrate = wf_hydrate.run_verify("c1", "finding-001")
+    self.assertEqual(outcome_hydrate.status.value, "ERROR")
+    out_hydrate = self.workspace / "verify-cancel-hydrate"
+    wf_hydrate.export_artifacts(out_hydrate)
+    summary_hydrate = _read_summary(out_hydrate)
+    self.assertEqual(summary_hydrate["mode"], "verify")
+    self.assertEqual(summary_hydrate["status"], "CANCELLED")
+    self.assertEqual(summary_hydrate["error"], "Verification cancelled.")
+    self.assertEqual(summary_hydrate["tasks"], [])
+
+    # 2. KeyboardInterrupt during launcher.verify() records CANCELLED and
+    # exports the attempted verify task's partial log.
+    self.cache.put_bytes(
+        "tasks/verify-finding-001/output/runner.log", b"verifying\n"
+    )
+    store = InMemoryArtifactStore(
+        {"finding-001": single_finding_sarif("finding-001")}
+    )
+    self.launcher.verify.side_effect = KeyboardInterrupt()
+    wf_verify = Workflow(
+        self.host, self.launcher, self.config, artifact_store=store
+    )
+    outcome_verify = wf_verify.run_verify("c1", "finding-001")
+    self.assertEqual(outcome_verify.status.value, "ERROR")
+    out_verify = self.workspace / "verify-cancel-launcher"
+    wf_verify.export_artifacts(out_verify)
+    summary_verify = _read_summary(out_verify)
+    self.assertEqual(summary_verify["mode"], "verify")
+    self.assertEqual(summary_verify["status"], "CANCELLED")
+    self.assertEqual(summary_verify["error"], "Verification cancelled.")
+    self.assertEqual(
+        [t["task_id"] for t in summary_verify["tasks"]], ["verify-finding-001"]
+    )
+    self.assertEqual(
+        (
+            out_verify / "cm-logs/tasks/verify-finding-001/runner.log"
+        ).read_bytes(),
+        b"verifying\n",
+    )
+
+    # 3. Uncaught KeyboardInterrupt before hydration propagates and records
+    # CANCELLED with empty tasks.
+    host_ki = InMemoryRepoHost(change_context=self.change_ctx)
+    wf_ki = Workflow(host_ki, self.launcher, self.config, artifact_store=store)
+    with (
+        patch.object(
+            host_ki, "reply_to_comment", side_effect=KeyboardInterrupt()
+        ),
+        self.assertRaises(KeyboardInterrupt),
+    ):
+      wf_ki.run_verify("c1", "finding-001")
+    out_ki = self.workspace / "verify-cancel-uncaught"
+    wf_ki.export_artifacts(out_ki)
+    summary_ki = _read_summary(out_ki)
+    self.assertEqual(summary_ki["mode"], "verify")
+    self.assertEqual(summary_ki["status"], "CANCELLED")
+    self.assertEqual(summary_ki["error"], "Run was cancelled or interrupted.")
+    self.assertEqual(summary_ki["tasks"], [])
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
   def test_workflow_reuse_resets_tracked_state(self) -> None:
     self.cache.put_bytes("tasks/find/output/runner.log", b"find\n")
     self.cache.put_bytes(

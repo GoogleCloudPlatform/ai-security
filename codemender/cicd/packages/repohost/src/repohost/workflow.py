@@ -1840,6 +1840,8 @@ class Workflow:
     try:
       sarif_data, existing_comments = self._hydrate_verify_sarif(finding_id)
     except KeyboardInterrupt:
+      self._last_run_status = "CANCELLED"
+      self._last_run_error = "Verification cancelled."
       self.launcher.stop()
       return self._fail_verify(
           comment_id,
@@ -1875,6 +1877,8 @@ class Workflow:
       )
       verify_outcome = next(iter(outcomes), None)
     except KeyboardInterrupt:
+      self._last_run_status = "CANCELLED"
+      self._last_run_error = "Verification cancelled."
       self.launcher.stop()
       return self._fail_verify(
           comment_id,
