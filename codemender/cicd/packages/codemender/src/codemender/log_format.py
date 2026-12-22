@@ -29,6 +29,7 @@ from datetime import datetime
 from datetime import timezone
 import logging
 import sys
+from typing import TypeVar
 
 DEFAULT_LOG_LEVEL: str = "info"
 LOG_LEVELS: tuple[str, ...] = ("debug", "info", "warning", "error")
@@ -50,6 +51,7 @@ _LOG_LEVEL_VALUES: dict[str, int] = {
 _TASK_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "codemender_task_id", default=None
 )
+_HandlerT = TypeVar("_HandlerT", bound=logging.Handler)
 
 
 def parse_log_level(
@@ -89,12 +91,6 @@ def parse_log_level(
         f"Invalid log level {raw!r}; expected one of: {', '.join(allowed)}."
     )
   return normalized
-
-
-def effective_log_level(level: str) -> str:
-  """Validates `level` (accepting `critical`) and clamps `critical` to `error`."""
-  parsed = parse_log_level(level, allow_critical=True)
-  return "error" if parsed == "critical" else parsed
 
 
 def log_level_to_int(
@@ -179,6 +175,21 @@ class PackageScopedDebugFilter(logging.Filter):
     return record.name in PACKAGE_LOGGERS or any(
         record.name.startswith(f"{pkg}.") for pkg in PACKAGE_LOGGERS
     )
+
+
+def configure_handler(handler: _HandlerT) -> _HandlerT:
+  """Applies `CodeMenderFormatter` and `PackageScopedDebugFilter` to `handler`.
+
+  Args:
+    handler: Target `logging.Handler` to configure in place.
+
+  Returns:
+    The configured `handler`.
+  """
+  handler.setFormatter(CodeMenderFormatter())
+  if not any(isinstance(f, PackageScopedDebugFilter) for f in handler.filters):
+    handler.addFilter(PackageScopedDebugFilter())
+  return handler
 
 
 def align_truncated_tail(data: bytes) -> bytes:
@@ -269,9 +280,7 @@ def scoped_stderr_logging(
   """
   snapshot = snapshot_log_levels()
   root = logging.getLogger()
-  handler = logging.StreamHandler(sys.stderr)
-  handler.setFormatter(CodeMenderFormatter())
-  handler.addFilter(PackageScopedDebugFilter())
+  handler = configure_handler(logging.StreamHandler(sys.stderr))
   root.addHandler(handler)
   try:
     apply_log_level(level)

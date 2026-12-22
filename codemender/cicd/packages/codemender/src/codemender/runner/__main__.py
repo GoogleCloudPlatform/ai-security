@@ -36,11 +36,10 @@ from pathlib import Path
 import sys
 
 from codemender.cm import CmAdapter
-from codemender.log_format import CodeMenderFormatter
 from codemender.log_format import DEFAULT_LOG_LEVEL
 from codemender.log_format import LOG_LEVELS
-from codemender.log_format import PackageScopedDebugFilter
 from codemender.log_format import apply_log_level
+from codemender.log_format import configure_handler
 from codemender.runner import exit_codes
 from codemender.runner.commands import find_diff
 from codemender.runner.commands import fix
@@ -49,7 +48,6 @@ from codemender.runner.events import EventEmitter
 
 logger = logging.getLogger(__name__)
 
-_LOG_LEVELS = LOG_LEVELS
 _REPO_COMMANDS = ("init", "find-diff", "fix", "verify")
 
 
@@ -62,11 +60,9 @@ def configure_logging(level: str) -> None:
   single stray log line would corrupt the event stream.
 
   Args:
-    level: One of _LOG_LEVELS, case-insensitive.
+    level: One of `LOG_LEVELS`, case-insensitive.
   """
-  handler = logging.StreamHandler(sys.stderr)
-  handler.setFormatter(CodeMenderFormatter())
-  handler.addFilter(PackageScopedDebugFilter())
+  handler = configure_handler(logging.StreamHandler(sys.stderr))
   logging.basicConfig(
       handlers=[handler],
       force=True,
@@ -97,7 +93,7 @@ def _global_flags() -> argparse.ArgumentParser:
   )
   common.add_argument(
       "--log-level",
-      choices=_LOG_LEVELS,
+      choices=LOG_LEVELS,
       default=argparse.SUPPRESS,
       help=f"stderr log verbosity (default: {DEFAULT_LOG_LEVEL})",
   )

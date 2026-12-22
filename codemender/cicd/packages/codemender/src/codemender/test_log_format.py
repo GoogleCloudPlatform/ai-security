@@ -37,7 +37,7 @@ from codemender.log_format import PACKAGE_LOGGERS
 from codemender.log_format import PackageScopedDebugFilter
 from codemender.log_format import align_truncated_tail
 from codemender.log_format import apply_log_level
-from codemender.log_format import effective_log_level
+from codemender.log_format import configure_handler
 from codemender.log_format import get_task_id
 from codemender.log_format import log_level_to_int
 from codemender.log_format import parse_log_level
@@ -94,7 +94,7 @@ class _ListHandler(logging.Handler):
 
 
 class TestLogLevelParsing(unittest.TestCase):
-  """Tests for constants, `parse_log_level`, `effective_log_level`, and mapping."""
+  """Tests for constants, `parse_log_level`, and level-to-int mapping."""
 
   def test_exported_constants(self) -> None:
     self.assertEqual(DEFAULT_LOG_LEVEL, "info")
@@ -147,15 +147,6 @@ class TestLogLevelParsing(unittest.TestCase):
       with self.subTest(bad=bad):
         with self.assertRaises(ValueError):
           parse_log_level(bad)  # type: ignore[arg-type]
-
-  def test_effective_log_level_clamps_critical_and_validates(self) -> None:
-    self.assertEqual(effective_log_level("debug"), "debug")
-    self.assertEqual(effective_log_level("  INFO "), "info")
-    self.assertEqual(effective_log_level("critical"), "error")
-    self.assertEqual(effective_log_level(" CRITICAL\n"), "error")
-    self.assertEqual(effective_log_level(""), "info")
-    with self.assertRaises(ValueError):
-      effective_log_level("verbose")
 
   def test_log_level_to_int_uses_fixed_allowlist(self) -> None:
     for raw, expected in (
@@ -489,6 +480,46 @@ class TestLogLevelScoping(unittest.TestCase):
         log_filter.filter(
             _make_record(name="thirdparty.http", level=logging.WARNING)
         )
+    )
+
+  def test_configure_handler_applies_formatter_and_filter(self) -> None:
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    self.assertIs(configure_handler(handler), handler)
+    self.assertIsInstance(handler.formatter, CodeMenderFormatter)
+    debug_filters = [
+        f for f in handler.filters if isinstance(f, PackageScopedDebugFilter)
+    ]
+    self.assertEqual(len(debug_filters), 1)
+
+    # Calling configure_handler a second time does not stack duplicate filters.
+    self.assertIs(configure_handler(handler), handler)
+    debug_filters_after = [
+        f for f in handler.filters if isinstance(f, PackageScopedDebugFilter)
+    ]
+    self.assertEqual(len(debug_filters_after), 1)
+
+    self._root.addHandler(handler)
+    third = logging.getLogger("thirdparty.configure_handler")
+    orig_third_level = third.level
+    self.addCleanup(third.setLevel, orig_third_level)
+    third.setLevel(logging.DEBUG)
+
+    apply_log_level("debug")
+    with task_log_context("task-cfg"):
+      third.debug("suppressed-third-debug")
+      third.info("visible-third-info")
+      logging.getLogger("codemender.configure_handler").debug("visible-pkg-dbg")
+
+    output = stream.getvalue()
+    self.assertNotIn("suppressed-third-debug", output)
+    self.assertIn(
+        "[INFO] thirdparty.configure_handler [task-cfg] visible-third-info",
+        output,
+    )
+    self.assertIn(
+        "[DEBUG] codemender.configure_handler [task-cfg] visible-pkg-dbg",
+        output,
     )
 
   def test_scoped_stderr_logging_suppresses_explicit_third_party_debug(

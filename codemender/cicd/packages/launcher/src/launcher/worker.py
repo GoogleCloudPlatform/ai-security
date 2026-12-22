@@ -62,9 +62,8 @@ import attrs
 from codemender import sarif
 from codemender.cm import CmAdapter
 from codemender.log_format import (
-    CodeMenderFormatter,
-    PackageScopedDebugFilter,
     apply_log_level,
+    configure_handler,
     restore_log_levels,
     snapshot_log_levels,
     task_log_context,
@@ -368,16 +367,16 @@ class Worker:
     self.adapter = adapter
     return adapter
 
-  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+  # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0005
   @contextlib.contextmanager
   def _capture_runner_log(
       self, log_path: Path, log_level: str | None
   ) -> Iterator[None]:
     root_logger = logging.getLogger()
     snapshot = snapshot_log_levels()
-    file_handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
-    file_handler.setFormatter(CodeMenderFormatter())
-    file_handler.addFilter(PackageScopedDebugFilter())
+    file_handler = configure_handler(
+        logging.FileHandler(log_path, mode="a", encoding="utf-8")
+    )
     root_logger.addHandler(file_handler)
     try:
       if log_level is not None:

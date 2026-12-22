@@ -695,7 +695,7 @@ class TestWorkerTaskExecution(unittest.TestCase):
         self.assertTrue(receipt.error)
         self.assertFalse(self.work_dir.exists())
 
-  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+  # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0005
   def test_run_task_formats_logs_with_task_id_and_scopes_debug_to_packages(
       self,
   ):
@@ -769,7 +769,7 @@ class TestWorkerTaskExecution(unittest.TestCase):
         log_text,
     )
 
-  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+  # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0005
   def test_capture_runner_log_scoping_filter_and_restore_on_error(self):
     before = snapshot_log_levels()
     self.addCleanup(restore_log_levels, before)

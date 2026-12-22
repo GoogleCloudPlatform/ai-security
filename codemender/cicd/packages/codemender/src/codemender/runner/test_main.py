@@ -222,8 +222,13 @@ class TestConfigureLogging(unittest.TestCase):
       self.assertEqual(logging.getLogger(name).level, logging.NOTSET)
 
   def test_parser_reuses_shared_log_levels_and_default(self) -> None:
-    self.assertEqual(cli_main._LOG_LEVELS, LOG_LEVELS)  # pylint: disable=protected-access
     parser = cli_main.build_parser()
+    for level in LOG_LEVELS:
+      with self.subTest(level=level):
+        args = cli_main._apply_defaults(  # pylint: disable=protected-access
+            parser.parse_args(["version", "--log-level", level])
+        )
+        self.assertEqual(args.log_level, level)
     args = cli_main._apply_defaults(parser.parse_args(["version"]))  # pylint: disable=protected-access
     self.assertEqual(args.log_level, DEFAULT_LOG_LEVEL)
 

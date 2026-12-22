@@ -328,9 +328,7 @@ class ArtifactCache(ABC):
           chunk = handle.read(remaining)
           if not chunk:
             break
-          chunk_bytes = (
-              chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
-          )
+          chunk_bytes = bytes(chunk)
           chunks.append(chunk_bytes)
           remaining -= len(chunk_bytes)
         tail_bytes = b"".join(chunks)

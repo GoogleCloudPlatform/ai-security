@@ -364,11 +364,10 @@ against the staged repository and output directories:
      `log_level` values in a stored manifest MUST be rejected during manifest
      deserialization ([ArtifactCache REQ-0006](../artifact-cache/spec.md#req-0006)),
      exiting `2` with an integrity error. When `Worker` applies a validated
-     `manifest.log_level`, it MUST resolve the level through a fixed allowlist
-     rather than dynamic logging attribute lookup, apply package-scoped `DEBUG`
-     (keeping the root logger at `INFO`), and restore the prior logger levels
-     afterward. Updated worker logging takes effect when the worker container
-     image is rebuilt.
+     `manifest.log_level`, it MUST apply that verbosity—emitting repository
+     package `DEBUG` logs while suppressing third-party `DEBUG` logs (and still
+     emitting third-party `INFO` and higher) when `debug` is selected—and MUST
+     restore the prior logger levels afterward.
    - For artifact-producing repository commands (`find-diff`, `fix`, `verify`),
      canonical output artifacts (`report.sarif`, `report.md`, `<finding>.diff`,
      `<finding>.sarif`) MUST be written strictly to `work_dir / "out"`, while
