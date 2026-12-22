@@ -17,8 +17,8 @@
 # Governing: docs/openspec/specs/launcher/spec.md#req-0003
 # Governing: docs/openspec/specs/launcher/spec.md#req-0004
 # Governing: docs/openspec/specs/launcher/spec.md#req-0005
-# Governing: docs/openspec/specs/launcher/spec.md#req-0006
-# Governing: docs/openspec/specs/launcher/spec.md#req-0007
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0006
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
 # Governing: docs/openspec/specs/launcher/spec.md#req-0010
 # Governing: docs/adr/ADR-0002.md
 # Governing: docs/openspec/specs/tech/systems/codemender-runner/spec.md#req-0002
@@ -335,7 +335,7 @@ class TestLauncherContract(unittest.TestCase):
           started_at="2026-11-01T00:00:00Z",
           completed_at="2026-11-01T00:01:00Z",
           duration_seconds=60.0,
-          error="No patch generated (exit 3 NO_FIX)",
+          error=None,
           artifacts={"log": log_key},
       )
       cache.put_receipt(task_id, no_fix_receipt)
@@ -349,8 +349,9 @@ class TestLauncherContract(unittest.TestCase):
     finally:
       temp_dir.cleanup()
 
-  def test_run_worker_exit_3_with_error_code_spills_log(self):
+  def test_run_worker_exit_3_with_error_spills_log(self):
     cases = [
+        ("message_only", "Storage failure", None),
         ("with_error_message", "Layer 1 timeout", "LAYER1_TIMEOUT"),
         ("without_error_message", None, "CM_EXECUTION_ERROR"),
     ]
@@ -382,7 +383,7 @@ class TestLauncherContract(unittest.TestCase):
 
         self.assertEqual(res.exit_code, 3)
         self.assertEqual(res.error_code, error_code)
-        mock_stderr.assert_called()
+        mock_stderr.assert_any_call("Worker failure trace\n")
 
   def test_run_worker_reraises_not_implemented_error(self):
     class StubLauncher(Launcher):
@@ -2173,11 +2174,30 @@ class TestBug08RobustnessAndInputSanitization(unittest.TestCase):
         task_id="fix-1",
         started_at="2026-11-01T00:00:00Z",
         completed_at="2026-11-01T00:01:00Z",
-        error="No patch generated (exit 3 NO_FIX)",
+        error=None,
     )
     r4 = ParallelResult(key="k4", receipt=rec, error="err")
     self.assertEqual(r4.exit_code, 3)
     self.assertEqual(r4.error, "")
+
+  def test_parallel_exit_3_without_worker_receipt_keeps_fallback_error(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      cache = LocalArtifactCache(Path(tmp))
+      launcher = _TestLauncher(cache=cache)
+      launcher.worker_exit_codes["fix-1"] = 3
+      cache.put_bytes("tasks/fix-1/output/runner.log", b"Worker stopped\n")
+      task = ParallelTask(
+          task_id="fix-1",
+          manifest=RunManifest(
+              command="fix", task_id="fix-1", finding_key="findings/1.sarif"
+          ),
+      )
+      with mock.patch("sys.stderr.write") as stderr:
+        (result,) = launcher.run_parallel([task], max_workers=1)
+
+      self.assertEqual(result.exit_code, 3)
+      self.assertIn("terminated abnormally", result.error)
+      stderr.assert_any_call("Worker stopped\n")
 
   def test_parallel_result_and_run_parallel_keep_exit_3_error_with_error_code(
       self,

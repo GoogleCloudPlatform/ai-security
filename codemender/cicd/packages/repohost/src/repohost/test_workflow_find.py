@@ -397,6 +397,13 @@ class TestWorkflowFindLifecycleAndReconciliation(WorkflowCaseBase):
     cases = [
         ("exit_code_3", make_receipt("FAILURE", 3, None), "", "", CELL_NO_FIX),
         (
+            "exit_code_3_with_message_only",
+            make_receipt("FAILURE", 3, "Storage failure"),
+            "",
+            "Storage failure",
+            CELL_FAILED,
+        ),
+        (
             "exit_code_3_with_error_code",
             make_receipt(
                 "FAILURE", 3, "timeout", error_code="LAYER1_TIMEOUT"

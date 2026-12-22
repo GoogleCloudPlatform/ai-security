@@ -289,6 +289,13 @@ class ExecutionReceipt(_JsonWireModel):
     """Returns True if the task exited 0 with status SUCCESS."""
     return self.exit_code == 0 and self.status == "SUCCESS"
 
+  @property
+  def is_clean_exit_3(self) -> bool:
+    """Returns whether the command exited 3 without a reported worker error."""
+    return (
+        self.exit_code == 3 and self.error is None and self.error_code is None
+    )
+
   def to_dict(self) -> dict[str, Any]:
     """Serializes this receipt, omitting unset optional `error_code`."""
     raw = attrs.asdict(self)

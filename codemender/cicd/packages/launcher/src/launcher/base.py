@@ -175,7 +175,7 @@ class ParallelResult:
     if self.exit_code is None and self.receipt is not None:
       object.__setattr__(self, "exit_code", self.receipt.exit_code)
     is_clean_exit_3 = self.exit_code == 3 and (
-        self.receipt is None or self.receipt.error_code is None
+        self.receipt is None or self.receipt.is_clean_exit_3
     )
     if self.error is None or is_clean_exit_3:
       object.__setattr__(self, "error", "")
@@ -507,7 +507,7 @@ class Launcher(abc.ABC):
 
     return _CODE_ARCHIVE_KEY
 
-  # Governing: docs/openspec/specs/launcher/spec.md#req-0007
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
   def run_worker(
       self,
       task_id: str,
@@ -621,8 +621,7 @@ class Launcher(abc.ABC):
     # REQ-0007 #3: failure-spill runner.log to stderr on abnormal exit
     is_clean_no_fix = (
         (command == "fix" or task_id.startswith("fix-"))
-        and receipt.exit_code == 3
-        and receipt.error_code is None
+        and receipt.is_clean_exit_3
     )
     if receipt.exit_code != 0 and not is_clean_no_fix:
       _spill_runner_log(cache, task_id)
@@ -1170,12 +1169,7 @@ class Launcher(abc.ABC):
             receipt=receipt,
             exit_code=receipt.exit_code,
             log=receipt.error or "",
-            error=(
-                receipt.error or ""
-                if receipt.status != "SUCCESS"
-                and (receipt.exit_code != 3 or receipt.error_code is not None)
-                else ""
-            ),
+            error=receipt.error or "",
         )
       return self.run_isolated(
           t,

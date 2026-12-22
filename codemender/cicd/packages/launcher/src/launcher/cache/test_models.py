@@ -338,6 +338,40 @@ class TestExecutionReceipt(unittest.TestCase):
     )
     self.assertFalse(failure_err.ok)
 
+  def test_is_clean_exit_3_property(self):
+    cases = [
+        ("success", {"status": "SUCCESS", "exit_code": 0}, False),
+        ("clean_exit_3", {"status": "FAILURE", "exit_code": 3}, True),
+        (
+            "exit_3_error_only",
+            {"status": "FAILURE", "exit_code": 3, "error": "Storage failure"},
+            False,
+        ),
+        (
+            "exit_3_error_code_only",
+            {
+                "status": "FAILURE",
+                "exit_code": 3,
+                "error_code": "CM_EXECUTION_ERROR",
+            },
+            False,
+        ),
+        (
+            "exit_3_both_errors",
+            {
+                "status": "FAILURE",
+                "exit_code": 3,
+                "error": "Layer 1 timeout",
+                "error_code": "LAYER1_TIMEOUT",
+            },
+            False,
+        ),
+    ]
+    for name, overrides, expected in cases:
+      with self.subTest(case=name):
+        receipt = ExecutionReceipt.from_dict(self._base_payload(**overrides))
+        self.assertEqual(receipt.is_clean_exit_3, expected)
+
 
 class TestScanMetadata(unittest.TestCase):
   """Invariant and round-trip tests for ScanMetadata."""
