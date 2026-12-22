@@ -34,6 +34,8 @@ from codemender.log_format import CodeMenderFormatter
 from codemender.log_format import DEFAULT_LOG_LEVEL
 from codemender.log_format import LOG_LEVELS
 from codemender.log_format import PACKAGE_LOGGERS
+from codemender.log_format import PackageScopedDebugFilter
+from codemender.log_format import align_truncated_tail
 from codemender.log_format import apply_log_level
 from codemender.log_format import effective_log_level
 from codemender.log_format import get_task_id
@@ -252,9 +254,15 @@ class TestCodeMenderFormatter(unittest.TestCase):
 
   def test_format_time_supports_epoch_and_custom_datefmt(self) -> None:
     formatter = CodeMenderFormatter()
+    self.assertTrue(formatter.usesTime())
     record = _make_record(created=0.0)
     self.assertEqual(formatter.formatTime(record), "1970-01-01T00:00:00Z")
     self.assertEqual(formatter.formatTime(record, "%Y-%m-%d"), "1970-01-01")
+    custom = CodeMenderFormatter(datefmt="%Y-%m-%d")
+    self.assertEqual(
+        custom.format(_make_record(created=0.0)),
+        "1970-01-01 [INFO] codemender.sample hello",
+    )
 
   def test_preserves_exc_info_and_stack_info(self) -> None:
     formatter = CodeMenderFormatter()
@@ -276,6 +284,16 @@ class TestCodeMenderFormatter(unittest.TestCase):
     )
     self.assertIn("ValueError: bad input", rendered)
     self.assertIn("Stack (most recent call last):", rendered)
+
+    cached_exc_record = _make_record(level=logging.ERROR, msg="cached")
+    cached_exc_record.exc_text = "Traceback (cached):\nRuntimeError: cached"
+    rendered_cached = formatter.format(cached_exc_record)
+    self.assertEqual(
+        rendered_cached,
+        "1970-01-01T00:00:00Z [ERROR] codemender.sample cached\n"
+        "Traceback (cached):\n"
+        "RuntimeError: cached",
+    )
 
   def test_concurrent_threads_isolate_task_context(self) -> None:
     formatter = CodeMenderFormatter()
@@ -426,6 +444,85 @@ class TestLogLevelScoping(unittest.TestCase):
         any("kept for assertLogs" in line for line in captured.output)
     )
 
+  def test_package_scoped_debug_filter_direct(self) -> None:
+    log_filter = PackageScopedDebugFilter()
+    self._root.setLevel(logging.INFO)
+
+    for pkg in PACKAGE_LOGGERS:
+      with self.subTest(pkg=pkg):
+        self.assertTrue(
+            log_filter.filter(_make_record(name=pkg, level=logging.DEBUG))
+        )
+        self.assertTrue(
+            log_filter.filter(
+                _make_record(name=f"{pkg}.child", level=logging.DEBUG)
+            )
+        )
+
+    for third_party in (
+        "thirdparty",
+        "thirdparty.http",
+        "codemender_extra",
+        "launcher2.sub",
+        "repohostx",
+        "artifactstore_alt",
+    ):
+      with self.subTest(third_party=third_party):
+        self.assertFalse(
+            log_filter.filter(
+                _make_record(name=third_party, level=logging.DEBUG)
+            )
+        )
+        self.assertTrue(
+            log_filter.filter(
+                _make_record(name=third_party, level=logging.INFO)
+            )
+        )
+
+    self._root.setLevel(logging.WARNING)
+    self.assertFalse(
+        log_filter.filter(
+            _make_record(name="thirdparty.http", level=logging.INFO)
+        )
+    )
+    self.assertTrue(
+        log_filter.filter(
+            _make_record(name="thirdparty.http", level=logging.WARNING)
+        )
+    )
+
+  def test_scoped_stderr_logging_suppresses_explicit_third_party_debug(
+      self,
+  ) -> None:
+    third = logging.getLogger("thirdparty.http")
+    orig_third_level = third.level
+    self.addCleanup(third.setLevel, orig_third_level)
+    third.setLevel(logging.DEBUG)
+    stderr_buf = io.StringIO()
+
+    with contextlib.redirect_stderr(stderr_buf):
+      with scoped_stderr_logging("debug"):
+        scoped_handlers = [
+            h for h in self._root.handlers if h not in self._orig_handlers
+        ]
+        self.assertEqual(len(scoped_handlers), 1)
+        self.assertTrue(
+            any(
+                isinstance(f, PackageScopedDebugFilter)
+                for f in scoped_handlers[0].filters
+            )
+        )
+        third.debug("unexpected")
+        third.info("expected-thirdparty-info")
+        logging.getLogger("codemender.pkg").debug("expected-package-debug")
+        logging.getLogger("codemender").debug("expected-root-package-debug")
+
+    output = stderr_buf.getvalue()
+    self.assertNotIn("unexpected", output)
+    self.assertIn("[INFO] thirdparty.http expected-thirdparty-info", output)
+    self.assertIn("[DEBUG] codemender.pkg expected-package-debug", output)
+    self.assertIn("[DEBUG] codemender expected-root-package-debug", output)
+
   def test_module_imports_only_stdlib(self) -> None:
     probe = (
         "import sys;"
@@ -450,6 +547,43 @@ class TestLogLevelScoping(unittest.TestCase):
     )
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertEqual(result.stdout.strip(), "[]")
+
+
+class TestAlignTruncatedTail(unittest.TestCase):
+  """Tests for `align_truncated_tail`."""
+
+  def test_drops_partial_leading_line_at_interior_newline(self) -> None:
+    for raw, expected in (
+        (b"partial\nline-2\nline-3\n", b"line-2\nline-3\n"),
+        (b"\nline-2", b"line-2"),
+        (b"\x80\xbfpartial\nline-2\n", b"line-2\n"),
+    ):
+      with self.subTest(raw=raw):
+        self.assertEqual(align_truncated_tail(raw), expected)
+
+  def test_strips_leading_utf8_continuation_bytes_without_interior_newline(
+      self,
+  ) -> None:
+    for raw, expected in (
+        (b"\x98\x80tail-ok", b"tail-ok"),
+        (b"\x80\xbf\xa0tail-ok\n", b"tail-ok\n"),
+        ("🎉hello".encode("utf-8")[1:], b"hello"),
+        ("é!".encode("utf-8")[1:], b"!"),
+        (b"\x80\x9f\xbf", b""),
+    ):
+      with self.subTest(raw=raw):
+        self.assertEqual(align_truncated_tail(raw), expected)
+
+  def test_preserves_clean_single_line_and_edge_cases(self) -> None:
+    for raw in (
+        b"",
+        b"\n",
+        b"single-line",
+        b"single-line\n",
+        "🎉hello\n".encode("utf-8"),
+    ):
+      with self.subTest(raw=raw):
+        self.assertEqual(align_truncated_tail(raw), raw)
 
 
 if __name__ == "__main__":

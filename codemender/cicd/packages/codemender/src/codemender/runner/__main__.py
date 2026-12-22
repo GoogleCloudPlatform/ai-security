@@ -39,6 +39,7 @@ from codemender.cm import CmAdapter
 from codemender.log_format import CodeMenderFormatter
 from codemender.log_format import DEFAULT_LOG_LEVEL
 from codemender.log_format import LOG_LEVELS
+from codemender.log_format import PackageScopedDebugFilter
 from codemender.log_format import apply_log_level
 from codemender.runner import exit_codes
 from codemender.runner.commands import find_diff
@@ -65,6 +66,7 @@ def configure_logging(level: str) -> None:
   """
   handler = logging.StreamHandler(sys.stderr)
   handler.setFormatter(CodeMenderFormatter())
+  handler.addFilter(PackageScopedDebugFilter())
   logging.basicConfig(
       handlers=[handler],
       force=True,

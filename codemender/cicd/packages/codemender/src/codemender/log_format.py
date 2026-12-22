@@ -14,7 +14,7 @@
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
-"""Shared plain-text UTC logging, level parsing, and package-scoped DEBUG.
+"""Shared plain-text UTC logging, level parsing, and tail alignment.
 
 Kept strictly on the Python standard library so lightweight entrypoints such as
 `cm-runner version` never pull in third-party packages like PyYAML.
@@ -140,6 +140,10 @@ def task_log_context(task_id: str | None) -> Iterator[None]:
 class CodeMenderFormatter(logging.Formatter):
   """Plain-text formatter emitting UTC ISO-8601 timestamps and optional task ID."""
 
+  def usesTime(self) -> bool:
+    """Always requests `record.asctime` from `logging.Formatter.format`."""
+    return True
+
   def formatTime(
       self, record: logging.LogRecord, datefmt: str | None = None
   ) -> str:
@@ -147,29 +151,57 @@ class CodeMenderFormatter(logging.Formatter):
     dt = datetime.fromtimestamp(record.created, tz=timezone.utc)
     return dt.strftime(datefmt or _TIMESTAMP_FORMAT)
 
-  def format(self, record: logging.LogRecord) -> str:
-    """Formats `record` without mutating formatter state across threads."""
-    record.message = record.getMessage()
-    ts = self.formatTime(record, self.datefmt)
-    record.asctime = ts
-    body = record.message
+  def formatMessage(self, record: logging.LogRecord) -> str:
+    """Formats the message line without mutating formatter state across threads."""
     task_id = getattr(record, "task_id", None) or get_task_id()
     if task_id:
-      line = f"{ts} [{record.levelname}] {record.name} [{task_id}] {body}"
-    else:
-      line = f"{ts} [{record.levelname}] {record.name} {body}"
+      return (
+          f"{record.asctime} [{record.levelname}] {record.name}"
+          f" [{task_id}] {record.message}"
+      )
+    return (
+        f"{record.asctime} [{record.levelname}] {record.name} {record.message}"
+    )
 
-    if record.exc_info and not record.exc_text:
-      record.exc_text = self.formatException(record.exc_info)
-    if record.exc_text:
-      if line[-1:] != "\n":
-        line += "\n"
-      line += record.exc_text
-    if record.stack_info:
-      if line[-1:] != "\n":
-        line += "\n"
-      line += self.formatStack(record.stack_info)
-    return line
+
+class PackageScopedDebugFilter(logging.Filter):
+  """Rejects non-package records emitted below the root logger's level.
+
+  Attaching this filter to handlers ensures third-party loggers that explicitly
+  call `setLevel(logging.DEBUG)` do not leak `DEBUG` records onto root handlers
+  when package-scoped `DEBUG` is active.
+  """
+
+  def filter(self, record: logging.LogRecord) -> bool:
+    """Allows records at/above root level or originating from `PACKAGE_LOGGERS`."""
+    if record.levelno >= logging.getLogger().level:
+      return True
+    return record.name in PACKAGE_LOGGERS or any(
+        record.name.startswith(f"{pkg}.") for pkg in PACKAGE_LOGGERS
+    )
+
+
+def align_truncated_tail(data: bytes) -> bytes:
+  """Aligns a byte-truncated log tail to a clean line or UTF-8 boundary.
+
+  If `data` contains an interior newline (strictly before the final byte),
+  discards the leading partial line up to and including that newline. Otherwise
+  strips any leading UTF-8 continuation bytes (`0x80..0xBF`) left by a
+  mid-character byte slice.
+
+  Args:
+    data: Byte slice representing the tail of a truncated log.
+
+  Returns:
+    The aligned byte suffix.
+  """
+  newline_idx = data.find(b"\n")
+  if 0 <= newline_idx < len(data) - 1:
+    return data[newline_idx + 1 :]
+  start = 0
+  while start < len(data) and (data[start] & 0xC0) == 0x80:
+    start += 1
+  return data[start:]
 
 
 def snapshot_log_levels() -> tuple[int, dict[str, int]]:
@@ -239,6 +271,7 @@ def scoped_stderr_logging(
   root = logging.getLogger()
   handler = logging.StreamHandler(sys.stderr)
   handler.setFormatter(CodeMenderFormatter())
+  handler.addFilter(PackageScopedDebugFilter())
   root.addHandler(handler)
   try:
     apply_log_level(level)

@@ -33,6 +33,7 @@ from codemender.log_format import CodeMenderFormatter
 from codemender.log_format import DEFAULT_LOG_LEVEL
 from codemender.log_format import LOG_LEVELS
 from codemender.log_format import PACKAGE_LOGGERS
+from codemender.log_format import PackageScopedDebugFilter
 from codemender.log_format import restore_log_levels
 from codemender.log_format import snapshot_log_levels
 from codemender.runner import __main__ as cli_main
@@ -177,12 +178,23 @@ class TestConfigureLogging(unittest.TestCase):
     stray_handler = logging.StreamHandler(stray_stdout)
     self._root.addHandler(stray_handler)
 
+    explicit_third = logging.getLogger("thirdparty.http")
+    orig_third_level = explicit_third.level
+    self.addCleanup(explicit_third.setLevel, orig_third_level)
+    explicit_third.setLevel(logging.DEBUG)
+
     with contextlib.redirect_stderr(stderr):
       cli_main.configure_logging("debug")
       self.assertEqual(len(self._root.handlers), 1)
       self.assertIsNot(self._root.handlers[0], stray_handler)
       self.assertIsInstance(
           self._root.handlers[0].formatter, CodeMenderFormatter
+      )
+      self.assertTrue(
+          any(
+              isinstance(f, PackageScopedDebugFilter)
+              for f in self._root.handlers[0].filters
+          )
       )
       self.assertEqual(self._root.level, logging.INFO)
       for name in PACKAGE_LOGGERS:
@@ -191,12 +203,18 @@ class TestConfigureLogging(unittest.TestCase):
       logging.getLogger("codemender.runner.probe").debug("pkg debug")
       logging.getLogger("thirdparty.probe").debug("third-party debug")
       logging.getLogger("thirdparty.probe").info("third-party info")
+      explicit_third.debug("explicit third-party debug")
+      explicit_third.info("explicit third-party info")
 
     self.assertEqual(stray_stdout.getvalue(), "")
     output = stderr.getvalue()
     self.assertIn("[DEBUG] codemender.runner.probe pkg debug", output)
     self.assertNotIn("third-party debug", output)
     self.assertIn("[INFO] thirdparty.probe third-party info", output)
+    self.assertNotIn("explicit third-party debug", output)
+    self.assertIn(
+        "[INFO] thirdparty.http explicit third-party info", output
+    )
 
     cli_main.configure_logging(DEFAULT_LOG_LEVEL)
     self.assertEqual(self._root.level, logging.INFO)

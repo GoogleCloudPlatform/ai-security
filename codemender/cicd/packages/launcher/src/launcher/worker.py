@@ -63,6 +63,7 @@ from codemender import sarif
 from codemender.cm import CmAdapter
 from codemender.log_format import (
     CodeMenderFormatter,
+    PackageScopedDebugFilter,
     apply_log_level,
     restore_log_levels,
     snapshot_log_levels,
@@ -376,6 +377,7 @@ class Worker:
     snapshot = snapshot_log_levels()
     file_handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
     file_handler.setFormatter(CodeMenderFormatter())
+    file_handler.addFilter(PackageScopedDebugFilter())
     root_logger.addHandler(file_handler)
     try:
       if log_level is not None:

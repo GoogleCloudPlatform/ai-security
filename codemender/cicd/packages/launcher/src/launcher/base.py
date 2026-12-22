@@ -52,6 +52,7 @@ from typing import Any
 import attrs
 from codemender.log_format import (
     DEFAULT_LOG_LEVEL,
+    align_truncated_tail,
     parse_log_level,
     task_log_context,
 )
@@ -365,17 +366,7 @@ def _spill_runner_log(cache: ArtifactCache, task_id: str) -> None:
         log_key, CONSOLE_TAIL_MAX_BYTES
     )
     if total_bytes > len(bounded_bytes):
-      newline_idx = bounded_bytes.find(b"\n")
-      if 0 <= newline_idx < len(bounded_bytes) - 1:
-        bounded_bytes = bounded_bytes[newline_idx + 1 :]
-      else:
-        start = 0
-        while (
-            start < len(bounded_bytes)
-            and (bounded_bytes[start] & 0xC0) == 0x80
-        ):
-          start += 1
-        bounded_bytes = bounded_bytes[start:]
+      bounded_bytes = align_truncated_tail(bounded_bytes)
     lines = bounded_bytes.decode("utf-8", errors="replace").splitlines()
     tail_lines = lines[-CONSOLE_TAIL_MAX_LINES:]
     if tail_lines:
