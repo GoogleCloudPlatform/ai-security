@@ -777,7 +777,7 @@ class WorkflowExportTrackingTest(WorkflowCaseBase):
     )
     self.assertFalse((out_verify / "cm-logs/tasks/find").exists())
 
-    # Second run_find must not retain verify_finding_id or verify task.
+    # Second run_find must not retain verify tasks.
     self.launcher.find.return_value = make_find_outcome(
         SARIF_CLEAN,
         (),
@@ -887,7 +887,6 @@ class StatelessExportArtifactsTest(unittest.TestCase):
                   fingerprint="finding-001",
               ),
           ),
-          verify_finding_id="finding-001",
           run_status="DISMISSED",
       )
     spy_receipt.assert_called_once_with("verify-finding-001")
@@ -917,7 +916,6 @@ class StatelessExportArtifactsTest(unittest.TestCase):
                   fingerprint="finding-001",
               ),
           ),
-          verify_finding_id="finding-001",
       )
     self.assertEqual(
         (
@@ -957,7 +955,6 @@ class StatelessExportArtifactsTest(unittest.TestCase):
                   v_task, "verify", finding_id=raw_id, fingerprint=raw_id
               ),
           ),
-          verify_finding_id=raw_id,
       )
     self.assertEqual(
         (out_hashed / f"verified/finding-{cache_id}.sarif").read_bytes(),
@@ -974,9 +971,89 @@ class StatelessExportArtifactsTest(unittest.TestCase):
         out_unattempted,
         mode="verify",
         attempted_tasks=(),
-        verify_finding_id="finding-001",
     )
     self.assertFalse((out_unattempted / "verified").exists())
+
+    # 5. Batch verify exports every attempted verify task (safe and hashed)
+    # while skipping unattempted stale verify outputs, non-verify tasks,
+    # missing/blank finding_id, and mismatched task_id/finding_id pairs.
+    blank_cache_id = verify_cache_id("   ")
+    self.cache.put_bytes(
+        "tasks/verify-unattempted-888/output/unattempted-888.sarif",
+        b'{"verified":"unattempted"}',
+    )
+    self.cache.put_bytes(
+        "tasks/verify-stale-999/output/stale-999.sarif",
+        b'{"verified":"wrong-command"}',
+    )
+    self.cache.put_bytes(
+        f"tasks/verify-{blank_cache_id}/output/{blank_cache_id}.sarif",
+        b'{"verified":"blank-fid"}',
+    )
+    self.cache.put_bytes(
+        "tasks/verify-mismatched/output/finding-002.sarif",
+        b'{"verified":"wrong-task"}',
+    )
+    out_batch = self.root / "out-verify-batch"
+    with self.assertLogs("repohost.export", level="WARNING") as batch_logs:
+      export_artifacts(
+          self.cache,
+          out_batch,
+          mode="verify",
+          attempted_tasks=(
+              AttemptedTask(
+                  "verify-finding-001",
+                  "verify",
+                  finding_id="finding-001",
+                  fingerprint="finding-001",
+              ),
+              AttemptedTask(
+                  v_task, "verify", finding_id=raw_id, fingerprint=raw_id
+              ),
+              AttemptedTask("find", "find-diff"),
+              AttemptedTask(
+                  "verify-stale-999",
+                  "fix",
+                  finding_id="stale-999",
+              ),
+              AttemptedTask("verify-no-fid", "verify"),
+              AttemptedTask(
+                  f"verify-{blank_cache_id}", "verify", finding_id="   "
+              ),
+              AttemptedTask(
+                  "verify-mismatched",
+                  "verify",
+                  finding_id="finding-002",
+              ),
+          ),
+      )
+    self.assertEqual(
+        (out_batch / "verified/finding-finding-001.sarif").read_bytes(),
+        b'{"verified":"custom"}',
+    )
+    self.assertEqual(
+        (out_batch / f"verified/finding-{cache_id}.sarif").read_bytes(),
+        b'{"verified":"hashed"}',
+    )
+    self.assertFalse(
+        (out_batch / "verified/finding-unattempted-888.sarif").exists()
+    )
+    self.assertFalse(
+        (out_batch / "verified/finding-stale-999.sarif").exists()
+    )
+    self.assertFalse(
+        (out_batch / f"verified/finding-{blank_cache_id}.sarif").exists()
+    )
+    self.assertFalse(
+        (out_batch / "verified/finding-finding-002.sarif").exists()
+    )
+    self.assertEqual(
+        sorted(p.name for p in (out_batch / "verified").iterdir()),
+        sorted([f"finding-{cache_id}.sarif", "finding-finding-001.sarif"]),
+    )
+    self.assertTrue(
+        any("verify-mismatched" in msg for msg in batch_logs.output)
+    )
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
   def test_invalid_task_ids_are_skipped_with_warning(self) -> None:
@@ -1147,7 +1224,6 @@ class StatelessExportArtifactsTest(unittest.TestCase):
                   "verify-f1", "verify", finding_id="f1", fingerprint="f1"
               ),
           ),
-          verify_finding_id="f1",
       )
     self.assertEqual(
         (out_verify / "verified/finding-f1.sarif").read_bytes(),
@@ -1749,7 +1825,6 @@ class StatelessExportArtifactsTest(unittest.TestCase):
           sym_out,
           mode="verify",
           attempted_tasks=verify_task,
-          verify_finding_id="f1",
       )
     self.assertEqual(list(outside.iterdir()), [])
 
@@ -1778,7 +1853,6 @@ class StatelessExportArtifactsTest(unittest.TestCase):
             out,
             mode="verify",
             attempted_tasks=verify_task,
-            verify_finding_id="f1",
         )
       self.assertEqual(
           (out / "verified/finding-f1.sarif").read_bytes(),
@@ -1796,7 +1870,6 @@ class StatelessExportArtifactsTest(unittest.TestCase):
           out_file_logs,
           mode="verify",
           attempted_tasks=verify_task,
-          verify_finding_id="f1",
       )
     self.assertEqual(
         (out_file_logs / LOG_BUNDLE_DIR).read_bytes(), b"repo-file"

@@ -444,18 +444,30 @@ def _resolve_verify_sarif_key(
 def _export_verify_mode_artifacts(
     cache: ArtifactCache,
     out_root: Path,
-    verify_finding_id: str,
     valid_tasks: Mapping[str, AttemptedTask],
 ) -> None:
-  """Exports `verified/finding-<cache_id>.sarif` when the task was attempted."""
-  cache_id = verify_cache_id(verify_finding_id)
-  v_task = f"verify-{cache_id}"
-  if v_task not in valid_tasks:
-    return
-  sarif_key = _resolve_verify_sarif_key(cache, cache_id, v_task)
-  _export_cached_file(
-      cache, out_root, sarif_key, f"verified/finding-{cache_id}.sarif"
-  )
+  """Exports `verified/finding-<cache_id>.sarif` for attempted verify tasks."""
+  for task in valid_tasks.values():
+    if (
+        task.command != "verify"
+        or not task.finding_id
+        or not task.finding_id.strip()
+    ):
+      continue
+    cache_id = verify_cache_id(task.finding_id)
+    expected_task_id = f"verify-{cache_id}"
+    if task.task_id != expected_task_id:
+      logger.warning(
+          "Skipping verify SARIF export for task %r whose ID does not match"
+          " expected %r",
+          task.task_id,
+          expected_task_id,
+      )
+      continue
+    sarif_key = _resolve_verify_sarif_key(cache, cache_id, task.task_id)
+    _export_cached_file(
+        cache, out_root, sarif_key, f"verified/finding-{cache_id}.sarif"
+    )
 
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
@@ -684,7 +696,6 @@ def export_artifacts(
     *,
     mode: str = "scan",
     attempted_tasks: Sequence[AttemptedTask] = (),
-    verify_finding_id: str | None = None,
     run_status: str | None = None,
     run_error: str | None = None,
 ) -> None:
@@ -693,8 +704,8 @@ def export_artifacts(
   In `"scan"` mode, exports available `report.sarif`, `report.md`, and
   `findings/*.sarif` when `"find"` was attempted, plus non-blank
   `fixes/<finding_id>.diff` for attempted `fix` tasks. In `"verify"` mode,
-  exports available `verified/finding-<cache_id>.sarif` when
-  `verify-<cache_id>` was attempted. In both modes, exports the bounded
+  exports available `verified/finding-<cache_id>.sarif` for attempted
+  `verify-<cache_id>` tasks. In both modes, exports the bounded
   `cm-logs/` bundle scoped strictly to `attempted_tasks`.
 
   Raises:
@@ -730,10 +741,9 @@ def export_artifacts(
       run_status=run_status,
       run_error=run_error,
   )
-  if mode == "verify" and verify_finding_id:
+  if mode == "verify":
     _export_verify_mode_artifacts(
         cache,
         out_root,
-        verify_finding_id,
         valid_tasks,
     )

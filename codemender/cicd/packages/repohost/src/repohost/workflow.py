@@ -516,7 +516,6 @@ class Workflow:
     self._cell_urls: dict[str, str] = {}
     self._last_run_mode: str | None = None
     self._attempted_tasks: dict[str, AttemptedTask] = {}
-    self._verify_finding_id: str | None = None
     self._last_run_status: str | None = None
     self._last_run_error: str | None = None
 
@@ -525,7 +524,6 @@ class Workflow:
     """Resets invocation-scoped task and status metadata at run start."""
     self._last_run_mode = mode
     self._attempted_tasks = {}
-    self._verify_finding_id = None
     self._last_run_status = None
     self._last_run_error = None
 
@@ -560,7 +558,6 @@ class Workflow:
         out_dir,
         mode=self._last_run_mode,
         attempted_tasks=tuple(self._attempted_tasks.values()),
-        verify_finding_id=self._verify_finding_id,
         run_status=self._last_run_status,
         run_error=self._last_run_error,
     )
@@ -1778,8 +1775,6 @@ class Workflow:
       return self._fail_verify(
           comment_id, finding_id or "", err, tag_state=None
       )
-
-    self._verify_finding_id = finding_id
 
     if not (verify_reply_id or "").strip():
       try:
