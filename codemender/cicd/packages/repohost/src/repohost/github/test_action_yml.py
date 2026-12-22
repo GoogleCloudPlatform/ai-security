@@ -408,7 +408,10 @@ class TestCompositeActionsDualModeAndRunnerImage(unittest.TestCase):
 
         for step in (report_step, log_step):
           self.assertEqual(step.get("if"), expected_if)
-          self.assertEqual(step.get("uses"), "actions/upload-artifact@v4")
+          self.assertRegex(
+              step.get("uses", ""),
+              r"^actions/upload-artifact@[0-9a-f]{40}$",
+          )
           step_with = step.get("with", {})
           self.assertEqual(step_with.get("if-no-files-found"), "ignore")
           self.assertEqual(
@@ -843,6 +846,37 @@ class TestUpstreamBuildImageWorkflow(unittest.TestCase):
           pushed,
       )
       self.assertNotIn("ghcr.io/example-org/codemender-runner", pushed)
+
+
+class TestCompositeActionsShaPinning(unittest.TestCase):
+  """Verifies external `uses:` references in composite actions are SHA-pinned."""
+
+  # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0001
+  def test_all_external_action_uses_are_pinned_to_full_commit_shas(self):
+    sha_ref_pattern = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+    for action_yml in (_CODEMENDER_YML, _CODEMENDER_LOCAL_YML):
+      with self.subTest(action=str(action_yml)):
+        uses_refs = []
+        for line in action_yml.read_text(encoding="utf-8").splitlines():
+          stripped = line.strip()
+          if stripped.startswith("#"):
+            continue
+          match = re.match(r"^(?:-\s+)?uses:\s*['\"]?([^\s'\"#]+)", stripped)
+          if match:
+            uses_refs.append(match.group(1))
+        self.assertGreaterEqual(
+            len(uses_refs),
+            3,
+            f"Expected at least 3 action references in {action_yml}, got {uses_refs}",
+        )
+        for ref in uses_refs:
+          if ref.startswith("./"):
+            continue
+          self.assertRegex(
+              ref,
+              sha_ref_pattern,
+              f"Action reference {ref!r} in {action_yml} must be pinned to a 40-char commit SHA",
+          )
 
 
 if __name__ == "__main__":

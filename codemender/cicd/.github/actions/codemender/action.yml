@@ -102,7 +102,7 @@ runs:
   using: composite
   steps:
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.11'
 
@@ -136,7 +136,7 @@ runs:
     - name: Authenticate to Google Cloud (WIF)
       if: steps.preflight.outputs.should_run == 'true'
       id: gcp_auth
-      uses: google-github-actions/auth@v2
+      uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
       with:
         project_id: ${{ inputs.gcp_project_id }}
         workload_identity_provider: ${{ inputs.gcp_workload_identity_provider }}
@@ -166,7 +166,7 @@ runs:
 
     - name: Upload CodeMender report artifacts
       if: always() && steps.preflight.outputs.should_run == 'true'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: codemender-report-pr-${{ github.event.pull_request.number || github.run_id }}
         path: |
@@ -180,7 +180,7 @@ runs:
 
     - name: Upload CodeMender log artifacts
       if: always() && steps.preflight.outputs.should_run == 'true'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: codemender-logs-pr-${{ github.event.pull_request.number || github.run_id }}
         path: ${{ runner.temp }}/codemender-out-${{ github.run_id }}-${{ github.run_attempt }}/cm-logs
