@@ -362,7 +362,7 @@ class TestWorkflow(WorkflowCaseBase):
             "upsert_summary",
             side_effect=RepoHostError("gitlab api unavailable"),
         ),
-        self.assertLogs("codemender-workflow", level="WARNING") as logs,
+        self.assertLogs("repohost.workflow", level="WARNING") as logs,
     ):
       outcome = Workflow(
           host,

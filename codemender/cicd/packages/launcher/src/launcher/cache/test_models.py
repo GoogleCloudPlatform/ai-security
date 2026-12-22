@@ -170,11 +170,35 @@ class TestRunManifest(unittest.TestCase):
             "task_id": "find",
             "base_ref": "main spaced",
         },
+        {"command": "init", "task_id": "init", "log_level": "critical"},
+        {"command": "init", "task_id": "init", "log_level": "DEBUG"},
+        {"command": "init", "task_id": "init", "log_level": "trace"},
+        {"command": "init", "task_id": "init", "log_level": ""},
+        {"command": "init", "task_id": "init", "log_level": "   "},
+        {"command": "init", "task_id": "init", "log_level": "info\x00"},
+        {"command": "init", "task_id": "init", "log_level": 123},
     ]
     for payload in invalid_inputs:
       with self.subTest(payload=payload):
         with self.assertRaises(ValidationError):
           RunManifest.from_dict(payload)
+
+  # Governing: docs/openspec/specs/tech/components/artifact-cache/spec.md#req-0006
+  def test_log_level_allowlist_and_none_omission(self):
+    default_manifest = RunManifest(command="init", task_id="init")
+    self.assertIsNone(default_manifest.log_level)
+    self.assertNotIn("log_level", default_manifest.to_dict())
+
+    explicit_none = RunManifest(command="init", task_id="init", log_level=None)
+    self.assertNotIn("log_level", explicit_none.to_dict())
+
+    for level in ("debug", "info", "warning", "error"):
+      with self.subTest(log_level=level):
+        manifest = RunManifest(command="init", task_id="init", log_level=level)
+        self.assertEqual(manifest.log_level, level)
+        serialized = manifest.to_dict()
+        self.assertEqual(serialized["log_level"], level)
+        self.assertEqual(RunManifest.from_dict(serialized), manifest)
 
 
 class TestExecutionReceipt(unittest.TestCase):

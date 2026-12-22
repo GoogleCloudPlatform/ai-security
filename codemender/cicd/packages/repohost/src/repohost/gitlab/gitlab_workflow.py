@@ -17,13 +17,13 @@
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0007
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
 """Cloud Run `find` and `verify` workflow orchestration for `cm-gitlab`."""
 
 import logging
 from pathlib import Path
 
 from launcher import base as launcher_base
-from launcher import cache as launcher_cache
 from repohost import base as repohost_base
 from repohost import models
 from repohost import workflow
@@ -84,7 +84,6 @@ def run_find(
     *,
     host: repohost_base.RepoHost,
     launcher: launcher_base.Launcher,
-    scan_cache: launcher_cache.ArtifactCache,
     workspace_dir: Path,
 ) -> int:
   """Runs an MR scan (and optional fixes) and exports job artifacts.
@@ -93,7 +92,6 @@ def run_find(
     config: Validated `GitLabRunnerConfig` for gating, fixes, and workers.
     host: Repository host adapter for MR context, summary notes, and fixes.
     launcher: Cloud Run launcher executing the differential scan and fixes.
-    scan_cache: Deterministic MR + commit transit cache for worker outputs.
     workspace_dir: Local repository checkout where job artifacts are exported.
 
   Returns:
@@ -118,7 +116,8 @@ def run_find(
   finally:
     # Resolve top-level workspace symlinks (such as /var -> /private/var) so the
     # symlink guard only rejects symlinks inside the checked-out repository.
-    workflow.export_scan_artifacts(scan_cache, workspace_dir.resolve())
+    # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+    scan_workflow.export_artifacts(workspace_dir.resolve())
 
   return _evaluate_find_exit_code(config, outcome)
 

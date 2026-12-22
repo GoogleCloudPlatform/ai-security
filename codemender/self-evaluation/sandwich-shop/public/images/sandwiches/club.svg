@@ -1,0 +1,37 @@
+<!--
+ Copyright 2026 Google LLC
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 140" width="200" height="140">
+  <!-- Top Brioche Toast -->
+  <polygon points="25,35 175,35 165,48 35,48" fill="#E5A65E" stroke="#8C4A15" stroke-width="2.5"/>
+  <!-- Turkey Layer 1 -->
+  <rect x="28" y="48" width="144" height="8" rx="3" fill="#ECD0B6" stroke="#CBB199" stroke-width="1"/>
+  <!-- Bacon & Cheddar -->
+  <rect x="25" y="56" width="150" height="6" fill="#F39C12"/>
+  <path d="M 28 62 Q 60 58 100 64 Q 140 58 172 62" stroke="#781D1D" stroke-width="5" fill="none"/>
+  <!-- Middle Brioche Toast -->
+  <polygon points="26,67 174,67 166,76 34,76" fill="#D99B52" stroke="#8C4A15" stroke-width="2"/>
+  <!-- Crisp Lettuce & Sliced Avocado -->
+  <path d="M 24 76 Q 60 84 100 76 Q 140 84 176 76" stroke="#48B04F" stroke-width="6" fill="none"/>
+  <ellipse cx="65" cy="88" rx="18" ry="5" fill="#7CB342"/>
+  <ellipse cx="135" cy="88" rx="18" ry="5" fill="#7CB342"/>
+  <!-- Turkey Layer 2 -->
+  <rect x="26" y="93" width="148" height="8" rx="3" fill="#ECD0B6" stroke="#CBB199" stroke-width="1"/>
+  <!-- Bottom Brioche Toast -->
+  <polygon points="30,102 170,102 160,114 40,114" fill="#E5A65E" stroke="#8C4A15" stroke-width="2.5"/>
+  <!-- Frilly Toothpick -->
+  <line x1="100" y1="18" x2="100" y2="40" stroke="#E67E22" stroke-width="2"/>
+  <polygon points="95,18 105,18 100,26" fill="#E74C3C"/>
+</svg>

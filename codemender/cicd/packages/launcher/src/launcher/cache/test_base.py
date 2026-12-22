@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import os
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -538,3 +539,125 @@ def test_exists_primitive(cache: ArtifactCache) -> None:
   assert cache.exists(key)
   with pytest.raises(InvalidCacheKeyError):
     cache.exists("../outside")
+
+
+# Governing: docs/openspec/specs/tech/components/artifact-cache/spec.md#req-0001
+def test_get_tail_bytes_reads_bounded_tail_and_handles_short_reads(
+    cache: ArtifactCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  key = "tasks/find/output/runner.log"
+  payload = b"0123456789abcdef"
+  cache.put_bytes(key, payload)
+
+  # Smaller than max_bytes and exact boundary return full payload.
+  assert cache.get_tail_bytes(key, 64) == (payload, len(payload))
+  assert cache.get_tail_bytes(key, len(payload)) == (payload, len(payload))
+  # max_bytes=0 returns empty bytes with total size.
+  assert cache.get_tail_bytes(key, 0) == (b"", len(payload))
+  # Empty 0-byte file returns (b"", 0).
+  empty_key = "tasks/find/output/empty.log"
+  cache.put_bytes(empty_key, b"")
+  assert cache.get_tail_bytes(empty_key, 1024) == (b"", 0)
+  assert cache.get_tail_bytes(empty_key, 0) == (b"", 0)
+
+  # Truncated tail must not call cat_file or read bytes prior to start, and
+  # must loop through short reads until max_bytes bytes are gathered.
+  big_payload = (b"X" * 1000) + b"TAIL-SEGMENT-99"
+  expected_start = len(big_payload) - 15
+  read_sizes: list[int] = []
+  seek_calls: list[tuple[int, int]] = []
+
+  class _ShortReadHandle:
+
+    def __init__(self, data: bytes) -> None:
+      self._data = data
+      self._pos = 0
+      self.closed = False
+
+    def __enter__(self) -> _ShortReadHandle:
+      return self
+
+    def __exit__(self, *args: Any) -> None:
+      self.closed = True
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+      seek_calls.append((offset, whence))
+      if whence == os.SEEK_END:
+        self._pos = len(self._data) + offset
+      elif whence == os.SEEK_SET:
+        self._pos = offset
+      else:
+        raise AssertionError(f"Unexpected whence: {whence}")
+      return self._pos
+
+    def read(self, size: int = -1) -> bytes:
+      assert size > 0
+      assert self._pos >= expected_start, (
+          f"Read started before tail offset: {self._pos} < {expected_start}"
+      )
+      read_sizes.append(size)
+      take = min(size, 4, len(self._data) - self._pos)
+      chunk = self._data[self._pos : self._pos + take]
+      self._pos += take
+      return chunk
+
+  handle = _ShortReadHandle(big_payload)
+  opened: list[tuple[str, str]] = []
+
+  def _fake_open(path: str, mode: str = "rb", **kwargs: Any) -> Any:
+    del kwargs
+    opened.append((path, mode))
+    return handle
+
+  def _forbid_cat_file(*args: Any, **kwargs: Any) -> bytes:
+    raise AssertionError("get_tail_bytes must not call cat_file")
+
+  monkeypatch.setattr(cache._fs, "cat_file", _forbid_cat_file)
+  monkeypatch.setattr(cache._fs, "open", _fake_open)
+
+  tail, total = cache.get_tail_bytes(key, 15)
+  assert (tail, total) == (b"TAIL-SEGMENT-99", len(big_payload))
+  assert handle.closed
+  assert opened == [(f"{cache._root_path}/{key}", "rb")]
+  assert seek_calls == [(0, os.SEEK_END), (expected_start, os.SEEK_SET)]
+  assert read_sizes == [15, 11, 7, 3]
+
+
+# Governing: docs/openspec/specs/tech/components/artifact-cache/spec.md#req-0001
+@pytest.mark.parametrize("bad_max", [-1, -100, True, False, 1.5, "10", None])
+def test_get_tail_bytes_rejects_invalid_max_bytes(
+    cache: ArtifactCache, bad_max: Any
+) -> None:
+  with pytest.raises(ValueError, match="non-negative integer"):
+    cache.get_tail_bytes("tasks/find/output/runner.log", bad_max)
+
+
+# Governing: docs/openspec/specs/tech/components/artifact-cache/spec.md#req-0001
+def test_get_tail_bytes_missing_and_directory_keys_raise_not_found(
+    cache: ArtifactCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  cache.put_bytes("tasks/find/output/runner.log", b"ok")
+
+  with pytest.raises(ArtifactNotFoundError) as missing_exc:
+    cache.get_tail_bytes("tasks/find/output/missing.log", 64)
+  assert missing_exc.value.op == "get_tail_bytes"
+
+  with pytest.raises(ArtifactNotFoundError) as dir_exc:
+    cache.get_tail_bytes("tasks/find", 64)
+  assert dir_exc.value.op == "get_tail_bytes"
+
+  # Directory-typed fsspec file handles (e.g. GCS virtual prefixes) also map to
+  # ArtifactNotFoundError rather than returning empty bytes.
+  class _DirHandle:
+    details = {"type": "directory", "size": 0}
+
+    def __enter__(self) -> _DirHandle:
+      return self
+
+    def __exit__(self, *args: Any) -> None:
+      pass
+
+  monkeypatch.setattr(cache._fs, "open", lambda *a, **kw: _DirHandle())
+  with pytest.raises(ArtifactNotFoundError) as vdir_exc:
+    cache.get_tail_bytes("tasks/find", 64)
+  assert vdir_exc.value.op == "get_tail_bytes"

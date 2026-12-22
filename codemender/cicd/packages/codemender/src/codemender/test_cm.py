@@ -183,7 +183,7 @@ class TestDetectCmWithStubBinary(unittest.TestCase):
     stub = self._write_stub("#!/bin/sh\nexec sleep 30\n")
 
     start = time.monotonic()
-    with self.assertLogs("codemender-orchestrator", level="WARNING") as logs:
+    with self.assertLogs("codemender.cm", level="WARNING") as logs:
       res = detect_cm(CmAdapter(stub), timeout_sec=1)
     elapsed = time.monotonic() - start
 
@@ -438,7 +438,7 @@ class TestListFindings(unittest.TestCase):
     }
     for label, result in cases.items():
       with self.subTest(case=label), self.assertLogs(
-          "codemender-orchestrator", level="ERROR"
+          "codemender.cm", level="ERROR"
       ):
         self.assertIsNone(_ScriptedCm(result).list_findings())
 
@@ -472,7 +472,7 @@ class TestImportFinding(unittest.TestCase):
     )
     for after in afters:
       with self.subTest(after=after), self.assertLogs(
-          "codemender-orchestrator", level="ERROR"
+          "codemender.cm", level="ERROR"
       ):
         adapter = _ScriptedCm(
             _listing(("old", "OPEN")), _result("ok"), _listing(*after)
@@ -483,7 +483,7 @@ class TestImportFinding(unittest.TestCase):
     adapter = _ScriptedCm(
         _listing(), _result(exit_code=1, stderr="Error: no valid findings")
     )
-    with self.assertLogs("codemender-orchestrator", level="ERROR") as logs:
+    with self.assertLogs("codemender.cm", level="ERROR") as logs:
       self.assertIsNone(adapter.import_finding("f.sarif", "/repo"))
     self.assertEqual(len(adapter.calls), 2)
     self.assertIn("no valid findings", "\n".join(logs.output))
@@ -526,7 +526,7 @@ class TestGetFinding(unittest.TestCase):
     )
 
   def test_unknown_id(self):
-    with self.assertLogs("codemender-orchestrator", level="ERROR"):
+    with self.assertLogs("codemender.cm", level="ERROR"):
       self.assertIsNone(_ScriptedCm(_listing()).get_finding("zz"))
 
 

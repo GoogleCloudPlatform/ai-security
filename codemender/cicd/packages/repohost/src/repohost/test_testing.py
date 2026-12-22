@@ -19,6 +19,8 @@
 
 """Unit and contract tests for InMemoryRepoHost test double."""
 
+from collections.abc import Sequence
+import datetime
 import unittest
 
 from repohost.base import RepoHost
@@ -30,6 +32,28 @@ from repohost.models import (
     SuggestedEdit,
 )
 from repohost.testing import InMemoryRepoHost
+
+
+def _utc(second: int) -> datetime.datetime:
+  """Returns a fixed UTC timestamp at `second` seconds into 2026-01-01."""
+  return datetime.datetime(
+      2026, 1, 1, 0, 0, second, tzinfo=datetime.timezone.utc
+  )
+
+
+class _SteppingClock:
+  """Deterministic clock returning preset timestamps and counting calls."""
+
+  def __init__(self, timestamps: Sequence[datetime.datetime]) -> None:
+    self._timestamps = list(timestamps)
+    self.calls = 0
+
+  def __call__(self) -> datetime.datetime:
+    if self.calls >= len(self._timestamps):
+      raise AssertionError(f"Unexpected clock call #{self.calls + 1}")
+    timestamp = self._timestamps[self.calls]
+    self.calls += 1
+    return timestamp
 
 
 class TestInMemoryRepoHost(unittest.TestCase):
@@ -177,6 +201,273 @@ class TestInMemoryRepoHost(unittest.TestCase):
     self.host.add_reaction("comment-123", "eyes")
     self.assertEqual(len(self.host.reactions), 1)
     self.assertEqual(self.host.reactions[0], ("comment-123", "eyes"))
+
+  def _assert_metadata(
+      self,
+      comment: Comment,
+      *,
+      kind: str,
+      finding_id: str | None,
+      author: str | None,
+      created_at: datetime.datetime,
+      updated_at: datetime.datetime,
+  ) -> None:
+    self.assertEqual(comment.kind, kind)
+    self.assertEqual(comment.finding_id, finding_id)
+    self.assertEqual(comment.author, author)
+    self.assertTrue(comment.is_bot_comment)
+    self.assertEqual(comment.created_at, created_at)
+    self.assertEqual(comment.updated_at, updated_at)
+
+  def test_write_operations_populate_metadata_and_advance_clock(self):
+    t1, t2, t3, t4, t5 = (_utc(i) for i in range(1, 6))
+    inline_suggestion = SuggestedEdit(
+        finding_id="f-inline",
+        patch="diff --git a/a b/a",
+        file_path="src/app.py",
+        line=15,
+        summary="Inline fix",
+        replacement="safe_helper()",
+    )
+    patch_suggestion = SuggestedEdit(
+        finding_id="f-patch",
+        patch="diff --git a/a b/a",
+        summary="Fallback patch",
+    )
+    author_cases = (
+        ("default_author", {}, None),
+        ("custom_author", {"author": "codemender[bot]"}, "codemender[bot]"),
+    )
+    for label, author_kwargs, expected_author in author_cases:
+      with self.subTest(label):
+        clock = _SteppingClock([t1, t2, t3, t4, t5])
+        host = InMemoryRepoHost(
+            change_context=self.context, clock=clock, **author_kwargs
+        )
+        self.assertEqual(clock.calls, 0)
+
+        inline = host.post_suggestion(inline_suggestion)
+        self.assertEqual(clock.calls, 1)
+        self._assert_metadata(
+            inline,
+            kind="suggestion",
+            finding_id="f-inline",
+            author=expected_author,
+            created_at=t1,
+            updated_at=t1,
+        )
+
+        patch = host.post_suggestion(patch_suggestion)
+        self.assertEqual(clock.calls, 2)
+        self._assert_metadata(
+            patch,
+            kind="patch",
+            finding_id="f-patch",
+            author=expected_author,
+            created_at=t2,
+            updated_at=t2,
+        )
+
+        reply = host.reply_to_comment(inline.comment_id, "Looks good")
+        self.assertEqual(clock.calls, 3)
+        self._assert_metadata(
+            reply,
+            kind="reply",
+            finding_id=None,
+            author=expected_author,
+            created_at=t3,
+            updated_at=t3,
+        )
+        self.assertIs(host.list_existing_comments()[-1], reply)
+
+        summary = host.upsert_summary("Initial summary")
+        self.assertEqual(clock.calls, 4)
+        self._assert_metadata(
+            summary,
+            kind="summary",
+            finding_id=None,
+            author=expected_author,
+            created_at=t4,
+            updated_at=t4,
+        )
+
+        updated = host.upsert_summary("Updated summary")
+        self.assertEqual(clock.calls, 5)
+        self.assertEqual(updated.comment_id, summary.comment_id)
+        self.assertEqual(updated.url, summary.url)
+        self._assert_metadata(
+            updated,
+            kind="summary",
+            finding_id=None,
+            author=expected_author,
+            created_at=t4,
+            updated_at=t5,
+        )
+        comments = host.list_existing_comments()
+        self.assertEqual(list(comments), [inline, patch, reply, updated])
+        self.assertIs(comments[-1], updated)
+
+  def test_upsert_summary_seeded_preserves_created_at(self):
+    t0 = _utc(0)
+    t1 = _utc(10)
+    seeded = Comment(
+        comment_id="seeded-summary",
+        url="https://example.com/summary",
+        kind="summary",
+        body="Seeded summary",
+        author="codemender[bot]",
+        is_bot_comment=True,
+        created_at=t0,
+        updated_at=t0,
+    )
+    clock = _SteppingClock([t1])
+    host = InMemoryRepoHost(
+        change_context=self.context,
+        existing_comments=[seeded],
+        clock=clock,
+        author="codemender[bot]",
+    )
+    self.assertEqual(clock.calls, 0)
+
+    updated = host.upsert_summary("Updated summary")
+    self.assertEqual(clock.calls, 1)
+    self.assertEqual(updated.comment_id, "seeded-summary")
+    self.assertEqual(updated.url, "https://example.com/summary")
+    self.assertEqual(updated.body, "Updated summary")
+    self._assert_metadata(
+        updated,
+        kind="summary",
+        finding_id=None,
+        author="codemender[bot]",
+        created_at=t0,
+        updated_at=t1,
+    )
+    comments = host.list_existing_comments()
+    self.assertEqual(len(comments), 1)
+    self.assertIs(comments[0], updated)
+
+  def test_upsert_summary_seeded_without_created_at_populates_timestamps(self):
+    t1 = _utc(10)
+    seeded = Comment(
+        comment_id="seeded-summary",
+        url="https://example.com/summary",
+        kind="summary",
+        body="Seeded summary",
+    )
+    clock = _SteppingClock([t1])
+    host = InMemoryRepoHost(
+        change_context=self.context,
+        existing_comments=[seeded],
+        clock=clock,
+        author="codemender[bot]",
+    )
+
+    updated = host.upsert_summary("Updated summary")
+    self.assertEqual(clock.calls, 1)
+    self.assertEqual(updated.comment_id, "seeded-summary")
+    self.assertEqual(updated.url, "https://example.com/summary")
+    self._assert_metadata(
+        updated,
+        kind="summary",
+        finding_id=None,
+        author="codemender[bot]",
+        created_at=t1,
+        updated_at=t1,
+    )
+    comments = host.list_existing_comments()
+    self.assertEqual(len(comments), 1)
+    self.assertIs(comments[0], updated)
+
+  def test_default_clock_uses_utc_now(self):
+    host = InMemoryRepoHost(change_context=self.context)
+    suggestion = SuggestedEdit(
+        finding_id="f-utc",
+        patch="diff --git a/a b/a",
+        summary="Fix",
+    )
+    operations = (
+        ("post_suggestion", lambda: host.post_suggestion(suggestion)),
+        ("reply_to_comment", lambda: host.reply_to_comment("c-1", "Hi")),
+        ("upsert_summary_create", lambda: host.upsert_summary("v1")),
+        ("upsert_summary_update", lambda: host.upsert_summary("v2")),
+    )
+    summary_created_at = None
+    for name, operation in operations:
+      with self.subTest(name):
+        before = datetime.datetime.now(datetime.timezone.utc)
+        comment = operation()
+        after = datetime.datetime.now(datetime.timezone.utc)
+        self.assertIsInstance(comment.created_at, datetime.datetime)
+        self.assertIsInstance(comment.updated_at, datetime.datetime)
+        self.assertEqual(comment.created_at.tzinfo, datetime.timezone.utc)
+        self.assertEqual(comment.updated_at.tzinfo, datetime.timezone.utc)
+        self.assertGreaterEqual(comment.updated_at, before)
+        self.assertLessEqual(comment.updated_at, after)
+        if name == "upsert_summary_create":
+          summary_created_at = comment.created_at
+        if name == "upsert_summary_update":
+          self.assertEqual(comment.created_at, summary_created_at)
+        else:
+          self.assertEqual(comment.created_at, comment.updated_at)
+
+  def test_reply_to_comment_parses_verify_tag(self):
+    t1 = _utc(5)
+    cases = (
+        ("plain", "Plain reply text", None),
+        (
+            "in_progress",
+            "<!-- codemender-verify:in-progress finding:f-1 -->\nRunning",
+            "f-1",
+        ),
+        (
+            "done",
+            "<!-- codemender-verify:done finding:f-2 -->\nVerified",
+            "f-2",
+        ),
+        (
+            "failed",
+            "<!-- codemender-verify:failed finding:f-3 -->\nFailed",
+            "f-3",
+        ),
+        (
+            "with_status",
+            "<!-- codemender-verify:done finding:f-4 status:DISMISSED -->",
+            "f-4",
+        ),
+        (
+            "leading_whitespace",
+            "\n  <!-- codemender-verify:done finding:f-5 status:DISMISSED -->"
+            "\nDone",
+            "f-5",
+        ),
+        (
+            "unanchored",
+            "Quoted:\n<!-- codemender-verify:done finding:f-1 -->",
+            None,
+        ),
+    )
+    for label, body, expected_finding_id in cases:
+      with self.subTest(label):
+        host = InMemoryRepoHost(
+            change_context=self.context,
+            clock=_SteppingClock([t1]),
+            author="codemender[bot]",
+        )
+        reply = host.reply_to_comment("seed-1", body)
+        self.assertEqual(reply.body, body)
+        self._assert_metadata(
+            reply,
+            kind="reply",
+            finding_id=expected_finding_id,
+            author="codemender[bot]",
+            created_at=t1,
+            updated_at=t1,
+        )
+        comments = host.list_existing_comments()
+        self.assertIn(reply, comments)
+        self.assertEqual(len(comments), 1)
+        self.assertIs(comments[0], reply)
+        self.assertEqual(comments[0].finding_id, expected_finding_id)
 
 
 if __name__ == "__main__":

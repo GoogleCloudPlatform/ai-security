@@ -17,6 +17,7 @@
 
 # Toolkit crew ownership.
 /codemender/ @GoogleCloudPlatform/ai-security-codemender
+/redteam/ @GoogleCloudPlatform/ai-security-redteam
 
 # Keep workflows, repo governance, and archived toolkits admin-only.
 # Last matching rule wins in GitHub CODEOWNERS.

@@ -39,7 +39,7 @@ from repohost.github.client import (
     fetch_finding_sarif_from_artifact,
 )
 
-logger = logging.getLogger("codemender-github-artifactstore")
+logger = logging.getLogger(__name__)
 
 
 class GitHubActionsArtifactStore(ArtifactStore):

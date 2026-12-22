@@ -66,6 +66,7 @@ codemender-scan:
       - report.md
       - findings/
       - fixes/
+      - cm-logs/
     reports:
       sarif: report.sarif
 

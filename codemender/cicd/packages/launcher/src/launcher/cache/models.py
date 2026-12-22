@@ -29,6 +29,7 @@ import math
 from typing import Any, Self
 
 import attrs
+from codemender.log_format import LOG_LEVELS
 from codemender.runner.commands.find_diff import MAX_DIFF_WORKERS
 from codemender.runner.commands.find_diff import MIN_DIFF_WORKERS
 from launcher import validators
@@ -174,7 +175,8 @@ class RunManifest(_JsonWireModel):
       ),
   )
   log_level: str | None = attrs.field(
-      default=None, validator=validators.validate_optional_non_empty_str
+      default=None,
+      validator=attrs.validators.optional(validators.validate_in(LOG_LEVELS)),
   )
   extra_args: tuple[str, ...] = attrs.field(
       default=(), converter=_convert_extra_args

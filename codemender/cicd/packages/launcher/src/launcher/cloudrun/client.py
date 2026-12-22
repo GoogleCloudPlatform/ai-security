@@ -56,7 +56,7 @@ from launcher.cache.archive import (
 )
 from launcher.validators import ValidationError
 
-logger = logging.getLogger("codemender-github-actions")
+logger = logging.getLogger(__name__)
 
 
 class CloudRunError(Exception):

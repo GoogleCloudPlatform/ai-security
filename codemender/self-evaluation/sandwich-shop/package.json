@@ -1,0 +1,30 @@
+{
+  "name": "vulnerable-sandwich-shop",
+  "version": "1.0.0",
+  "description": "Vulnerable Sandwich Shop web application",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "lint": "for f in server.js lib/*.js routes/*.js public/js/*.js test/*.js; do node --check \"$f\" || exit 1; done",
+    "test": "node --test test/*.test.js",
+    "seed": "node lib/seed.js"
+  },
+  "keywords": [
+    "vulnerable-sandwich-shop",
+    "sandwich-shop",
+    "web-app"
+  ],
+  "author": "Google LLC",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2",
+    "multer": "^1.4.5-lts.1"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}

@@ -61,7 +61,7 @@ from repohost.rest import (
     parse_utc_timestamp,
 )
 
-logger = logging.getLogger("codemender-github-repohost")
+logger = logging.getLogger(__name__)
 
 
 class GitHubRepoHost(RepoHost):

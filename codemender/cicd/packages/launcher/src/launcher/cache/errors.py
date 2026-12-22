@@ -95,6 +95,7 @@ _READ_OR_PROBE_OPS = frozenset({
     "get_receipt",
     "get_repo_archive",
     "get_scan_meta",
+    "get_tail_bytes",
     "get_task_output",
     "list_keys",
 })

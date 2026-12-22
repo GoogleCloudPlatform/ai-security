@@ -29,19 +29,31 @@
 from collections.abc import Mapping
 import concurrent.futures
 from datetime import datetime, timezone
+import io
 import json
+import logging
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from typing import Any
 import unittest
 from unittest import mock
 
+from codemender.log_format import (
+    CodeMenderFormatter,
+    DEFAULT_LOG_LEVEL,
+    get_task_id,
+    task_log_context,
+)
+import launcher.base as base_module
 from launcher.base import (
+    CONSOLE_TAIL_MAX_BYTES,
+    CONSOLE_TAIL_MAX_LINES,
     EXIT_EXECUTION_FAILURE,
     EXIT_OK,
     FindOutcome,
@@ -55,6 +67,7 @@ from launcher.base import (
     _MAX_ARTIFACT_BYTES,
     _resolve_head_sha,
     _resolve_ref_sha,
+    _spill_runner_log,
     _synthesize_fallback_receipt,
     create_repo_archive_excluding_sensitive_files,
 )
@@ -72,8 +85,14 @@ from launcher.validators import ValidationError
 class _TestLauncher(Launcher):
   """Concrete test double of Launcher implementing template method dispatch."""
 
-  def __init__(self, cache: Any = None, config: Any = None) -> None:
-    super().__init__(cache=cache, config=config)
+  def __init__(
+      self,
+      cache: Any = None,
+      config: Any = None,
+      *,
+      log_level: str = DEFAULT_LOG_LEVEL,
+  ) -> None:
+    super().__init__(cache=cache, config=config, log_level=log_level)
     self.stopped = False
     self.worker_calls: list[str] = []
     self.worker_exit_codes: dict[str, int] = {}
@@ -378,12 +397,12 @@ class TestLauncherContract(unittest.TestCase):
         cache.put_receipt(task_id, failed_receipt)
         launcher.worker_exit_codes[task_id] = 3
 
-        with mock.patch("sys.stderr.write") as mock_stderr:
+        with mock.patch.object(sys, "stderr", io.StringIO()) as stderr:
           res = launcher.run_worker(task_id)
 
         self.assertEqual(res.exit_code, 3)
         self.assertEqual(res.error_code, error_code)
-        mock_stderr.assert_any_call("Worker failure trace\n")
+        self.assertIn("Worker failure trace", stderr.getvalue().splitlines())
 
   def test_run_worker_reraises_not_implemented_error(self):
     class StubLauncher(Launcher):
@@ -2192,12 +2211,12 @@ class TestBug08RobustnessAndInputSanitization(unittest.TestCase):
               command="fix", task_id="fix-1", finding_key="findings/1.sarif"
           ),
       )
-      with mock.patch("sys.stderr.write") as stderr:
+      with mock.patch.object(sys, "stderr", io.StringIO()) as stderr:
         (result,) = launcher.run_parallel([task], max_workers=1)
 
       self.assertEqual(result.exit_code, 3)
       self.assertIn("terminated abnormally", result.error)
-      stderr.assert_any_call("Worker stopped\n")
+      self.assertIn("Worker stopped", stderr.getvalue().splitlines())
 
   def test_parallel_result_and_run_parallel_keep_exit_3_error_with_error_code(
       self,
@@ -2238,6 +2257,323 @@ class TestBug08RobustnessAndInputSanitization(unittest.TestCase):
     self.assertEqual(results[0].exit_code, 3)
     self.assertEqual(results[0].error, "Layer 1 timeout")
     self.assertFalse(results[0].ok)
+
+
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0001
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0003
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0004
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0005
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+class TestLauncherLoggingAndSpill(unittest.TestCase):
+  """Tests for log_level validation/propagation, task context, and tail spill."""
+
+  def _init_git_repo(self, repo_dir: Path) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    (repo_dir / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "init", "-b", "main"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=repo_dir,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test"], cwd=repo_dir, check=True
+    )
+    subprocess.run(["git", "add", "app.py"], cwd=repo_dir, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "init"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+
+  def test_logger_uses_module_name_and_log_level_validation(self):
+    self.assertEqual(base_module.logger.name, "launcher.base")
+    self.assertEqual(CONSOLE_TAIL_MAX_BYTES, 64 * 1024)
+    self.assertEqual(CONSOLE_TAIL_MAX_LINES, 100)
+
+    self.assertEqual(_TestLauncher().log_level, "info")
+    for raw, expected in (
+        ("debug", "debug"),
+        ("  DEBUG  ", "debug"),
+        ("Info", "info"),
+        ("WARNING", "warning"),
+        ("Error", "error"),
+        ("", "info"),
+        ("   ", "info"),
+    ):
+      with self.subTest(raw=raw):
+        self.assertEqual(_TestLauncher(log_level=raw).log_level, expected)
+
+    for bad in ("critical", "CRITICAL", "trace", "verbose", "info\x00", 123):
+      with self.subTest(bad=bad):
+        with self.assertRaises(ValidationError):
+          _TestLauncher(log_level=bad)  # type: ignore[arg-type]
+
+  def test_log_level_propagates_to_manifests_for_find_fix_verify(self):
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      repo_dir = root / "repo"
+      self._init_git_repo(repo_dir)
+      cache = LocalArtifactCache(root / "cache")
+      launcher = _TestLauncher(cache=cache, log_level="  WARNING ")
+      self.assertEqual(launcher.log_level, "warning")
+
+      sarif_bytes = json.dumps({
+          "version": "2.1.0",
+          "runs": [{
+              "tool": {"driver": {"name": "CodeMender"}},
+              "results": [{
+                  "ruleId": "R1",
+                  "properties": {"status": "VERIFIED"},
+              }],
+          }],
+      }).encode("utf-8")
+      cache.put_bytes("tasks/find/output/report.sarif", sarif_bytes)
+      cache.put_receipt(
+          "find",
+          ExecutionReceipt(
+              status="SUCCESS",
+              exit_code=EXIT_OK,
+              command="find-diff",
+              task_id="find",
+              started_at="2026-10-30T00:00:00Z",
+              completed_at="2026-10-30T00:00:01Z",
+          ),
+      )
+      launcher.find(repo_dir, base_ref="main")
+      self.assertEqual(cache.get_manifest("find").log_level, "warning")
+
+      cache.put_bytes(
+          "tasks/fix-finding-001/output/finding-001.diff", b"+patch\n"
+      )
+      cache.put_receipt(
+          "fix-finding-001",
+          ExecutionReceipt(
+              status="SUCCESS",
+              exit_code=EXIT_OK,
+              command="fix",
+              task_id="fix-finding-001",
+              started_at="2026-10-30T00:00:00Z",
+              completed_at="2026-10-30T00:00:01Z",
+          ),
+      )
+      list(launcher.fix(finding_ids=["finding-001"]))
+      self.assertEqual(
+          cache.get_manifest("fix-finding-001").log_level, "warning"
+      )
+
+      cache.put_bytes(
+          "tasks/verify-finding-001/output/finding-001.sarif", sarif_bytes
+      )
+      cache.put_receipt(
+          "verify-finding-001",
+          ExecutionReceipt(
+              status="SUCCESS",
+              exit_code=EXIT_OK,
+              command="verify",
+              task_id="verify-finding-001",
+              started_at="2026-10-30T00:00:00Z",
+              completed_at="2026-10-30T00:00:01Z",
+          ),
+      )
+      list(launcher.verify(repo_dir, finding_ids=["finding-001"]))
+      self.assertEqual(
+          cache.get_manifest("verify-finding-001").log_level, "warning"
+      )
+
+  def test_run_worker_and_run_parallel_bind_isolated_task_log_context(self):
+    with tempfile.TemporaryDirectory() as td:
+      cache = LocalArtifactCache(Path(td) / "cache")
+      task_ids = ("fix-a", "fix-b", "fix-c")
+      for tid in task_ids:
+        cache.put_receipt(
+            tid,
+            ExecutionReceipt(
+                status="SUCCESS",
+                exit_code=EXIT_OK,
+                command="fix",
+                task_id=tid,
+                started_at="2026-10-30T00:00:00Z",
+                completed_at="2026-10-30T00:00:01Z",
+            ),
+        )
+
+      barrier = threading.Barrier(len(task_ids))
+      observed: dict[str, tuple[str | None, str]] = {}
+      observed_lock = threading.Lock()
+      formatter = CodeMenderFormatter()
+
+      class _ContextLauncher(_TestLauncher):
+
+        def _dispatch_worker(
+            self, task_id: str, timeout_seconds: int | None = None
+        ) -> int:
+          del timeout_seconds
+          if self.use_barrier:
+            barrier.wait(timeout=5.0)
+          record = logging.LogRecord(
+              name="launcher.base",
+              level=logging.INFO,
+              pathname=__file__,
+              lineno=1,
+              msg="dispatching",
+              args=(),
+              exc_info=None,
+          )
+          formatted = formatter.format(record)
+          with observed_lock:
+            observed[task_id] = (get_task_id(), formatted)
+          return EXIT_OK
+
+      launcher = _ContextLauncher(cache=cache)
+      launcher.use_barrier = True  # type: ignore[attr-defined]
+      self.assertIsNone(get_task_id())
+
+      tasks = [
+          ParallelTask(
+              task_id=tid,
+              manifest=RunManifest(
+                  command="fix",
+                  task_id=tid,
+                  finding_key=f"findings/{tid}.sarif",
+              ),
+          )
+          for tid in task_ids
+      ]
+      results = list(launcher.run_parallel(tasks, max_workers=len(task_ids)))
+      self.assertEqual(len(results), len(task_ids))
+      self.assertIsNone(get_task_id())
+      for tid in task_ids:
+        seen_id, formatted = observed[tid]
+        self.assertEqual(seen_id, tid)
+        self.assertIn(f" [{tid}] dispatching", formatted)
+
+      # Single-worker pool reuse restores context between tasks, and outer
+      # context is preserved on the calling thread.
+      observed.clear()
+      launcher.use_barrier = False  # type: ignore[attr-defined]
+      with task_log_context("outer"):
+        launcher.run_worker("fix-a")
+        self.assertEqual(get_task_id(), "outer")
+        list(launcher.run_parallel(tasks, max_workers=1))
+        self.assertEqual(get_task_id(), "outer")
+      self.assertIsNone(get_task_id())
+      for tid in task_ids:
+        self.assertEqual(observed[tid][0], tid)
+
+  def test_spill_runner_log_uses_get_tail_bytes_and_frames_output(self):
+    cache = mock.MagicMock()
+    cache.get_tail_bytes.return_value = (b"only line\n", 10)
+    writes: list[str] = []
+    with (
+        mock.patch("sys.stderr.write", side_effect=writes.append),
+        mock.patch("sys.stderr.flush") as mock_flush,
+    ):
+      _spill_runner_log(cache, "find")
+
+    cache.get_tail_bytes.assert_called_once_with(
+        "tasks/find/output/runner.log", CONSOLE_TAIL_MAX_BYTES
+    )
+    cache.exists.assert_not_called()
+    cache.get_bytes.assert_not_called()
+    self.assertEqual(len(writes), 1)
+    self.assertEqual(
+        writes[0],
+        "=== [runner.log tail: find (last 1 line)] ===\n"
+        "only line\n"
+        "=== [end runner.log tail: find] ===\n",
+    )
+    mock_flush.assert_called_once()
+
+    # Byte-truncated tail aligns to the first newline boundary and uses plural.
+    cache.reset_mock()
+    writes.clear()
+    cache.get_tail_bytes.return_value = (b"partial\nline-2\nline-3\n", 500)
+    with mock.patch("sys.stderr.write", side_effect=writes.append):
+      _spill_runner_log(cache, "fix-001")
+    self.assertEqual(
+        writes,
+        [
+            "=== [runner.log tail: fix-001 (last 2 lines)] ===\n"
+            "line-2\n"
+            "line-3\n"
+            "=== [end runner.log tail: fix-001] ===\n"
+        ],
+    )
+
+    # Byte-truncated tail without an interior newline strips leading UTF-8
+    # continuation bytes (0x80..0xBF), including when the only newline is last.
+    for raw in (b"\x98\x80tail-ok", b"\x80\xbf\xa0tail-ok\n"):
+      with self.subTest(raw=raw):
+        writes.clear()
+        cache.get_tail_bytes.return_value = (raw, 999)
+        with mock.patch("sys.stderr.write", side_effect=writes.append):
+          _spill_runner_log(cache, "fix-utf8")
+        self.assertEqual(
+            writes,
+            [
+                "=== [runner.log tail: fix-utf8 (last 1 line)] ===\n"
+                "tail-ok\n"
+                "=== [end runner.log tail: fix-utf8] ===\n"
+            ],
+        )
+
+    # Enforces 100-line cap and 64 KiB cap with a real LocalArtifactCache.
+    with tempfile.TemporaryDirectory() as td:
+      real_cache = LocalArtifactCache(Path(td) / "cache")
+      many_lines = "".join(f"line-{i:04d}\n" for i in range(150)).encode(
+          "utf-8"
+      )
+      real_cache.put_bytes("tasks/many/output/runner.log", many_lines)
+      buf = io.StringIO()
+      with mock.patch.object(sys, "stderr", buf):
+        _spill_runner_log(real_cache, "many")
+      rendered = buf.getvalue()
+      self.assertIn("=== [runner.log tail: many (last 100 lines)] ===", rendered)
+      self.assertNotIn("line-0049", rendered)
+      self.assertIn("line-0050", rendered)
+      self.assertIn("line-0149", rendered)
+
+      big_log = (b"HEADER\n" * 20000) + b"FINAL-MARKER\n"
+      real_cache.put_bytes("tasks/big/output/runner.log", big_log)
+      buf = io.StringIO()
+      with mock.patch.object(sys, "stderr", buf):
+        _spill_runner_log(real_cache, "big")
+      self.assertLess(len(buf.getvalue().encode("utf-8")), 65 * 1024)
+      self.assertIn("FINAL-MARKER", buf.getvalue())
+
+      # Empty log writes nothing.
+      real_cache.put_bytes("tasks/empty/output/runner.log", b"")
+      buf = io.StringIO()
+      with mock.patch.object(sys, "stderr", buf):
+        _spill_runner_log(real_cache, "empty")
+      self.assertEqual(buf.getvalue(), "")
+
+      # Missing log is a quiet no-op without debug error logging.
+      buf = io.StringIO()
+      with (
+          mock.patch.object(sys, "stderr", buf),
+          self.assertNoLogs("launcher.base", level="DEBUG"),
+      ):
+        _spill_runner_log(real_cache, "missing")
+      self.assertEqual(buf.getvalue(), "")
+
+    # Unexpected errors are swallowed and logged at DEBUG on launcher.base.
+    cache.get_tail_bytes.side_effect = ArtifactCacheError("boom")
+    buf = io.StringIO()
+    with (
+        mock.patch.object(sys, "stderr", buf),
+        self.assertLogs("launcher.base", level="DEBUG") as logs,
+    ):
+      _spill_runner_log(cache, "err-task")
+    self.assertEqual(buf.getvalue(), "")
+    self.assertTrue(any("err-task" in msg for msg in logs.output))
 
 
 if __name__ == "__main__":

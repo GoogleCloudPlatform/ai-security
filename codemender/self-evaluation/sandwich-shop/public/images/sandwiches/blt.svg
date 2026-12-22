@@ -1,0 +1,36 @@
+<!--
+ Copyright 2026 Google LLC
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 140" width="200" height="140">
+  <defs>
+    <linearGradient id="toast" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#E5A65E"/>
+      <stop offset="100%" stop-color="#BA6F27"/>
+    </linearGradient>
+  </defs>
+  <!-- Top Sourdough Bread -->
+  <path d="M 20 50 Q 100 15 180 50 L 175 62 L 25 62 Z" fill="url(#toast)" stroke="#7A3D0C" stroke-width="3"/>
+  <!-- Crispy Bacon Strips -->
+  <path d="M 22 64 Q 50 56 80 66 Q 110 74 140 64 Q 165 56 178 64" fill="none" stroke="#781D1D" stroke-width="7" stroke-linecap="round"/>
+  <path d="M 25 70 Q 55 62 85 72 Q 115 80 145 70 Q 170 62 175 70" fill="none" stroke="#9E2A2B" stroke-width="6" stroke-linecap="round"/>
+  <!-- Lettuce Ruffles -->
+  <path d="M 18 78 Q 30 70 42 78 Q 54 86 66 78 Q 78 70 90 78 Q 102 86 114 78 Q 126 70 138 78 Q 150 86 162 78 Q 174 70 182 78 L 180 84 L 20 84 Z" fill="#52B788" stroke="#2D6A4F" stroke-width="2"/>
+  <!-- Sliced Red Tomatoes -->
+  <circle cx="55" cy="88" r="16" fill="#E63946" stroke="#9A1622" stroke-width="2"/>
+  <circle cx="100" cy="88" r="16" fill="#E63946" stroke="#9A1622" stroke-width="2"/>
+  <circle cx="145" cy="88" r="16" fill="#E63946" stroke="#9A1622" stroke-width="2"/>
+  <!-- Bottom Sourdough Bread -->
+  <rect x="22" y="96" width="156" height="20" rx="6" fill="url(#toast)" stroke="#7A3D0C" stroke-width="3"/>
+</svg>

@@ -72,7 +72,9 @@ inputs:
     required: false
     default: ''
   log_level:
-    description: cm-runner log level (debug, info, warning, error). Logs go to the job log.
+    description: >-
+      Host and worker log verbosity (debug, info, warning, error). Does not
+      pass flags to `cm`.
     required: false
     default: info
   container_runtime:
@@ -111,8 +113,9 @@ inputs:
     default: '8'
   artifact_retention_days:
     description: >-
-      Number of days to retain the uploaded workflow artifacts: `report.sarif`,
-      `report.md`, one SARIF file per finding and one patch per fix.
+      Number of days to retain the uploaded workflow artifacts: report
+      artifacts (`report.sarif`, `report.md`, one SARIF file per finding and
+      one patch per fix) and the separate `cm-logs` log artifact.
     required: false
     default: '3'
 
@@ -144,6 +147,7 @@ runs:
       id: preflight
       shell: bash
       env:
+        CODEMENDER_LOG_LEVEL: ${{ inputs.log_level }}
         GITHUB_TOKEN: ${{ github.token }}
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
         PYTHONDONTWRITEBYTECODE: '1'
@@ -295,5 +299,14 @@ runs:
           ${{ runner.temp }}/codemender-out-${{ github.run_id }}-${{ github.run_attempt }}/findings/*.sarif
           ${{ runner.temp }}/codemender-out-${{ github.run_id }}-${{ github.run_attempt }}/fixes/*.diff
           ${{ runner.temp }}/codemender-out-${{ github.run_id }}-${{ github.run_attempt }}/verified/*.sarif
+        if-no-files-found: ignore
+        retention-days: ${{ inputs.artifact_retention_days }}
+
+    - name: Upload CodeMender log artifacts
+      if: always() && steps.preflight.outputs.should_run == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: codemender-logs-pr-${{ github.event.pull_request.number || github.run_id }}
+        path: ${{ runner.temp }}/codemender-out-${{ github.run_id }}-${{ github.run_attempt }}/cm-logs
         if-no-files-found: ignore
         retention-days: ${{ inputs.artifact_retention_days }}

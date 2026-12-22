@@ -22,6 +22,8 @@
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0009
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0007
@@ -47,13 +49,16 @@ verification (`pull_request_review_comment`).
 Configuration comes from environment variables set by `action.yml`:
   CODEMENDER_BACKEND             `cloudrun` (default) or `local`.
   CODEMENDER_RUNNER_IMAGE        cm-runner image (pinned SHA tag). Required for local.
-  CODEMENDER_LOG_LEVEL           cm-runner --log-level. Default: info.
+  CODEMENDER_LOG_LEVEL           Host and worker verbosity (`debug`, `info`,
+                                 `warning`, `error`; default: `info`). Does not
+                                 pass verbosity flags to `cm`.
   CODEMENDER_CONTAINER_RUNTIME   `runsc` (gVisor, default) or `runc`.
   CODEMENDER_DIFF_WORKERS        Number of concurrent diff workers (1..16).
                                  Default: 8.
   CODEMENDER_OUT_DIR             Host path where `report.sarif`, `report.md`,
-                                 `findings/*.sarif`, `fixes/*.diff`, and
-                                 `verified/*.sarif` are exported. Optional.
+                                 `findings/*.sarif`, `fixes/*.diff`,
+                                 `verified/*.sarif`, and `cm-logs/` are
+                                 exported. Optional.
   CODEMENDER_FIX                 Enable/disable `cm-runner fix` (`true` default).
   CODEMENDER_MAX_PARALLEL_FIXES  Max concurrent fix containers (`4` default).
   CODEMENDER_FAIL_ON_FINDINGS    Publish commit status gate (`true` default).
@@ -77,7 +82,6 @@ Configuration comes from environment variables set by `action.yml`:
 """
 
 import contextlib
-import hashlib
 import json
 import logging
 import os
@@ -90,6 +94,10 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import urlparse
 
 from codemender.cm import Finding
+from codemender.log_format import (
+    parse_log_level,
+    scoped_stderr_logging,
+)
 from codemender.runner.commands.find_diff import (
     DEFAULT_DIFF_WORKERS,
     MAX_DIFF_WORKERS,
@@ -106,9 +114,7 @@ from launcher.base import (
     LauncherError,
 )
 from launcher.cache import (
-    ArtifactCache,
     ArtifactCacheError,
-    ArtifactNotFoundError,
     LocalArtifactCache,
     build_gcs_cache_uri,
     open_artifact_cache,
@@ -139,12 +145,10 @@ from repohost.workflow import (
     Workflow,
     WorkflowConfig,
     create_cloudrun_launcher,
-    export_scan_artifacts,
     stop_on_signal,
-    write_artifact_bytes,
 )
 
-logger = logging.getLogger("codemender-github-actions")
+logger = logging.getLogger(__name__)
 
 # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0002, docs/openspec/specs/tech/components/timeouts/spec.md#req-0003
 # Outer per-fix container timeout (55m) and workflow ceiling (60m) derived from
@@ -180,6 +184,27 @@ def _parse_diff_workers(env: Mapping[str, str]) -> int:
         f" between {MIN_DIFF_WORKERS} and {MAX_DIFF_WORKERS}."
     )
   return workers
+
+
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+def _parse_log_level(env: Mapping[str, str]) -> str:
+  """Parses and validates `CODEMENDER_LOG_LEVEL` (default: `info`)."""
+  try:
+    return parse_log_level(env.get("CODEMENDER_LOG_LEVEL"))
+  except ValueError as e:
+    raise ValueError(f"CODEMENDER_LOG_LEVEL: {e}") from e
+
+
+def _emit_preflight_should_not_run(
+    env: Mapping[str, str], host: Optional[RepoHost]
+) -> None:
+  """Best-effort emission of `should_run=false` when preflight fails early."""
+  try:
+    resolved_host = host if host is not None else create_repo_host(env)
+    resolved_host.emit_ci_outputs({"should_run": "false"})
+  except (RepoHostError, OSError, ValueError):
+    pass
 
 
 def _safe_int(value: Any) -> int:
@@ -254,6 +279,7 @@ def _resolve_gcs_cache_uri(
 
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0001
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 def create_launcher(
     env: Mapping[str, str],
     *,
@@ -271,7 +297,7 @@ def create_launcher(
       max_parallel if max_parallel is not None else max_parallel_fixes(env)
   )
   launcher_config = LauncherConfig(max_parallel=resolved_parallel)
-  log_level = (env.get("CODEMENDER_LOG_LEVEL") or "info").strip() or "info"
+  log_level = _parse_log_level(env)
   project = (
       env.get("GOOGLE_CLOUD_PROJECT", "").strip()
       or env.get("CODEMENDER_GCP_PROJECT_ID", "").strip()
@@ -407,7 +433,9 @@ def create_artifact_store(
 
 
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0005
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0006
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 def main(
     env: Mapping[str, str] = os.environ,
     argv: Optional[Sequence[str]] = None,
@@ -416,132 +444,140 @@ def main(
     launcher: Optional[Launcher] = None,
 ) -> int:
   """CLI entry point invoked by `action.yml`."""
-  logging.basicConfig(
-      level=logging.INFO, format="%(levelname)s %(message)s", stream=sys.stderr
-  )
   args = sys.argv[1:] if argv is None else list(argv)
-  if "--preflight" in args or env.get("CODEMENDER_PREFLIGHT") == "1":
-    return run_preflight(env, host=host)
-
-  creds_path = (
-      env.get("GOOGLE_GHA_CREDS_PATH")
-      or env.get("GOOGLE_APPLICATION_CREDENTIALS")
-      or ""
-  ).strip()
-  # google-github-actions/auth@v2 writes external-account ADC JSON as 0600
-  # owned by the host runner UID; widen to 0644 (never following symlinks) so
-  # bind-mounted local Docker containers can read it under gVisor.
-  if creds_path and os.path.isfile(creds_path) and not os.path.islink(
-      creds_path
-  ):
-    try:
-      os.chmod(creds_path, 0o644)
-    except OSError:
-      pass
-
-  event_name = (env.get("GITHUB_EVENT_NAME") or "").strip()
-  if event_name not in _PR_EVENTS:
-    print(
-        f"::notice::CodeMender: event {event_name!r} is not handled yet;"
-        " skipping."
-    )
-    return 0
-
-  for required in ("GITHUB_EVENT_PATH", "GITHUB_REPOSITORY", "GITHUB_TOKEN"):
-    if not (env.get(required) or "").strip():
-      print(f"::error::Missing required environment variable {required}.")
-      return 1
-
-  backend = (env.get("CODEMENDER_BACKEND") or "cloudrun").strip().lower()
-  if backend == "cloud_run":
-    backend = "cloudrun"
-  if backend not in ("local", "cloudrun"):
-    print(f"::error::Unsupported CODEMENDER_BACKEND: {backend!r}.")
-    return 1
-
-  src_workspace = (env.get("GITHUB_WORKSPACE") or "").strip()
-  if not src_workspace or not os.path.isdir(src_workspace):
-    print(
-        f"::error::GITHUB_WORKSPACE {src_workspace!r} does not exist or is not"
-        " a directory."
-    )
-    return 1
-
+  is_preflight = "--preflight" in args or env.get("CODEMENDER_PREFLIGHT") == "1"
   try:
-    _parse_diff_workers(env)
+    log_level = _parse_log_level(env)
   except ValueError as e:
     print(f"::error::{e}")
+    if is_preflight:
+      _emit_preflight_should_not_run(env, host)
     return 1
 
-  try:
-    with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
-      event = json.load(f)
-    if not isinstance(event, dict):
-      raise ValueError("GitHub event payload must be a JSON object.")
-  except (OSError, ValueError) as e:
-    print(f"::error::Failed to load GITHUB_EVENT_PATH: {e}")
-    return 1
+  with scoped_stderr_logging(log_level):
+    if is_preflight:
+      return run_preflight(env, host=host)
 
-  if host is None:
-    host = create_repo_host(env, event=event)
-  if store is None:
-    store = create_artifact_store(env, event=event)
-
-  resolved_parallel = max_parallel_fixes(env)
-  out_dir = (env.get("CODEMENDER_OUT_DIR") or "").strip() or None
-  ephemeral_cache_dir: Optional[str] = None
-  try:
-    resolved_launcher = launcher
-    if resolved_launcher is None:
-      if backend == "local":
-        ephemeral_cache_dir = tempfile.mkdtemp(
-            prefix="codemender-cache-",
-            dir=(env.get("RUNNER_TEMP") or "").strip() or None,
-        )
+    creds_path = (
+        env.get("GOOGLE_GHA_CREDS_PATH")
+        or env.get("GOOGLE_APPLICATION_CREDENTIALS")
+        or ""
+    ).strip()
+    # google-github-actions/auth@v2 writes external-account ADC JSON as 0600
+    # owned by the host runner UID; widen to 0644 (never following symlinks) so
+    # bind-mounted local Docker containers can read it under gVisor.
+    if creds_path and os.path.isfile(creds_path) and not os.path.islink(
+        creds_path
+    ):
       try:
-        resolved_launcher = create_launcher(
-            env,
-            event=event,
-            local_cache_dir=ephemeral_cache_dir,
-            creds_file=creds_path or None,
-            max_parallel=resolved_parallel,
-        )
-      except (ArtifactCacheError, ImportError, ValueError) as e:
-        print(f"::error::{e}")
-        return 1
-      if backend == "local" and hasattr(resolved_launcher, "runtime"):
-        print(
-            "::notice::cm-runner container runtime:"
-            f" {resolved_launcher.runtime}"
-        )
+        os.chmod(creds_path, 0o644)
+      except OSError:
+        pass
 
-    if event_name == "pull_request_review_comment":
-      return run_verify(
+    event_name = (env.get("GITHUB_EVENT_NAME") or "").strip()
+    if event_name not in _PR_EVENTS:
+      print(
+          f"::notice::CodeMender: event {event_name!r} is not handled yet;"
+          " skipping."
+      )
+      return 0
+
+    for required in ("GITHUB_EVENT_PATH", "GITHUB_REPOSITORY", "GITHUB_TOKEN"):
+      if not (env.get(required) or "").strip():
+        print(f"::error::Missing required environment variable {required}.")
+        return 1
+
+    backend = (env.get("CODEMENDER_BACKEND") or "cloudrun").strip().lower()
+    if backend == "cloud_run":
+      backend = "cloudrun"
+    if backend not in ("local", "cloudrun"):
+      print(f"::error::Unsupported CODEMENDER_BACKEND: {backend!r}.")
+      return 1
+
+    src_workspace = (env.get("GITHUB_WORKSPACE") or "").strip()
+    if not src_workspace or not os.path.isdir(src_workspace):
+      print(
+          f"::error::GITHUB_WORKSPACE {src_workspace!r} does not exist or is"
+          " not a directory."
+      )
+      return 1
+
+    try:
+      _parse_diff_workers(env)
+    except ValueError as e:
+      print(f"::error::{e}")
+      return 1
+
+    try:
+      with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+        event = json.load(f)
+      if not isinstance(event, dict):
+        raise ValueError("GitHub event payload must be a JSON object.")
+    except (OSError, ValueError) as e:
+      print(f"::error::Failed to load GITHUB_EVENT_PATH: {e}")
+      return 1
+
+    if host is None:
+      host = create_repo_host(env, event=event)
+    if store is None:
+      store = create_artifact_store(env, event=event)
+
+    resolved_parallel = max_parallel_fixes(env)
+    out_dir = (env.get("CODEMENDER_OUT_DIR") or "").strip() or None
+    ephemeral_cache_dir: Optional[str] = None
+    try:
+      resolved_launcher = launcher
+      if resolved_launcher is None:
+        if backend == "local":
+          ephemeral_cache_dir = tempfile.mkdtemp(
+              prefix="codemender-cache-",
+              dir=(env.get("RUNNER_TEMP") or "").strip() or None,
+          )
+        try:
+          resolved_launcher = create_launcher(
+              env,
+              event=event,
+              local_cache_dir=ephemeral_cache_dir,
+              creds_file=creds_path or None,
+              max_parallel=resolved_parallel,
+          )
+        except (ArtifactCacheError, ImportError, ValueError) as e:
+          print(f"::error::{e}")
+          return 1
+        if backend == "local" and hasattr(resolved_launcher, "runtime"):
+          print(
+              "::notice::cm-runner container runtime:"
+              f" {resolved_launcher.runtime}"
+          )
+
+      if event_name == "pull_request_review_comment":
+        return run_verify(
+            event,
+            env,
+            resolved_launcher,
+            out_dir=out_dir,
+            host=host,
+            store=store,
+        )
+      return run_pr(
           event,
           env,
           resolved_launcher,
           out_dir=out_dir,
           host=host,
           store=store,
+          max_parallel=resolved_parallel,
       )
-    return run_pr(
-        event,
-        env,
-        resolved_launcher,
-        out_dir=out_dir,
-        host=host,
-        store=store,
-        max_parallel=resolved_parallel,
-    )
-  finally:
-    if ephemeral_cache_dir:
-      shutil.rmtree(ephemeral_cache_dir, ignore_errors=True)
+    finally:
+      if ephemeral_cache_dir:
+        shutil.rmtree(ephemeral_cache_dir, ignore_errors=True)
 
 
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0002
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0003
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0006
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
 def run_pr(
     event: Mapping[str, Any],
     env: Mapping[str, str],
@@ -607,7 +643,7 @@ def run_pr(
       )
     return 1
   finally:
-    _export_scan_artifacts(getattr(launcher, "cache", None), resolved_out)
+    workflow.export_artifacts(resolved_out)
 
   if outcome.status == FindStatus.ERROR:
     err_detail = outcome.error or "unknown error"
@@ -764,6 +800,7 @@ def _verify_pr_base_commit(env: Mapping[str, str]) -> bool:
   return False
 
 
+# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0007
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
 def run_preflight(
@@ -856,6 +893,7 @@ def run_preflight(
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0006
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
 def run_verify(
     event: Mapping[str, Any],
     env: Mapping[str, str],
@@ -950,9 +988,7 @@ def run_verify(
     print(f"::error::GitHub API error during CodeMender verification: {e}")
     return 1
   finally:
-    _export_verify_artifacts(
-        getattr(launcher, "cache", None), finding_id, resolved_out
-    )
+    workflow.export_artifacts(resolved_out)
 
   if not outcome.ok:
     err_detail = outcome.error or f"status={outcome.status}"
@@ -1087,77 +1123,6 @@ def _build_verify_reply_renderer(env: Mapping[str, str]) -> Callable[..., str]:
     return body
 
   return _render
-
-
-_write_artifact_bytes = write_artifact_bytes
-
-
-# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
-def _export_scan_artifacts(
-    cache: Optional[ArtifactCache], out_dir: Optional[str]
-) -> None:
-  """Exports `report.sarif`, `report.md`, `findings/*.sarif`, `fixes/*.diff`."""
-  if cache is None or not out_dir or not str(out_dir).strip():
-    return
-  out_root = Path(out_dir).expanduser()
-  if out_root.is_symlink():
-    logger.warning("Refusing symlinked artifact dir: %s", out_root)
-    return
-  try:
-    out_root.mkdir(parents=True, exist_ok=True)
-  except OSError as e:
-    print(f"::warning::Could not create artifact output directory: {e}")
-    return
-  export_scan_artifacts(cache, out_root)
-
-
-def _verify_cache_id(finding_id: str) -> str:
-  """Computes the cache-safe verify task ID matching `Workflow.run_verify()`."""
-  if _launcher_validators.finding_id_error(finding_id) is None:
-    return finding_id
-  digest = hashlib.sha256(finding_id.encode("utf-8")).hexdigest()[:16]
-  return f"verify_{digest}"
-
-
-# Governing: docs/openspec/specs/tech/components/github/spec.md#req-0009
-def _export_verify_artifacts(
-    cache: Optional[ArtifactCache],
-    finding_id: str,
-    out_dir: Optional[str],
-) -> None:
-  """Exports `verified/finding-<cache_id>.sarif` from `ArtifactCache`."""
-  if cache is None or not out_dir or not finding_id:
-    return
-  cache_id = _verify_cache_id(finding_id)
-  task_id = f"verify-{cache_id}"
-  sarif_key = ""
-  try:
-    receipt = cache.get_receipt(task_id)
-    if receipt.artifacts and isinstance(receipt.artifacts, Mapping):
-      sarif_key = str(receipt.artifacts.get("sarif") or "")
-  except (ArtifactNotFoundError, ArtifactCacheError, ValueError):
-    pass
-  if not sarif_key:
-    sarif_key = f"tasks/{task_id}/output/{cache_id}.sarif"
-
-  try:
-    verified_bytes = cache.get_bytes(sarif_key)
-  except ArtifactNotFoundError:
-    return
-  except ArtifactCacheError as e:
-    logger.warning("Could not read verified SARIF for %s: %s", finding_id, e)
-    return
-
-  if not verified_bytes:
-    return
-  out_root = Path(out_dir).expanduser()
-  try:
-    out_root.mkdir(parents=True, exist_ok=True)
-    _write_artifact_bytes(
-        out_root, f"verified/finding-{cache_id}.sarif", verified_bytes
-    )
-  except (OSError, ValueError) as e:
-    logger.warning("Could not export verified SARIF for %s: %s", finding_id, e)
 
 
 if __name__ == "__main__":
