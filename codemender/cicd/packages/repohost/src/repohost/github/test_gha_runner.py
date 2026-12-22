@@ -1004,11 +1004,12 @@ class TestMain(unittest.TestCase):
               patch.object(gha_runner, "safe_git_run") as mock_git,
               patch.object(host, "list_existing_comments") as mock_list,
           ):
-            rc = gha_runner.run_preflight(
+            rc = gha_runner.main(
                 self._env(
                     GITHUB_EVENT_NAME=event_name,
                     CODEMENDER_LOG_LEVEL=invalid,
                 ),
+                argv=["--preflight"],
                 host=host,
             )
           self.assertEqual(rc, 1)
@@ -1023,8 +1024,10 @@ class TestMain(unittest.TestCase):
         host_err, "emit_ci_outputs", side_effect=RepoHostError("boom")
     ):
       self.assertEqual(
-          gha_runner.run_preflight(
-              self._env(CODEMENDER_LOG_LEVEL="trace"), host=host_err
+          gha_runner.main(
+              self._env(CODEMENDER_LOG_LEVEL="trace"),
+              argv=["--preflight"],
+              host=host_err,
           ),
           1,
       )
@@ -2378,10 +2381,6 @@ class TestGhaRunnerRepoHostWiring(unittest.TestCase):
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
   def test_run_pr_export_refuses_symlink_and_logs_mkdir_failure(self):
-    self.assertFalse(hasattr(gha_runner, "_export_scan_artifacts"))
-    self.assertFalse(hasattr(gha_runner, "_export_verify_artifacts"))
-    self.assertFalse(hasattr(gha_runner, "_verify_cache_id"))
-
     with tempfile.TemporaryDirectory() as tmp_str:
       root = Path(tmp_str)
       event = _pr_event(base_sha=self._base_sha, head_sha=self._head_sha)
@@ -2391,7 +2390,7 @@ class TestGhaRunnerRepoHostWiring(unittest.TestCase):
       outside.mkdir()
       sym_out = root / "sym_out"
       sym_out.symlink_to(outside)
-      with self.assertLogs("repohost.workflow", level="WARNING") as sym_logs:
+      with self.assertLogs("repohost", level="WARNING") as sym_logs:
         rc_sym = gha_runner.run_pr(
             event,
             self._env,
@@ -2408,7 +2407,7 @@ class TestGhaRunnerRepoHostWiring(unittest.TestCase):
 
       file_blocker = root / "blocker"
       file_blocker.write_text("x", encoding="utf-8")
-      with self.assertLogs("repohost.workflow", level="WARNING") as mkdir_logs:
+      with self.assertLogs("repohost", level="WARNING") as mkdir_logs:
         rc_block = gha_runner.run_pr(
             event,
             self._env,

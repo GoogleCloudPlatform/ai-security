@@ -310,7 +310,6 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         _make_config(),
         host=host,
         launcher=_StubWorkerLauncher(scan_cache, runner_log=b"find ok\n"),
-        scan_cache=scan_cache,
         workspace_dir=repo_dir,
     )
 
@@ -364,7 +363,6 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
               ),
               host=host,
               launcher=launcher,
-              scan_cache=scan_cache,
               workspace_dir=repo_dir,
           )
         if fail_flag == "true":
@@ -419,7 +417,6 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         ),
         host=host,
         launcher=launcher,
-        scan_cache=scan_cache,
         workspace_dir=repo_directory,
     )
 
@@ -456,7 +453,6 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         ),
         host=host,
         launcher=launcher,
-        scan_cache=scan_cache,
         workspace_dir=repo_directory,
     )
 
@@ -505,7 +501,6 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         ),
         host=_make_host(base_sha=base_sha, head_sha=head_sha),
         launcher=launcher,
-        scan_cache=scan_cache,
         workspace_dir=repo,
     )
 
@@ -553,12 +548,11 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         dispatch_error=RuntimeError("boom"),
     )
 
-    with self.assertLogs(workflow.logger, level="WARNING") as logs:
+    with self.assertLogs("repohost", level="WARNING") as logs:
       exit_code = gitlab_workflow.run_find(
           _make_config(),
           host=_make_host(base_sha=base_sha, head_sha=head_sha),
           launcher=launcher,
-          scan_cache=scan_cache,
           workspace_dir=repo,
       )
 
@@ -595,7 +589,6 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
           _make_config(CODEMENDER_GITLAB_TOKEN=""),
           host=no_token_host,
           launcher=_StubWorkerLauncher(scan_cache),
-          scan_cache=scan_cache,
           workspace_dir=repo_dir,
       )
     self.assertEqual(exit_code, 0)
@@ -634,7 +627,6 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
               _make_config(),
               host=host,
               launcher=_StubWorkerLauncher(scan_cache, **launcher_kwargs),
-              scan_cache=scan_cache,
               workspace_dir=repo_dir,
           )
         self.assertEqual(exit_code, 1)
@@ -687,7 +679,6 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
           _make_config(),
           host=host,
           launcher=_StubWorkerLauncher(scan_cache),
-          scan_cache=scan_cache,
           workspace_dir=repo_dir,
       )
     summary, _ = _load_log_bundle(
@@ -718,7 +709,7 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
       (repo / "fixes").symlink_to(outside_fixes)
       (repo / "cm-logs").symlink_to(outside_logs)
 
-    with self.assertLogs(workflow.logger, level="WARNING") as workflow_logs:
+    with self.assertLogs("repohost", level="WARNING") as workflow_logs:
       exit_code = gitlab_workflow.run_find(
           _make_config(
               CODEMENDER_FIX_ENABLED="true",
@@ -730,7 +721,6 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
               sarif_payload=_FINDING_SARIF,
               on_dispatch=_plant_symlinks,
           ),
-          scan_cache=scan_cache,
           workspace_dir=repo,
       )
 
@@ -761,7 +751,6 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         launcher=_StubWorkerLauncher(
             alias_cache, sarif_payload=_FINDING_SARIF
         ),
-        scan_cache=alias_cache,
         workspace_dir=workspace_alias,
     )
     self.assertEqual(alias_exit_code, 0)

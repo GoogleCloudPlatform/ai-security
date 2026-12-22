@@ -109,12 +109,6 @@ def _load_config(
   return config
 
 
-# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
-def _apply_log_level(config: runner.GitLabRunnerConfig) -> None:
-  """Applies host verbosity with ERROR preserved and DEBUG package-scoped."""
-  log_format.apply_log_level(log_format.effective_log_level(config.log_level))
-
-
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 def _open_scan_resources(
@@ -122,7 +116,7 @@ def _open_scan_resources(
     *,
     change_context: models.ChangeContext,
     env: Mapping[str, str],
-) -> tuple[launcher_base.Launcher, launcher_cache.ArtifactCache]:
+) -> launcher_base.Launcher:
   """Opens the deterministic GCS cache and builds `CloudRunLauncher`."""
   project_id = env.get("CI_PROJECT_ID", "").strip()
   if not project_id:
@@ -143,7 +137,7 @@ def _open_scan_resources(
       cache_uri,
       project=config.gcp_project_id,
   )
-  launcher = workflow.create_cloudrun_launcher(
+  return workflow.create_cloudrun_launcher(
       project=config.gcp_project_id,
       bucket=config.gcs_transit_bucket,
       job_name=config.cloud_run_job_name,
@@ -152,7 +146,6 @@ def _open_scan_resources(
       log_level=log_format.effective_log_level(config.log_level),
       max_parallel=config.max_workers,
   )
-  return launcher, scan_cache
 
 
 def _prepare_host_and_checkout(
@@ -192,14 +185,13 @@ def _run_find_command(
     host, change_context = _prepare_host_and_checkout(
         config, workspace_dir, env
     )
-    launcher, scan_cache = _open_scan_resources(
+    launcher = _open_scan_resources(
         config, change_context=change_context, env=env
     )
     return gitlab_workflow.run_find(
         config,
         host=host,
         launcher=launcher,
-        scan_cache=scan_cache,
         workspace_dir=workspace_dir,
     )
 
@@ -240,7 +232,7 @@ def main(
     try:
       cli_command = GitLabCliCommand.from_cli(argv)
       config = _load_config(cli_command, active_env)
-      _apply_log_level(config)
+      log_format.apply_log_level(config.log_level)
       if cli_command.subcommand == "find":
         return _run_find_command(config, active_env)
       if cli_command.subcommand == "verify":

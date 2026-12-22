@@ -24,7 +24,6 @@ import logging
 from pathlib import Path
 
 from launcher import base as launcher_base
-from launcher import cache as launcher_cache
 from repohost import base as repohost_base
 from repohost import models
 from repohost import workflow
@@ -85,7 +84,6 @@ def run_find(
     *,
     host: repohost_base.RepoHost,
     launcher: launcher_base.Launcher,
-    scan_cache: launcher_cache.ArtifactCache,
     workspace_dir: Path,
 ) -> int:
   """Runs an MR scan (and optional fixes) and exports job artifacts.
@@ -94,8 +92,6 @@ def run_find(
     config: Validated `GitLabRunnerConfig` for gating, fixes, and workers.
     host: Repository host adapter for MR context, summary notes, and fixes.
     launcher: Cloud Run launcher executing the differential scan and fixes.
-    scan_cache: Deterministic MR + commit transit cache (read via
-      `launcher.cache` during export; retained for signature compatibility).
     workspace_dir: Local repository checkout where job artifacts are exported.
 
   Returns:
@@ -105,8 +101,6 @@ def run_find(
   Raises:
     models.RepoHostError: If resolving merge request context fails before find.
   """
-  # Workflow.export_artifacts reads launcher.cache; kept for signature compat.
-  del scan_cache
   scan_workflow = _build_find_workflow(
       config,
       host=host,

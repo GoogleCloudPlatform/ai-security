@@ -193,14 +193,7 @@ def _parse_log_level(env: Mapping[str, str]) -> str:
   try:
     return parse_log_level(env.get("CODEMENDER_LOG_LEVEL"))
   except ValueError as e:
-    msg = str(e)
-    if msg.startswith("Invalid log level"):
-      msg = "Invalid CODEMENDER_LOG_LEVEL" + msg.removeprefix(
-          "Invalid log level"
-      )
-    else:
-      msg = f"Invalid CODEMENDER_LOG_LEVEL: {msg}"
-    raise ValueError(msg) from e
+    raise ValueError(f"CODEMENDER_LOG_LEVEL: {e}") from e
 
 
 def _emit_preflight_should_not_run(
@@ -810,19 +803,11 @@ def _verify_pr_base_commit(env: Mapping[str, str]) -> bool:
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0006
 # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0007
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
-# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 def run_preflight(
     env: Mapping[str, str],
     host: Optional[RepoHost] = None,
 ) -> int:
   """Fast pre-flight gate executed before WIF auth, gVisor, and Docker pull."""
-  try:
-    _parse_log_level(env)
-  except ValueError as e:
-    print(f"::error::{e}")
-    _emit_preflight_should_not_run(env, host)
-    return 1
-
   event_name = (env.get("GITHUB_EVENT_NAME") or "").strip()
   if event_name == "pull_request":
     resolved_host = host if host is not None else create_repo_host(env)
