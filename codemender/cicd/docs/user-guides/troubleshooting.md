@@ -9,7 +9,7 @@ Use this guide to diagnose why a CodeMender CI/CD run failed, did not run, or re
 | Green GitHub job, red `CodeMender / Security Gate` | Open the PR summary comment; findings fail the gate, not the job. | [Green job with a red Security Gate](#green-job-with-a-red-security-gate-or-failed-gitlab-job) |
 | Failed GitLab `codemender-scan` job (exit `1`) | Match the error line: findings detected, `cm-gitlab ...` startup error, or `scan failed`. | [Green job with a red Security Gate](#green-job-with-a-red-security-gate-or-failed-gitlab-job) |
 | No run started, job `Skipped`, or green job with no PR comment | Check the trigger event, target branch, job filter, and `::notice::` lines. | [Scan did not run or posted no comment](#scan-did-not-run-or-posted-no-comment) |
-| GitLab job ran, but no MR comment or fixes | Search the job log for `[WARNING]` (usually `CODEMENDER_GITLAB_TOKEN`). | [Scan did not run or posted no comment](#scan-did-not-run-or-posted-no-comment) |
+| GitLab job ran, but no MR comment | Search the job log for `[WARNING]` (usually `CODEMENDER_GITLAB_TOKEN`); fixes and artifacts still run. | [Scan did not run or posted no comment](#scan-did-not-run-or-posted-no-comment) |
 | Failed GitHub job, truncated PR banner, or `409` / `exit code 1` | Download `codemender-logs-pr-<pr-or-run-id>` (when created) or open the raw job log; check annotations stop at the first newline. | [Scan failed or PR banner is truncated](#scan-failed-or-pr-banner-is-truncated) |
 | Fix row shows `❌ No fix` or `⚠️ Failed` | Confirm fixes are enabled first; then check `tasks/fix-finding-NNN/runner.log` in `cm-logs/` or the job log. | [Fix shows `No fix` or `Failed`](#fix-shows-no-fix-or-failed) |
 | `@codemender verify` got no reply or said `Verification worker failed` | Check whether a run started, was `Skipped`, or printed `::notice::Pre-flight skip:`. | [`@codemender verify` gave no reply or failed](#codemender-verify-gave-no-reply-or-failed) |
@@ -45,7 +45,7 @@ Per-finding `fix` failures mark that row `⚠️ Failed` in the summary table, b
   - Check for `::notice::CodeMender is not configured for this repository` in the `Check CodeMender configuration` step. Set `CODEMENDER_GCP_PROJECT_ID` (variable), `CODEMENDER_WORKLOAD_IDENTITY_PROVIDER` (secret), and `CODEMENDER_SERVICE_ACCOUNT` (secret).
   - Check the triggering event. If you invoke the action on an unsupported event (`push`, `workflow_dispatch`, `pull_request_target`, or `issue_comment`), preflight exits `0` silently with no notice.
 - **GitLab CI: no `codemender-scan` job in the pipeline.** The template skips runs when `CODEMENDER_SCAN_ON_MR` is `"false"`, when the pipeline is a merge train or a fork MR, or when the pipeline source is not `merge_request_event`.
-- **GitLab CI: no MR comment or fixes.** Because `cm-gitlab` posts MR summaries as best effort, a missing, expired, or unauthorized (`401`/`403`) `CODEMENDER_GITLAB_TOKEN` logs `[WARNING]` lines and skips MR comments without failing the job on its own (though the job still fails if findings exist and `CODEMENDER_FAIL_ON_FINDINGS` is enabled). Verify the token settings in [Auth, WIF, or `401`/`403` permission error](#auth-wif-or-401403-permission-error). (Reports and `cm-logs/` still appear in job artifacts.)
+- **GitLab CI: no MR comment.** Because `cm-gitlab` posts MR summaries as best effort, a missing, expired, or unauthorized (`401`/`403`) `CODEMENDER_GITLAB_TOKEN` logs `[WARNING]` lines and skips only merge request comments without failing the job on its own (though the job still fails if findings exist and `CODEMENDER_FAIL_ON_FINDINGS` is enabled). Cloud Run fix workers still run when `CODEMENDER_FIX_ENABLED` is enabled, and reports, `fixes/` patch artifacts, and `cm-logs/` still appear in job artifacts. Verify the token settings in [Auth, WIF, or `401`/`403` permission error](#auth-wif-or-401403-permission-error).
 - **Either platform: failed scan left no comment (or an old one).** When `find-diff` fails, CodeMender does not create or update the PR/MR summary comment. Check the failed CI job log or download the `cm-logs/` CI artifact instead.
 
 ### Scan failed or PR banner is truncated
@@ -79,7 +79,7 @@ Per-finding `fix` failures mark that row `⚠️ Failed` in the summary table, b
    - **Local Docker + gVisor mode:** If the container crashed or was killed with `SIGKILL` before `cm-worker` wrote `runner.log` (the temporary cache is deleted on step exit and container stderr is discarded), download the single-finding SARIF (for example, `findings/finding-001.sarif`) from `codemender-report-pr-<pr-or-run-id>` (default 3-day retention) and reproduce the fix directly with the `cm` CLI (see the [CodeMender documentation](https://docs.cloud.google.com/gemini-enterprise-agent-platform/agents/codemender/set-up-environment)), or re-run in Cloud Run mode if you already have a Cloud Run deployment.
 
 **If `runner.log` shows a build, missing-tool, or network error during `fix` (or `verify`):**
-`cm`'s inner sandbox defaults to `permissive-closed` (no network access for agent commands), and the base [runner.Dockerfile](../../docker/runner.Dockerfile) includes only Python 3.11, Node.js 22 (with `npm`, `yarn`, and `pnpm`), Java 17 (Maven and Gradle), and Go 1.22.6. Build a custom image `FROM` `runner.Dockerfile` with your extra toolchains and dependencies pre-installed (see [Container Packaging](../../docker/README.md)). Local Docker mode does not forward `CODEMENDER_SANDBOX_NETWORK_PROFILE`, and `cm-gitlab` rejects `CODEMENDER_SANDBOX_*` variables.
+`cm`'s inner sandbox defaults to `permissive-closed` (no network access for agent commands), and the base [runner.Dockerfile](../../docker/runner.Dockerfile) includes only Python, Node.js (`npm`, `yarn`, and `pnpm`), Java (Maven and Gradle), and Go (check the Dockerfile for pinned versions). Build a custom image `FROM` `runner.Dockerfile` with your extra toolchains and dependencies pre-installed (see [Container Packaging](../../docker/README.md)). Neither GitHub Actions backend (`codemender` Cloud Run nor `codemender-local` Docker) forwards `CODEMENDER_SANDBOX_NETWORK_PROFILE`, and `cm-gitlab` rejects `CODEMENDER_SANDBOX_*` variables.
 
 ### `@codemender verify` gave no reply or failed
 
@@ -244,51 +244,20 @@ Canonical log levels are `debug`, `info` (default), `warning`, and `error`.
 
 - **GitHub Actions:** Set `log_level: debug` in the `with:` block of `codemender` or `codemender-local` (passed as `CODEMENDER_LOG_LEVEL` to both `Pre-flight check` and `Run CodeMender`). Unset or empty values default to `info`. Invalid values fail fast in `Pre-flight check` with exit `1` and skip GCP authentication, scanning, and artifact uploads.
 - **GitLab CI:** Set `CODEMENDER_LOG_LEVEL` as a CI/CD variable (`debug`, `info`, `warning`, `error`, or legacy `critical`). `critical` is clamped to `error` on both host logging and `RunManifest.log_level` so `ERROR` diagnostics stay visible. Explicit empty or unknown values fail fast with exit `1`.
-- **Layer 1 and Layer 2 propagation and package-scoped `DEBUG`:** The configured level applies to Layer 1 host logging and propagates to orchestrated Layer 2 workers via `RunManifest.log_level`. At `debug`, only repository package loggers (`codemender`, `launcher`, `repohost`, and `artifactstore`) run at `DEBUG`, while the root logger stays at `INFO` so third-party libraries (`urllib3`, `google.auth`, `gcsfs`, `fsspec`, `aiohttp`) do not flood logs.
-- **Log format and `[task-id]` prefix:** Layer 1 host logs and rebuilt Layer 2 worker images emit `YYYY-MM-DDTHH:MM:SSZ [LEVEL] <module.logger> [<task-id>] <message>` (`[<task-id>]` appears during worker execution and is omitted outside task context; relayed `cm` stdout and stderr keep `cm`'s native format). Older `cm-worker` images still honor `RunManifest.log_level` (applying `DEBUG` to the root logger in the older timestamp format) until rebuilt from `docker/runner.Dockerfile`.
-- **`cm` CLI:** Verbosity stops at Layer 2; the runner passes no extra verbosity flags to `cm`.
+- **Host runner and worker propagation and package-scoped `DEBUG`:** The configured level applies to CI host runner logging and propagates to orchestrated worker containers via `RunManifest.log_level`. At `debug`, only repository package loggers (`codemender`, `launcher`, `repohost`, and `artifactstore`) run at `DEBUG`, while the root logger stays at `INFO` so third-party libraries (`urllib3`, `google.auth`, `gcsfs`, `fsspec`, `aiohttp`) do not flood logs.
+- **Log format and `[task-id]` prefix:** CI host runner logs and rebuilt worker container images emit `YYYY-MM-DDTHH:MM:SSZ [LEVEL] <module.logger> [<task-id>] <message>` (`[<task-id>]` appears during worker execution and is omitted outside task context; relayed `cm` stdout and stderr keep `cm`'s native format). Older `cm-worker` images still honor `RunManifest.log_level` (applying `DEBUG` to the root logger in the older timestamp format) until rebuilt from `docker/runner.Dockerfile`.
+- **`cm` CLI:** Verbosity stops at the worker container; `cm-runner` passes no extra verbosity flags to `cm`.
 
 ## Inspect Cloud Run Logs and GCS Files (Operators)
 
 > [!IMPORTANT]
 > **Save GCS logs before retrying the same commit.** GCS prefixes are keyed by `<pr>/<head-sha>` without a run ID, and Terraform disables bucket versioning. Re-running a job on the same commit overwrites `runner.log` and `receipt.json` in place.
 
-Keep these two Cloud Run behaviors in mind before reading `receipt.json`:
+**Required operator IAM roles:** `roles/storage.objectViewer` on the GCS transit bucket (Step 1), `roles/run.viewer` (Steps 2–3), and `roles/logging.viewer` (Step 4).
 
-- **Finding the execution name:** CI does not hold `roles/logging.viewer` and omits the Cloud Run execution ID at dispatch and on timeout (match those by job name, region, and UTC timestamp). On a non-zero container exit, CI logs `[WARNING] launcher.cloudrun.client [<task-id>] Cloud Run Job execution failed: 409 Task <execution>-task0 failed with exit code: <N> ...`. Drop the trailing `-task0` to get `<execution>`.
-- **Synthesized `receipt.json` and OOM kills:** If the container exits without writing `receipt.json`, the CI step logs `Worker exited with code 1 but receipt unreadable` and writes a synthesized fallback `receipt.json` (`exit_code: 1` with `Worker process terminated abnormally with exit code 1.`, or `124` on timeout) back into GCS. `gcloud storage cat .../receipt.json` will therefore return a file rather than a 404. Always read the real exit code `<N>` from the `409` warning or `executions describe`. If `<N>` is `137` (`SIGKILL` / OOM), confirm the terminal condition in `executions describe` and increase `runner_memory` in Terraform (default `8Gi`).
+Check GCS first for completed tasks (including when `cm-logs/` was truncated or omitted under bundle caps); that skips Cloud Run execution lookup altogether. Move to Steps 2–4 when `runner.log` is missing, a worker crashed or timed out, or CI logged `Worker exited with code 1 but receipt unreadable` or a `409` error.
 
-1. List recent executions:
-
-   ```bash
-   gcloud run jobs executions list \
-     --job=<job-name> \
-     --region=<region> \
-     --project=<project-id> \
-     --limit=10
-   ```
-
-2. Inspect an execution's status, exit code, and terminal condition (such as OOM or timeout):
-
-   ```bash
-   gcloud run jobs executions describe <execution-name> \
-     --region=<region> \
-     --project=<project-id>
-   ```
-
-3. Read the latest worker logs (newest-first so `--freshness` applies and `--limit` keeps the trailing failure lines; pipe to `tac` on Linux or `tail -r` on macOS to read in order, or replace `--freshness` with `timestamp>="..."` for older logs or `--order=asc`):
-
-   ```bash
-   gcloud logging read \
-     'resource.type="cloud_run_job" AND resource.labels.job_name="<job-name>" AND resource.labels.location="<region>" AND labels."run.googleapis.com/execution_name"="<execution-name>"' \
-     --project=<project-id> \
-     --freshness=2h \
-     --limit=200 \
-     --order=desc \
-     --format='value(timestamp,severity,textPayload)'
-   ```
-
-4. Read `scan-meta.json`, list task outputs, and inspect `receipt.json` and `runner.log` in GCS (within the bucket TTL, default 7 days):
+1. Read `scan-meta.json`, list task outputs, and inspect `receipt.json` and `runner.log` in GCS (within the bucket TTL, default 7 days):
 
    ```bash
    # GitHub <prefix>: <owner>/<repo>/prs/<pr-number>/<head-sha>
@@ -300,6 +269,41 @@ Keep these two Cloud Run behaviors in mind before reading `receipt.json`:
    gcloud storage cat 'gs://<bucket>/<prefix>/tasks/<task-id>/output/runner.log'
    ```
 
+   **Synthesized `receipt.json` caveat:** If a container exits without writing `receipt.json`, the CI step logs `Worker exited with code 1 but receipt unreadable` and writes a synthesized fallback `receipt.json` (`exit_code: 1` with `Worker process terminated abnormally with exit code 1.`, or `124` on timeout) back into GCS. `gcloud storage cat .../receipt.json` will therefore return a file rather than a 404. On missing-receipt crashes or `409` failures, continue to Steps 2–4 to check the real exit code and container logs.
+
+2. Find `<execution-name>` for a crash, OOM kill, timeout, or `FALLBACK LOG SPILL`:
+   - On a non-zero container exit, check CI logs for `[WARNING] launcher.cloudrun.client [<task-id>] Cloud Run Job execution failed: 409 Task <execution>-task0 failed with exit code: <N> ...` and drop the trailing `-task0`.
+   - Otherwise (CI does not hold `roles/logging.viewer` and omits the execution ID at dispatch and on timeout), list recent executions with their container override args and match by UTC start time, `--cache-uri`, and `--task-id <task-id>`:
+
+     ```bash
+     gcloud run jobs executions list \
+       --job=<job-name> \
+       --region=<region> \
+       --project=<project-id> \
+       --limit=10 \
+       --format='table(metadata.name,status.startTime,spec.template.spec.containers[0].args)'
+     ```
+
+3. Inspect the execution's container args (`--task-id`), exit code, and terminal condition (such as OOM or timeout). If the real exit code `<N>` is `137` (`SIGKILL` / OOM), confirm the terminal condition here and increase `runner_memory` in Terraform (default `8Gi`):
+
+   ```bash
+   gcloud run jobs executions describe <execution-name> \
+     --region=<region> \
+     --project=<project-id>
+   ```
+
+4. Read the latest worker logs in Cloud Logging (newest-first so `--freshness` applies and `--limit` keeps trailing failure lines; pipe to `tac` on Linux or `tail -r` on macOS to read in order, or replace `--freshness` with `timestamp>="..."` for older logs or `--order=asc`). Include `jsonPayload` alongside `textPayload` so structured platform or runtime log entries are not dropped (rebuilt worker lines also carry `[<task-id>]`):
+
+   ```bash
+   gcloud logging read \
+     'resource.type="cloud_run_job" AND resource.labels.job_name="<job-name>" AND resource.labels.location="<region>" AND labels."run.googleapis.com/execution_name"="<execution-name>"' \
+     --project=<project-id> \
+     --freshness=2h \
+     --limit=200 \
+     --order=desc \
+     --format='value(timestamp,severity,textPayload,jsonPayload)'
+   ```
+
 ## Known Diagnostic Limitations
 
 - **Raw `runner.log` embedded in failed `find-diff` CI logs:** up to 10,485,760 characters are printed twice, while GitHub annotations and commit statuses are truncated ([Scan failed or PR banner is truncated](#scan-failed-or-pr-banner-is-truncated)).
@@ -308,7 +312,7 @@ Keep these two Cloud Run behaviors in mind before reading `receipt.json`:
 - **Buffered `cm` output:** the worker buffers `cm` stdout and stderr until `cm` exits; an OOM kill or hard kill mid-run loses in-flight `cm` output even in Cloud Logging.
 - **Late `runner.log` attachment:** `cm-worker` attaches the `runner.log` file handler after workspace setup (manifest fetch, bundle download, `git clone`, and finding fetch), so early setup failures append only the caught exception summary line.
 - **Unclassified `fix` exit code `3`:** genuine "no fix" results and real failures look identical in CI logs and PR/MR tables, though both now export `tasks/fix-finding-NNN/runner.log` into `cm-logs/` ([Fix shows `No fix` or `Failed`](#fix-shows-no-fix-or-failed)).
-- **No `cm` CLI verbosity flags:** `CODEMENDER_LOG_LEVEL` configures Layer 1 host logs and Layer 2 workers via `RunManifest.log_level`, but stops at Layer 2 and passes no extra verbosity flags to `cm` ([Log Verbosity](#log-verbosity-codemender_log_level)).
+- **No `cm` CLI verbosity flags:** `CODEMENDER_LOG_LEVEL` configures CI host runner logs and worker containers via `RunManifest.log_level`, but stops at the worker container and passes no extra verbosity flags to `cm` ([Log Verbosity](#log-verbosity-codemender_log_level)).
 - **No GCS history across retries:** re-running on the same commit overwrites `runner.log` and `receipt.json` in place, and if a retry runs the same task ID and fails before overwriting its output, `cm-logs/` can export the prior attempt's output.
 
 ## Escalate an Issue
