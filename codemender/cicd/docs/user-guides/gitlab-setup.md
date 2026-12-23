@@ -140,7 +140,7 @@ include:
 ### How Scans Run and Gate Merges
 
 - **Triggers:** Scans run automatically on merge request pipelines (including Merged Results pipelines). CodeMender skips fork MRs for security; merge train pipelines are not supported.
-- **Merge gating:** `CODEMENDER_FAIL_ON_FINDINGS` defaults to `false`, so `codemender-scan` exits `0` when findings are reported. This pairs with GitLab's **All threads must be resolved** merge check (Free, Premium, and Ultimate) or GitLab Ultimate SARIF approval policies, while keeping pipelines green so reviewers can run verification and resolve dismissed threads. Teams that prefer strict pipeline failure on findings can set `CODEMENDER_FAIL_ON_FINDINGS` to `"true"` and enable **Pipelines must succeed**.
+- **Merge gating:** `CODEMENDER_FAIL_ON_FINDINGS` defaults to `false`, so `codemender-scan` exits `0` when findings are reported. This pairs with GitLab's **All threads must be resolved** merge check (Free, Premium, and Ultimate) or GitLab Ultimate SARIF approval policies, while keeping pipelines green so reviewers can run verification and resolve dismissed threads. Because CodeMender only opens MR discussion threads for findings with a posted fix, findings without a fix (`❌ No fix`, `⚠️ Failed`, or scans with `CODEMENDER_FIX_ENABLED="false"`) appear only in the sticky summary note, so they neither block merges under **All threads must be resolved** nor support `@codemender verify`. Teams that want unfixed findings to block merges should set `CODEMENDER_FAIL_ON_FINDINGS` to `"true"` and enable **Pipelines must succeed**.
 - **Self-managed and proxies:** The runner honors self-managed GitLab TLS certificates and standard `HTTPS_PROXY` and `NO_PROXY` proxy settings.
 
 ## Step 4: Customize Fixes, Telemetry, and Troubleshooting
@@ -183,12 +183,13 @@ Reviewers can re-check specific findings on the current merge request commit usi
 
 1. Reply `@codemender verify` on one or more bot finding threads in the merge request.
 2. Click **Play** (or **Retry**) on the manual `codemender-verify` job in the MR pipeline.
-3. Wait for the bot reply (`VERIFIED`, `DISMISSED`, `OPEN`, or `FAILED` with a pipeline job log link) on each thread. Once a finding is `DISMISSED`, CodeMender updates its `Fix` cell in the summary note to `🚫 Dismissed`, and you can manually resolve the thread.
+3. Wait for the bot reply (`VERIFIED`, `DISMISSED`, `OPEN`, `FAILED`, or `Verification cancelled` with a pipeline job log link) on each thread. Once a finding is `DISMISSED`, CodeMender updates its `Fix` cell in the summary note to `🚫 Dismissed`, and you can manually resolve the thread.
 
 Keep these rules in mind when running verification:
 
-- **Token and permissions:** `CODEMENDER_GITLAB_TOKEN` is required. GitLab's manual job permissions control who can run `codemender-verify`; bot-authored `@codemender verify` replies are ignored.
-- **Skipped and retried findings:** Fork merge requests are skipped. Findings that already have a completed `VERIFIED`, `DISMISSED`, or `OPEN` verdict are skipped silently. If verification posts a `FAILED` reply, the manual job finishes with a non-blocking warning in the pipeline view; post a new `@codemender verify` reply and re-run `codemender-verify` to try again. If a run crashes before posting a reply, clicking **Retry** retries it automatically.
+- **Token and permissions:** `CODEMENDER_GITLAB_TOKEN` is required. GitLab's manual job permissions control who can run `codemender-verify`; starting the job authorizes all queued non-bot finding threads currently on the MR, while bot-authored `@codemender verify` replies are ignored. Because `codemender-verify` sets `needs: []`, reviewers can still run it even when `codemender-scan` fails.
+- **Skipped and retried findings:** Fork merge requests are skipped, and runs from an older pipeline after a newer commit has landed exit `0` without starting Cloud Run and direct you to the latest pipeline. Findings that already have a completed `VERIFIED`, `DISMISSED`, or `OPEN` verdict are skipped silently. If verification posts a `FAILED` or `Verification cancelled` reply, the manual job finishes with a non-blocking warning in the pipeline view; post a new `@codemender verify` reply and re-run `codemender-verify` to try again. If a run crashes before posting a reply, clicking **Retry** retries it automatically.
+- **Batch timeout limit:** One `codemender-verify` job shares a 60-minute GitLab CI timeout while each verification sandbox can run up to 55 minutes. Queuing more than 4 slow findings at the default `CODEMENDER_MAX_WORKERS=4` can time out mid-batch and post `Verification cancelled` (or `FAILED`) replies on unfinished threads; raise `CODEMENDER_MAX_WORKERS` or run smaller batches.
 
 ### Telemetry
 

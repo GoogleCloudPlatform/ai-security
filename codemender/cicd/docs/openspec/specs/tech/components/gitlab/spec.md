@@ -48,7 +48,7 @@ GitLab has no `local` backend (`backend`, `runner_image`, and `registry_token` a
 | :--- | :--- | :--- | :--- |
 | `GCP_PROJECT_ID`, `GCP_WIF_PROVIDER`, `GCP_SERVICE_ACCOUNT`, `CODEMENDER_GCS_TRANSIT_BUCKET`, `CODEMENDER_CLOUD_RUN_JOB_NAME`, `CODEMENDER_GCP_REGION` | `gcp_project_id`, `gcp_workload_identity_provider`, `gcp_service_account`, `gcs_transit_bucket`, `cloud_run_job_name`, `cloud_run_region` | Yes (no defaults) | Cloud Run caller IAM and transit bucket match [Terraform REQ-0004](../terraform/spec.md#req-0004); `'global'` is invalid for region. |
 | `GCP_OIDC_TOKEN` | Ambient `ACTIONS_ID_TOKEN_REQUEST_*` | Required (`id_tokens:`) | Injected by `templates/codemender.yml` (REQ-0005, REQ-0008.2). |
-| `CODEMENDER_GITLAB_TOKEN` | `GITHUB_TOKEN` | Optional (`''`) | Reporter-role `api`-scoped token ([design Decision 4](design.md#decision-4)); scan and SARIF run without it, while MR notes are skipped and `verify` exits `1` if unset. |
+| `CODEMENDER_GITLAB_TOKEN` | `GITHUB_TOKEN` | Optional (`''`) | Reporter-role `api`-scoped token ([design Decision 4](design.md#decision-4)); scan and SARIF run without it, while MR notes are skipped and `verify` exits `1` on non-fork merge requests if unset. |
 | `CODEMENDER_LOG_LEVEL` | `log_level` | `'info'` | Passed to `cm-runner` via `manifest.json`. |
 | `CODEMENDER_FAIL_ON_FINDINGS` | `fail_on_findings` | `'false'` | `'false'` exits `0` for GitLab's "All threads must be resolved" check, `verify`, and SARIF ingestion; `'true'` exits `1` when findings remain ([REQ-0007](#req-0007)). |
 | `CODEMENDER_FIX_ENABLED`, `CODEMENDER_MAX_WORKERS` | `fix`, `max_parallel_fixes` | `'true'`, `'4'` | Controls parallel fixes and `verify` workers ([REQ-0008](#req-0008), [REQ-0009](#req-0009)). |
@@ -84,7 +84,7 @@ Implementing [Security and Trust Zones REQ-0004](../../systems/security-and-trus
 
 ### REQ-0006: Merged-Results Checkout, Bundle Hygiene & Custom CA {#req-0006}
 
-1. **Merged-results checkout, diff range & custom CA:** The source head MUST be `CI_MERGE_REQUEST_SOURCE_BRANCH_SHA` when set (else `CI_COMMIT_SHA`), and the base MUST be `CI_MERGE_REQUEST_DIFF_BASE_SHA` (falling back to the MR API `diff_refs.base_sha` when `CODEMENDER_GITLAB_TOKEN` or `CI_JOB_TOKEN` is set and exiting `1` if still unresolved, never `HEAD~1`). `cm-gitlab find` MUST reject fork MRs, verify common-ancestor commit history between `head` and `base` in the local clone (exiting `1` saying to raise `GIT_DEPTH` or set `0` if local history omits `head`, `base`, or a common ancestor), check out `head` with hooks disabled when GitLab Runner checked out a merged-results commit (`CI_COMMIT_SHA != head`) before building `shared/repo.bundle`, and honor `HTTPS_PROXY`/`NO_PROXY` and `CI_SERVER_TLS_CA_FILE` on GitLab API calls. `cm-gitlab verify` MUST likewise honor `HTTPS_PROXY`/`NO_PROXY` and `CI_SERVER_TLS_CA_FILE` on GitLab API calls and check out `head` with hooks disabled on merged-results commits before reusing or rebuilding `shared/repo.bundle`.
+1. **Merged-results checkout, diff range & custom CA:** The source head MUST be `CI_MERGE_REQUEST_SOURCE_BRANCH_SHA` when set (else `CI_COMMIT_SHA`), and the base MUST be `CI_MERGE_REQUEST_DIFF_BASE_SHA` (falling back to the MR API `diff_refs.base_sha` when `CODEMENDER_GITLAB_TOKEN` or `CI_JOB_TOKEN` is set and exiting `1` if still unresolved, never `HEAD~1`). `cm-gitlab find` MUST reject fork MRs, verify common-ancestor commit history between `head` and `base` in the local clone (exiting `1` saying to raise `GIT_DEPTH` or set `0` if local history omits `head`, `base`, or a common ancestor), check out `head` with hooks disabled when GitLab Runner checked out a merged-results commit (`CI_COMMIT_SHA != head`) before building `shared/repo.bundle`, and honor `HTTPS_PROXY`/`NO_PROXY` and `CI_SERVER_TLS_CA_FILE` on GitLab API calls. `cm-gitlab verify` MUST likewise honor `HTTPS_PROXY`/`NO_PROXY` and `CI_SERVER_TLS_CA_FILE` on GitLab API calls. Before reusing or rebuilding `shared/repo.bundle`, `cm-gitlab verify` MUST run the same local `head`, `base`, and common-ancestor check and detach `HEAD` at `head` with hooks disabled on merged-results commits.
 1. **Inherited snapshot & `git` hygiene:** Inheriting [Launcher REQ-0002](../launcher/spec.md#req-0002) and [RepoHost REQ-0001](../repohost/spec.md#req-0001) `shared/repo.bundle`, symlink, submodule, partial-clone, and scrubbed host `git` allowlist rules (never passing GitLab or OIDC tokens in any subprocess environment), `cm-gitlab` MUST exit `1` before uploading on symlinked or unparseable `.git` metadata, submodules, or partial clones.
 
 #### Scenario: Scanning a merged-results pipeline with git-bundle isolation
@@ -126,10 +126,11 @@ Extending [RepoHost REQ-0003–REQ-0004, REQ-0009](../repohost/spec.md#req-0009)
   - If GitLab rejects the diff position (`400`/`422`) or the line is outside the MR diff, the patch MUST be posted as a top-level MR discussion.
   - Bodies MUST stay within 1,000,000 characters with `/` and `@` neutralized outside code fences.
 - **Overlaps:** `cm-gitlab find` MUST post overlapping-line replies on affected MR discussions.
-- **Thread-Driven Manual `verify`:** Realizing [PR On-Demand Verify REQ-0001](../../../journeys/pr-on-demand-verify/spec.md#req-0001), [RepoHost REQ-0004](../repohost/spec.md#req-0004), [RepoHost REQ-0008](../repohost/spec.md#req-0008), and [RepoHost REQ-0010](../repohost/spec.md#req-0010):
+- **Thread-Driven Manual `verify`:** Realizing [PR On-Demand Verify REQ-0001](../../../journeys/pr-on-demand-verify/spec.md#req-0001), [RepoHost REQ-0004](../repohost/spec.md#req-0004), and [RepoHost REQ-0010](../repohost/spec.md#req-0010):
   - **Pre-Auth Validation and Authorization:**
-    - If `CODEMENDER_GITLAB_TOKEN` is unset, `cm-gitlab verify` MUST exit `1` naming that variable before exchanging Google Cloud credentials or starting Cloud Run.
-    - On fork merge requests, `cm-gitlab verify` MUST log a refusal and exit `0` before exchanging Google Cloud credentials or starting Cloud Run.
+    - On fork merge requests, `cm-gitlab verify` MUST log a refusal and exit `0` before validating secrets, exchanging Google Cloud credentials, or starting Cloud Run.
+    - On non-fork merge requests, if `CODEMENDER_GITLAB_TOKEN` is unset, `cm-gitlab verify` MUST exit `1` naming that variable before exchanging Google Cloud credentials or starting Cloud Run.
+    - If the merge request's current head commit has moved past the pipeline's source commit, `cm-gitlab verify` MUST log a notice pointing to the latest merge request pipeline and exit `0` before exchanging Google Cloud credentials or starting Cloud Run.
     - `cm-gitlab verify` MUST select only current bot finding threads with at least one non-bot `@codemender verify` reply outside code fences and inline code spans.
     - `cm-gitlab verify` MUST rely on GitLab's manual job permissions on non-fork merge requests for collaborator authorization and ignore bot-authored replies ([Security and Trust Zones REQ-0006](../../systems/security-and-trust-zones/spec.md#req-0006)).
     - If no eligible threads need verification, `cm-gitlab verify` MUST exit `0` without exchanging Google Cloud credentials or starting Cloud Run.
@@ -143,9 +144,9 @@ Extending [RepoHost REQ-0003–REQ-0004, REQ-0009](../repohost/spec.md#req-0009)
     - When the scan job or artifact is missing, expired, unreadable, or denied, `cm-gitlab verify` MUST fall back to 1-result SARIF reconstruction from trusted bot notes.
   - **Parallel Execution and Non-Blocking Verdicts:**
     - `cm-gitlab verify` MUST run selected findings in parallel bounded by `CODEMENDER_MAX_WORKERS` and stage verified SARIF outputs under `verified/` on a best-effort basis.
-    - `cm-gitlab verify` MUST post a `VERIFIED`, `DISMISSED`, `OPEN`, or `FAILED` reply with a pipeline job log link on each finding thread.
+    - `cm-gitlab verify` MUST post a `VERIFIED`, `DISMISSED`, `OPEN`, `FAILED`, or `Verification cancelled` (tagged `failed`) reply with a pipeline job log link on each finding thread.
     - When a finding is `DISMISSED`, `cm-gitlab verify` MUST update that finding's sticky summary `Fix` cell to `🚫 Dismissed`; other verdicts MUST leave the cell unchanged.
-    - On batch transit, cancellation, or job-level timeout failure during execution, `cm-gitlab verify` MUST post a `FAILED` reply on unfinished findings when cleanup runs and exit `1` without blocking the merge request ([REQ-0008](#req-0008)); pre-run setup failures MUST exit `1` without posting replies.
+    - During execution, batch transit failures MUST post a `FAILED` reply on unfinished findings, while cancellation or job-level timeouts MUST post `Verification cancelled` (tagged `failed`) when cleanup runs. Both cases MUST exit `1` without blocking the merge request ([REQ-0008](#req-0008)); pre-run setup failures MUST exit `1` without posting replies.
     - Verification MUST NOT alter pipeline exit-code gates or commit statuses, and MUST NOT auto-resolve merge request threads. Runs where every selected finding posts a `VERIFIED`, `DISMISSED`, or `OPEN` verdict MUST exit `0`, while individual worker, hydration, or reply-posting failures MUST exit `1`.
 
 #### Scenario: Falling back from a rejected suggestion and marking `🚫 Dismissed`
@@ -160,8 +161,8 @@ Extending [RepoHost REQ-0003–REQ-0004, REQ-0009](../repohost/spec.md#req-0009)
 - **WHEN** a developer runs the manual verification job
 - **THEN** the bot reply MUST be ignored, Google Cloud credentials MUST NOT be exchanged, and the job MUST exit `0`.
 
-#### Scenario: Authorized reply reconstructs expired SARIF, posts verdict, and exits 0
+#### Scenario: Manual run reconstructs expired SARIF, posts verdict, and exits 0
 
-- **GIVEN** a merge request with two bot findings where a `Developer` replied `@codemender verify` only on finding 1 and the scan artifacts have expired
-- **WHEN** the manual verification job runs and Cloud Run returns `DISMISSED` for finding 1
+- **GIVEN** a non-fork merge request with two bot findings where a non-bot user replied `@codemender verify` only on finding 1 and the scan artifacts have expired
+- **WHEN** a `Developer` runs the manual verification job and Cloud Run returns `DISMISSED` for finding 1
 - **THEN** verification MUST reconstruct finding 1's SARIF from bot notes, verify only finding 1, post the `DISMISSED` reply, mark finding 1 `🚫 Dismissed` in the sticky summary, and exit `0`.

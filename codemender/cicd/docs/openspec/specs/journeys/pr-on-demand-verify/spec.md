@@ -39,13 +39,15 @@ Request or a GitLab Merge Request. The primary personas are:
 2. **Collaborator and Fork Authorization Gate**: Only users with repository
    collaborator or write permissions acting on trusted (non-fork) pull requests
    in reference to a CodeMender finding thread MAY trigger on-demand
-   verification.
-3. Ordinary review comments without the verification trigger, requests from
-   unauthorized external users, comments authored by automated bots, replies to
-   human comments unrelated to a reported finding, and requests on
-   cross-repository fork pull requests MUST be ignored and rejected during fast
-   pre-flight validation before provisioning verification compute, pulling
-   sandbox images, or minting cloud credentials.
+   verification. On hosts that run verification through a manual CI job instead
+   of comment webhooks, the authorized collaborator who starts the job
+   authorizes all queued non-bot finding requests.
+3. Ordinary review comments without a verification command, verification
+   triggers from unauthorized external users, comments authored by automated
+   bots, replies to human comments unrelated to a reported finding, and
+   requests on cross-repository fork pull requests MUST be ignored and rejected
+   during fast pre-flight validation before provisioning verification compute,
+   pulling sandbox images, or minting cloud credentials.
 
 #### Scenario: Authorized collaborator triggers verification on a finding thread
 
@@ -58,8 +60,8 @@ Request or a GitLab Merge Request. The primary personas are:
 
 #### Scenario: Unauthorized user or untrusted fork pull request is rejected before heavy compute
 
-- **GIVEN** an external contributor without collaborator permissions requests
-  verification on a pull request, OR any user requests verification on a
+- **GIVEN** an external contributor without collaborator permissions attempts to trigger verification
+  on a pull request, OR any user requests verification on a
   cross-repository fork pull request
 - **WHEN** the system evaluates the verification trigger event
 - **THEN** it MUST reject the request during pre-flight validation without
