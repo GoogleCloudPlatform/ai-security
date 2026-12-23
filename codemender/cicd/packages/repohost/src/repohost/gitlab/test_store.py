@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import unittest
@@ -41,8 +42,22 @@ from codemender.sarif import SarifDocument
 from repohost import test_workflow_helpers as helpers
 from repohost.gitlab import GitLabArtifactStore
 from repohost.gitlab import test_gitlab_helpers as gitlab_helpers
+from repohost.gitlab.repo_host import GITLAB_API_URL
 
 _RouteTarget: TypeAlias = Callable[[], requests.Response] | BaseException
+
+
+class _TrackingBytesStream(io.BytesIO):
+  """`BytesIO` stream tracking total bytes read via `read()`."""
+
+  def __init__(self, payload: bytes) -> None:
+    super().__init__(payload)
+    self.bytes_read = 0
+
+  def read(self, size: int | None = -1) -> bytes:
+    chunk = super().read(size)
+    self.bytes_read += len(chunk)
+    return chunk
 
 
 def _response_factory(
@@ -50,6 +65,7 @@ def _response_factory(
     status_code: int = 200,
     json_payload: Any = None,
     body_bytes: bytes | None = None,
+    raw_stream: io.BytesIO | None = None,
     headers: Mapping[str, str] | None = None,
 ) -> Callable[[], requests.Response]:
   """Builds a factory producing a fresh `requests.Response` per request."""
@@ -59,13 +75,14 @@ def _response_factory(
     response.status_code = status_code
     if headers:
       response.headers.update(headers)
-    if body_bytes is not None:
-      response._content = body_bytes
+    if raw_stream is not None:
+      response.raw = raw_stream
+    elif body_bytes is not None:
+      response.raw = io.BytesIO(body_bytes)
     elif json_payload is not None:
-      response._content = json.dumps(json_payload).encode("utf-8")
+      response.raw = io.BytesIO(json.dumps(json_payload).encode("utf-8"))
     else:
-      response._content = b""
-    response._content_consumed = True
+      response.raw = io.BytesIO(b"")
     return response
 
   return _build
@@ -122,6 +139,8 @@ class TestGitLabArtifactStore(gitlab_helpers.IsolatedEnvironTestCase):
       *,
       env_overrides: Mapping[str, str] | None = None,
       default_scan_job: bool = True,
+      gitlab_token: str | None = None,
+      session: requests.Session | None = None,
   ) -> Iterator[tuple[GitLabArtifactStore, _FakeHttpTransport]]:
     all_routes = list(routes)
     if default_scan_job and not any(
@@ -139,7 +158,95 @@ class TestGitLabArtifactStore(gitlab_helpers.IsolatedEnvironTestCase):
     transport = _FakeHttpTransport(all_routes)
     env = self._base_env(**(env_overrides or {}))
     with mock.patch.object(HTTPAdapter, "send", side_effect=transport.send):
-      yield GitLabArtifactStore(env=env), transport
+      yield (
+          GitLabArtifactStore(
+              gitlab_token=gitlab_token, env=env, session=session
+          ),
+          transport,
+      )
+
+  def test_constructor_defaults_and_api_url_normalization(self) -> None:
+    sarif_bytes = json.dumps(
+        helpers.single_finding_sarif("fp-1", "app.py")
+    ).encode("utf-8")
+
+    # Explicit gitlab_token overrides env, and env=None reads os.environ.
+    os.environ.update(
+        self._base_env(CODEMENDER_GITLAB_TOKEN="env-token-unused")
+    )
+    transport = _FakeHttpTransport([
+        (
+            "/pipelines/",
+            _response_factory(
+                json_payload=[{"id": 9, "name": "codemender-scan"}]
+            ),
+        ),
+        (
+            "/jobs/9/artifacts/report.sarif",
+            _response_factory(body_bytes=sarif_bytes),
+        ),
+    ])
+    with mock.patch.object(HTTPAdapter, "send", side_effect=transport.send):
+      store = GitLabArtifactStore(gitlab_token="explicit-token")
+      self.assertIsNotNone(store.get_finding_sarif("fp-1"))
+    _, first_headers, _ = transport.requests[0]
+    self.assertEqual(first_headers.get("PRIVATE-TOKEN"), "explicit-token")
+
+    # Whitespace-only or "/" CI_API_V4_URL falls back to GITLAB_API_URL.
+    for raw_url in ("   ", "/", "  /  "):
+      with self.subTest(raw_api_url=raw_url):
+        with self._patched_store(
+            [(
+                "/jobs/9/artifacts/report.sarif",
+                _response_factory(body_bytes=sarif_bytes),
+            )],
+            env_overrides={"CI_API_V4_URL": raw_url},
+        ) as (fallback_store, fallback_transport):
+          self.assertIsNotNone(fallback_store.get_finding_sarif("fp-1"))
+        first_url, _, _ = fallback_transport.requests[0]
+        self.assertTrue(first_url.startswith(f"{GITLAB_API_URL}/"))
+
+  def test_session_lifecycle_injected_vs_internal(self) -> None:
+    sarif_bytes = json.dumps(
+        helpers.single_finding_sarif("fp-1", "app.py")
+    ).encode("utf-8")
+    transport = _FakeHttpTransport([
+        (
+            "/pipelines/",
+            _response_factory(
+                json_payload=[{"id": 9, "name": "codemender-scan"}]
+            ),
+        ),
+        (
+            "/jobs/9/artifacts/report.sarif",
+            _response_factory(body_bytes=sarif_bytes),
+        ),
+    ])
+    injected_session = requests.Session()
+    try:
+      with (
+          mock.patch.object(HTTPAdapter, "send", side_effect=transport.send),
+          mock.patch.object(
+              injected_session, "close", wraps=injected_session.close
+          ) as mock_close,
+      ):
+        store = GitLabArtifactStore(
+            env=self._base_env(), session=injected_session
+        )
+        self.assertIsNotNone(store.get_finding_sarif("fp-1"))
+        mock_close.assert_not_called()
+    finally:
+      injected_session.close()
+
+    with (
+        mock.patch.object(HTTPAdapter, "send", side_effect=transport.send),
+        mock.patch.object(
+            requests.Session, "close", autospec=True
+        ) as mock_session_close,
+    ):
+      owned_store = GitLabArtifactStore(env=self._base_env())
+      self.assertIsNotNone(owned_store.get_finding_sarif("fp-1"))
+      mock_session_close.assert_called_once()
 
   def test_happy_path_selects_latest_scan_job_caches_batch_and_separates_headers(
       self,
@@ -152,7 +259,7 @@ class TestGitLabArtifactStore(gitlab_helpers.IsolatedEnvironTestCase):
     ).encode("utf-8")
     routes = [
         (
-            "/pipelines/9901/jobs?per_page=100",
+            "/pipelines/9901/jobs?per_page=100&include_retried=true",
             _response_factory(
                 json_payload=[
                     {"id": 100, "name": "lint", "status": "success"},
@@ -216,8 +323,9 @@ class TestGitLabArtifactStore(gitlab_helpers.IsolatedEnvironTestCase):
         ["fp-beta"],
     )
     self.assertEqual(len(transport.requests), 3)
-    _, jobs_headers, jobs_kwargs = transport.requests[0]
+    jobs_url, jobs_headers, jobs_kwargs = transport.requests[0]
     _, artifact_headers, artifact_kwargs = transport.requests[2]
+    self.assertIn("include_retried=true", jobs_url)
     self.assertEqual(
         jobs_headers.get("PRIVATE-TOKEN"),
         gitlab_helpers.SAMPLE_GITLAB_TOKEN,
@@ -229,93 +337,197 @@ class TestGitLabArtifactStore(gitlab_helpers.IsolatedEnvironTestCase):
     self.assertNotIn("PRIVATE-TOKEN", artifact_headers)
     self.assertEqual(jobs_kwargs.get("verify"), "/etc/ssl/gitlab-ca.pem")
     self.assertEqual(artifact_kwargs.get("verify"), "/etc/ssl/gitlab-ca.pem")
+    self.assertTrue(artifact_kwargs.get("stream"))
 
-  def test_redirects_preserve_same_origin_strip_cross_origin_and_limit_hops(
+  def test_falls_back_to_older_completed_scan_job_when_newer_retry_has_no_sarif(
+      self,
+  ) -> None:
+    sarif_bytes = json.dumps(
+        helpers.single_finding_sarif("fp-1", "app.py")
+    ).encode("utf-8")
+    routes = [
+        (
+            "/pipelines/9901/jobs?per_page=100&include_retried=true",
+            _response_factory(
+                json_payload=[
+                    {"id": True, "name": "codemender-scan"},
+                    {"id": 101, "name": "codemender-scan", "status": "success"},
+                    {"id": 205, "name": "codemender-scan", "status": "running"},
+                ]
+            ),
+        ),
+        (
+            "/jobs/205/artifacts/report.sarif",
+            _response_factory(status_code=404),
+        ),
+        (
+            "/jobs/101/artifacts/report.sarif",
+            _response_factory(body_bytes=sarif_bytes),
+        ),
+    ]
+    with self._patched_store(routes, default_scan_job=False) as (
+        store,
+        transport,
+    ):
+      result = store.get_finding_sarif("fp-1")
+
+    self.assertIsNotNone(result)
+    self.assertEqual(
+        [url for url, _, _ in transport.requests],
+        [
+            (
+                "https://gitlab.example.com/api/v4/projects/4242"
+                "/pipelines/9901/jobs?per_page=100&include_retried=true"
+            ),
+            (
+                "https://gitlab.example.com/api/v4/projects/4242"
+                "/jobs/205/artifacts/report.sarif"
+            ),
+            (
+                "https://gitlab.example.com/api/v4/projects/4242"
+                "/jobs/101/artifacts/report.sarif"
+            ),
+        ],
+    )
+
+  def test_same_then_cross_origin_redirect_drops_job_token_and_custom_ca(
       self,
   ) -> None:
     sarif_bytes = json.dumps(
         helpers.single_finding_sarif("fp-1", "app.py")
     ).encode("utf-8")
 
-    with self._patched_store([
-        (
-            "/jobs/9/artifacts/report.sarif",
-            _response_factory(
-                status_code=302,
-                headers={"Location": "/api/v4/redirect-same"},
+    with self._patched_store(
+        [
+            (
+                "/jobs/9/artifacts/report.sarif",
+                _response_factory(
+                    status_code=302,
+                    headers={"Location": "/api/v4/redirect-same"},
+                ),
             ),
-        ),
-        (
-            "/api/v4/redirect-same",
-            _response_factory(
-                status_code=302,
-                headers={
-                    "Location": (
-                        "https://storage.googleapis.com/bucket/"
-                        "report.sarif?sig=1"
-                    )
-                },
+            (
+                "/api/v4/redirect-same",
+                _response_factory(
+                    status_code=302,
+                    headers={
+                        "Location": (
+                            "https://storage.googleapis.com/bucket/"
+                            "report.sarif?sig=1"
+                        )
+                    },
+                ),
             ),
-        ),
-        (
-            "https://storage.googleapis.com/",
-            _response_factory(body_bytes=sarif_bytes),
-        ),
-    ]) as (cross_store, cross_transport):
-      self.assertIsNotNone(cross_store.get_finding_sarif("fp-1"))
+            (
+                "https://storage.googleapis.com/",
+                _response_factory(body_bytes=sarif_bytes),
+            ),
+        ],
+        env_overrides={"CI_SERVER_TLS_CA_FILE": "/etc/ssl/gitlab-ca.pem"},
+    ) as (store, transport):
+      self.assertIsNotNone(store.get_finding_sarif("fp-1"))
 
-    self.assertEqual(len(cross_transport.requests), 4)
-    _, same_origin_headers, _ = cross_transport.requests[2]
-    _, cross_origin_headers, _ = cross_transport.requests[3]
+    self.assertEqual(len(transport.requests), 4)
+    _, same_headers, same_kwargs = transport.requests[2]
+    _, cross_headers, cross_kwargs = transport.requests[3]
     self.assertEqual(
-        same_origin_headers.get("JOB-TOKEN"),
+        same_headers.get("JOB-TOKEN"),
         gitlab_helpers.SAMPLE_JOB_TOKEN,
     )
-    self.assertNotIn("JOB-TOKEN", cross_origin_headers)
-    self.assertNotIn("PRIVATE-TOKEN", cross_origin_headers)
+    self.assertEqual(same_kwargs.get("verify"), "/etc/ssl/gitlab-ca.pem")
+    self.assertNotIn("JOB-TOKEN", cross_headers)
+    self.assertNotIn("PRIVATE-TOKEN", cross_headers)
+    self.assertIs(cross_kwargs.get("verify"), True)
 
-    # An off-origin redirect bouncing back to GitLab never regains JOB-TOKEN.
-    with self._patched_store([
-        (
-            "/jobs/9/artifacts/report.sarif",
-            _response_factory(
-                status_code=302,
-                headers={"Location": "https://storage.googleapis.com/hop1"},
+  def test_redirect_bounce_back_and_scheme_downgrade_keep_credentials_stripped(
+      self,
+  ) -> None:
+    sarif_bytes = json.dumps(
+        helpers.single_finding_sarif("fp-1", "app.py")
+    ).encode("utf-8")
+
+    with self._patched_store(
+        [
+            (
+                "/jobs/9/artifacts/report.sarif",
+                _response_factory(
+                    status_code=302,
+                    headers={"Location": "https://storage.googleapis.com/hop1"},
+                ),
             ),
-        ),
-        (
-            "https://storage.googleapis.com/hop1",
-            _response_factory(
-                status_code=302,
-                headers={"Location": "https://gitlab.example.com/api/v4/bounce"},
+            (
+                "https://storage.googleapis.com/hop1",
+                _response_factory(
+                    status_code=302,
+                    headers={
+                        "Location": "https://gitlab.example.com/api/v4/bounce"
+                    },
+                ),
             ),
-        ),
-        ("/api/v4/bounce", _response_factory(body_bytes=sarif_bytes)),
-    ]) as (bounce_store, bounce_transport):
+            ("/api/v4/bounce", _response_factory(body_bytes=sarif_bytes)),
+        ],
+        env_overrides={"CI_SERVER_TLS_CA_FILE": "/etc/ssl/gitlab-ca.pem"},
+    ) as (bounce_store, bounce_transport):
       self.assertIsNotNone(bounce_store.get_finding_sarif("fp-1"))
 
-    _, bounce_headers, _ = bounce_transport.requests[3]
+    _, bounce_headers, bounce_kwargs = bounce_transport.requests[3]
     self.assertNotIn("JOB-TOKEN", bounce_headers)
+    self.assertIs(bounce_kwargs.get("verify"), True)
 
-    # HTTPS-to-HTTP redirect on the same host also strips JOB-TOKEN.
-    with self._patched_store([
-        (
-            "/jobs/9/artifacts/report.sarif",
-            _response_factory(
-                status_code=302,
-                headers={
-                    "Location": "http://gitlab.example.com/api/v4/downgraded"
-                },
+    with self._patched_store(
+        [
+            (
+                "/jobs/9/artifacts/report.sarif",
+                _response_factory(
+                    status_code=302,
+                    headers={
+                        "Location": (
+                            "http://gitlab.example.com/api/v4/downgraded"
+                        )
+                    },
+                ),
             ),
-        ),
-        ("/api/v4/downgraded", _response_factory(body_bytes=sarif_bytes)),
-    ]) as (downgrade_store, downgrade_transport):
+            ("/api/v4/downgraded", _response_factory(body_bytes=sarif_bytes)),
+        ],
+        env_overrides={"CI_SERVER_TLS_CA_FILE": "/etc/ssl/gitlab-ca.pem"},
+    ) as (downgrade_store, downgrade_transport):
       self.assertIsNotNone(downgrade_store.get_finding_sarif("fp-1"))
 
-    _, downgraded_headers, _ = downgrade_transport.requests[2]
+    _, downgraded_headers, downgraded_kwargs = downgrade_transport.requests[2]
     self.assertNotIn("JOB-TOKEN", downgraded_headers)
+    self.assertIs(downgraded_kwargs.get("verify"), True)
 
-    # Redirect loops stop via requests.TooManyRedirects and scrub secrets.
+  def test_backslash_authority_redirect_drops_credentials(self) -> None:
+    sarif_bytes = json.dumps(
+        helpers.single_finding_sarif("fp-1", "app.py")
+    ).encode("utf-8")
+    with self._patched_store(
+        [
+            (
+                "/jobs/9/artifacts/report.sarif",
+                _response_factory(
+                    status_code=302,
+                    headers={
+                        "Location": (
+                            r"https://evil.com\@gitlab.example.com/steal"
+                        )
+                    },
+                ),
+            ),
+            ("https://evil.com/", _response_factory(body_bytes=sarif_bytes)),
+        ],
+        env_overrides={"CI_SERVER_TLS_CA_FILE": "/etc/ssl/gitlab-ca.pem"},
+    ) as (store, transport):
+      self.assertIsNotNone(store.get_finding_sarif("fp-1"))
+
+    self.assertEqual(len(transport.requests), 3)
+    _, redirect_headers, redirect_kwargs = transport.requests[2]
+    self.assertNotIn("JOB-TOKEN", redirect_headers)
+    self.assertIs(redirect_kwargs.get("verify"), True)
+
+  def test_redirect_loop_and_invalid_redirect_raise_scrubbed_errors(
+      self,
+  ) -> None:
     loop_response = _response_factory(
         status_code=302,
         headers={
@@ -333,13 +545,26 @@ class TestGitLabArtifactStore(gitlab_helpers.IsolatedEnvironTestCase):
         self.assertRaises(ArtifactStoreError) as loop_error,
     ):
       loop_store.get_finding_sarif("fp-1")
+    self.assertIn("Exceeded", str(loop_error.exception))
     self.assertNotIn(
         gitlab_helpers.SAMPLE_JOB_TOKEN, str(loop_error.exception)
     )
 
-  def test_missing_env_and_graceful_none_fallbacks_cache_single_load(
-      self,
-  ) -> None:
+    for bad_label, headers in (
+        ("missing_location", {}),
+        ("unsupported_scheme", {"Location": "file:///etc/passwd"}),
+    ):
+      with (
+          self.subTest(bad_redirect=bad_label),
+          self._patched_store([(
+              "/jobs/9/artifacts/report.sarif",
+              _response_factory(status_code=302, headers=headers),
+          )]) as (bad_store, _),
+          self.assertRaises(ArtifactStoreError),
+      ):
+        bad_store.get_finding_sarif("fp-1")
+
+  def test_missing_env_skips_requests_and_caches_none(self) -> None:
     for missing_key in (
         "CI_PROJECT_ID",
         "CI_PIPELINE_ID",
@@ -360,6 +585,9 @@ class TestGitLabArtifactStore(gitlab_helpers.IsolatedEnvironTestCase):
           self.assertIsNone(store.get_finding_sarif("fp-2"))
         self.assertEqual(len(transport.requests), 0)
 
+  def test_missing_or_corrupt_artifact_fallbacks_cache_single_load(
+      self,
+  ) -> None:
     fallback_routes: list[tuple[str, list[tuple[str, _RouteTarget]]]] = [
         (
             "no_scan_job",
@@ -369,11 +597,14 @@ class TestGitLabArtifactStore(gitlab_helpers.IsolatedEnvironTestCase):
             )],
         ),
         (
-            "non_integer_job_id",
+            "non_integer_and_boolean_job_id",
             [(
                 "/pipelines/",
                 _response_factory(
-                    json_payload=[{"id": "bad", "name": "codemender-scan"}]
+                    json_payload=[
+                        {"id": "bad", "name": "codemender-scan"},
+                        {"id": True, "name": "codemender-scan"},
+                    ]
                 ),
             )],
         ),
@@ -406,19 +637,25 @@ class TestGitLabArtifactStore(gitlab_helpers.IsolatedEnvironTestCase):
         self.assertIsNone(store.get_finding_sarif("fp-2"))
         self.assertEqual(len(transport.requests), calls_after_first)
 
-    oversized_bytes = b"x" * (20 * 1024 * 1024 + 1)
+  def test_oversized_artifact_aborts_streaming_before_reading_full_body(
+      self,
+  ) -> None:
+    total_bytes = 25 * 1024 * 1024
+    stream = _TrackingBytesStream(b"x" * total_bytes)
     with (
-        self._patched_store(
-            [("/artifacts/", _response_factory(body_bytes=oversized_bytes))]
-        ) as (oversized_store, _),
+        self._patched_store([(
+            "/artifacts/",
+            _response_factory(raw_stream=stream),
+        )]) as (oversized_store, _),
         self.assertLogs(
             "codemender-gitlab-artifactstore", level="WARNING"
         ) as logs,
     ):
       self.assertIsNone(oversized_store.get_finding_sarif("fp-1"))
     self.assertTrue(any("larger than" in line for line in logs.output))
+    self.assertLess(stream.bytes_read, total_bytes)
 
-  def test_error_mapping_and_secret_scrubbing(self) -> None:
+  def test_jobs_error_mapping_and_secret_scrubbing(self) -> None:
     jobs_error_cases: tuple[
         tuple[str, _RouteTarget, type[Exception], bool], ...
     ] = (
@@ -461,11 +698,12 @@ class TestGitLabArtifactStore(gitlab_helpers.IsolatedEnvironTestCase):
       ):
         store.get_finding_sarif("fp-1")
       if checks_scrub:
-          self.assertNotIn(
-              gitlab_helpers.SAMPLE_GITLAB_TOKEN, str(error_context.exception)
-          )
-          self.assertIn("[REDACTED]", str(error_context.exception))
+        self.assertNotIn(
+            gitlab_helpers.SAMPLE_GITLAB_TOKEN, str(error_context.exception)
+        )
+        self.assertIn("[REDACTED]", str(error_context.exception))
 
+  def test_artifact_error_mapping_and_presigned_url_scrubbing(self) -> None:
     artifact_error_cases: tuple[
         tuple[str, _RouteTarget, type[Exception], bool], ...
     ] = (
@@ -561,6 +799,37 @@ class TestGitLabArtifactStore(gitlab_helpers.IsolatedEnvironTestCase):
     self.assertNotIn("TOPSECRET_SIG_98765", str(presigned_error.exception))
     self.assertNotIn("X-Goog-Signature", str(presigned_error.exception))
     self.assertIn("?[REDACTED]", str(presigned_error.exception))
+
+    # Non-redirect 3xx (such as 304 Not Modified) fails as an unexpected HTTP
+    # status instead of entering the redirect Location check.
+    with (
+        self._patched_store([
+            ("/artifacts/", _response_factory(status_code=304)),
+        ]) as (not_modified_store, _),
+        self.assertRaises(ArtifactStoreError) as not_modified_error,
+    ):
+      not_modified_store.get_finding_sarif("fp-1")
+    self.assertIn("304", str(not_modified_error.exception))
+    self.assertNotIn("Location", str(not_modified_error.exception))
+
+    # Non-2xx HTTP error responses scrub presigned query strings from the body.
+    with (
+        self._patched_store([(
+            "/artifacts/",
+            _response_factory(
+                status_code=500,
+                body_bytes=(
+                    b"https://storage.googleapis.com/bucket/report.sarif"
+                    b"?X-Goog-Signature=BODY_SECRET_67890&X-Goog-Expires=600"
+                ),
+            ),
+        )]) as (scrubbed_error_store, _),
+        self.assertRaises(ArtifactStoreError) as scrubbed_error,
+    ):
+      scrubbed_error_store.get_finding_sarif("fp-1")
+    self.assertNotIn("BODY_SECRET_67890", str(scrubbed_error.exception))
+    self.assertNotIn("X-Goog-Signature", str(scrubbed_error.exception))
+    self.assertIn("?[REDACTED]", str(scrubbed_error.exception))
 
 
 if __name__ == "__main__":

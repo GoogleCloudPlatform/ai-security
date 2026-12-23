@@ -34,6 +34,7 @@ from repohost.rest import (
     get_pages,
     parse_json,
     parse_utc_timestamp,
+    same_origin,
 )
 
 
@@ -142,6 +143,14 @@ class TestRepoHostRest(unittest.TestCase):
         "http://gitlab.example.com/api/v4/projects/12345/notes?page=2",
         "https://gitlab.example.com:8443/api/v4/projects/12345/notes?page=2",
         "https://gitlab.example.com:badport/api/v4/projects/12345/notes?page=2",
+        (
+            "https://evil.com\\@gitlab.example.com"
+            "/api/v4/projects/12345/notes?page=2"
+        ),
+        (
+            "https://user:pass@gitlab.example.com"
+            "/api/v4/projects/12345/notes?page=2"
+        ),
         "/api/v4/projects/12345/notes?page=2",
     ]
     for bad_url in cross_origin_urls:
@@ -369,6 +378,44 @@ class TestRepoHostRest(unittest.TestCase):
           )
         self.assertIs(type(error_context.exception), expected_error)
         self.assertEqual(error_context.exception.status_code, status_code)
+
+  def test_same_origin_matches_normalized_http_urls_and_fails_closed(self):
+    self.assertTrue(
+        same_origin(
+            "https://gitlab.example.com/api/v4",
+            "HTTPS://GitLab.Example.COM:443/other/path?x=1",
+        )
+    )
+    self.assertTrue(
+        same_origin(
+            "http://gitlab.example.com:80/a",
+            "http://gitlab.example.com/b",
+        )
+    )
+    for first_url, second_url in (
+        ("", ""),
+        ("/a", "/b"),
+        ("file:///a", "file:///b"),
+        ("https:///a", "https:///b"),
+        ("https://host:99999/a", "https://host:88888/b"),
+        ("https://gitlab.example.com/a", "http://gitlab.example.com/a"),
+        ("https://gitlab.example.com/a", "https://gitlab.example.com:8443/a"),
+        ("https://gitlab.example.com/a", "https://other.example.com/a"),
+        (
+            "https://gitlab.example.com/a",
+            "https://evil.com\\@gitlab.example.com/steal",
+        ),
+        (
+            "https://gitlab.example.com/a",
+            "https://user:pass@gitlab.example.com/a",
+        ),
+        (
+            "https://evil.com\\@gitlab.example.com/a",
+            "https://evil.com\\@gitlab.example.com/b",
+        ),
+    ):
+      with self.subTest(first_url=first_url, second_url=second_url):
+        self.assertFalse(same_origin(first_url, second_url))
 
 
 if __name__ == "__main__":
