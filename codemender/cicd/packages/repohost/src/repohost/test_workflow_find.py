@@ -429,18 +429,6 @@ class TestWorkflowFindLifecycleAndReconciliation(WorkflowCaseBase):
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0009
   def test_clean_no_fix_vs_failed_classification(self) -> None:
-    telemetry_failed_receipt = types.SimpleNamespace(
-        status="FAILURE",
-        exit_code=3,
-        error=None,
-        error_code="CM_TIMEOUT",
-    )
-    telemetry_clean_receipt = types.SimpleNamespace(
-        status="FAILURE",
-        exit_code=3,
-        error=None,
-        error_code=None,
-    )
     cases = [
         (
             "old_worker_exit_code_3_clean",
@@ -478,18 +466,11 @@ class TestWorkflowFindLifecycleAndReconciliation(WorkflowCaseBase):
             CELL_FAILED,
         ),
         (
-            "telemetry_exit_code_3_error_code_set",
-            telemetry_failed_receipt,
+            "non_fix_command_exit_code_3",
+            make_receipt("FAILURE", 3, None, command="verify"),
             "",
             "",
             CELL_FAILED,
-        ),
-        (
-            "telemetry_exit_code_3_error_code_none",
-            telemetry_clean_receipt,
-            "",
-            "",
-            CELL_NO_FIX,
         ),
         (
             "success_empty_patch_msg",
@@ -856,15 +837,13 @@ class TestWorkflowFindDeliveryOverlapAndGates(WorkflowCaseBase):
             "launcher-error-generic",
             LauncherError("Docker daemon died\n::error::bad"),
             "CodeMender: Scan execution failed (see CI logs)",
-            "Docker daemon died : :error: :bad",
+            "Docker daemon died\n::error::bad",
         ),
         (
             "launcher-error-timeout",
-            LauncherError(
-                "find-diff failed: raw detail", error_source="timeout"
-            ),
+            LauncherError("timeout: find-diff failed: raw detail"),
             "CodeMender: Scan timed out (see CI logs)",
-            "find-diff failed: raw detail",
+            "timeout: find-diff failed: raw detail",
         ),
         (
             "launcher-error-cm-prefix",
@@ -874,9 +853,9 @@ class TestWorkflowFindDeliveryOverlapAndGates(WorkflowCaseBase):
         ),
         (
             "launcher-error-transit",
-            LauncherError("GCS 503", error_source="transit"),
+            LauncherError("transit: GCS 503"),
             "CodeMender: Scan failed during artifact transit (see CI logs)",
-            "GCS 503",
+            "transit: GCS 503",
         ),
         (
             "launcher-error-runner",
@@ -902,22 +881,19 @@ class TestWorkflowFindDeliveryOverlapAndGates(WorkflowCaseBase):
         )
         self.assertEqual(host.latest_security_gate.description, expected_desc)
         self.assertIn(expected_outcome_fragment, outcome.error or "")
-        self.assertNotIn("\n", outcome.error or "")
         self.launcher.stop.assert_called_once()
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
-  def test_abort_fixes_timeout_renders_templated_summary_idempotently(
+  def test_abort_fixes_timeout_renders_templated_summary(
       self,
   ) -> None:
     sarif = make_sarif([
         {"path": "src/app.py", "line": 10, "fingerprint": "fp_abort"}
     ])
     self.launcher.find.return_value = make_find_outcome(sarif, ("finding-001",))
-    err = LauncherError(
-        "raw\ntraceback\n::error::injected", error_source="timeout"
-    )
-    expected_summary_err = format_summary_error(None, source="timeout")
+    err = LauncherError("timeout: raw\ntraceback\n::error::injected")
+    expected_summary_err = format_summary_error("timeout")
 
     gha_renderer = gha_runner._build_summary_renderer({
         "GITHUB_SERVER_URL": "https://github.com",
@@ -944,7 +920,7 @@ class TestWorkflowFindDeliveryOverlapAndGates(WorkflowCaseBase):
         ).run_find()
         self.assertEqual(outcome.status, FindStatus.ERROR)
         self.assertEqual(
-            outcome.error, "raw traceback : :error: :injected"
+            outcome.error, "timeout: raw\ntraceback\n::error::injected"
         )
         self.assertEqual(
             host.latest_security_gate.description,
@@ -1140,7 +1116,7 @@ class TestLauncherWorkflowCrossPackageIntegration(unittest.TestCase):
         (
             "cm-receipt-error",
             "CodeMender: Scan failed during analysis (see CI logs)",
-            "cm: analysis crashed : :error: :inject",
+            ("cm:", "analysis crashed"),
             lambda task_id, cache: (
                 cache.put_bytes(
                     f"tasks/{task_id}/output/runner.log",
@@ -1162,13 +1138,13 @@ class TestLauncherWorkflowCrossPackageIntegration(unittest.TestCase):
         (
             "dispatch-timeout-fallback",
             "CodeMender: Scan timed out (see CI logs)",
-            "timeout: Worker dispatch timed out: deadline # #[error]x",
+            ("timeout:", "Worker dispatch timed out: deadline"),
             lambda task_id, cache: (_ for _ in ()).throw(
                 TimeoutError("deadline\n##[error]x")
             ),
         ),
     ]
-    for label, expected_gate_desc, expected_err_fragment, dispatch_fn in cases:
+    for label, expected_gate_desc, expected_fragments, dispatch_fn in cases:
       with self.subTest(case=label):
         cache = LocalArtifactCache(self.root / f"cache_{label}")
         launcher = _RealLayer1Launcher(cache, dispatch_fn)
@@ -1189,9 +1165,9 @@ class TestLauncherWorkflowCrossPackageIntegration(unittest.TestCase):
         self.assertEqual(
             host.latest_security_gate.description, expected_gate_desc
         )
-        self.assertIn(expected_err_fragment, outcome.error or "")
+        for fragment in expected_fragments:
+          self.assertIn(fragment, outcome.error or "")
         self.assertNotIn("SECRET_RAW_RUNNER_LOG_LINE", outcome.error or "")
-        self.assertNotIn("\n", outcome.error or "")
 
         out_dir = self.root / f"out_{label}"
         wf.export_artifacts(out_dir)
@@ -1199,8 +1175,93 @@ class TestLauncherWorkflowCrossPackageIntegration(unittest.TestCase):
             (out_dir / "cm-logs/summary.json").read_text(encoding="utf-8")
         )
         self.assertEqual(summary["status"], "ERROR")
-        self.assertIn(expected_err_fragment, summary["error"])
+        self.assertFalse(summary["truncated"])
+        for fragment in expected_fragments:
+          self.assertIn(fragment, summary["error"])
         self.assertNotIn("SECRET_RAW_RUNNER_LOG_LINE", summary["error"])
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def test_summary_json_enforces_4096_char_cap_and_truncated_flag(
+      self,
+  ) -> None:
+    # 1. Receipt repr exceeding 500 chars keeps trailing cm: error intact in
+    # summary.json without premature truncation (truncated remains False).
+    cache_mid = LocalArtifactCache(self.root / "cache_mid_err")
+    long_artifact_map = {f"artifact_{i:02d}": f"tasks/find/output/file_{i:02d}.sarif" for i in range(15)}
+    mid_receipt = make_receipt(
+        "FAILURE",
+        3,
+        "cm: root cause preserved past char 500\n##[error]raw-json-detail",
+        command="find-diff",
+        task_id="find",
+    )
+    mid_receipt = mid_receipt.__class__(
+        status=mid_receipt.status,
+        exit_code=mid_receipt.exit_code,
+        command=mid_receipt.command,
+        task_id=mid_receipt.task_id,
+        started_at=mid_receipt.started_at,
+        completed_at=mid_receipt.completed_at,
+        duration_seconds=mid_receipt.duration_seconds,
+        finding_count=mid_receipt.finding_count,
+        artifacts=long_artifact_map,
+        error=mid_receipt.error,
+    )
+    launcher_mid = MagicMock()
+    launcher_mid.cache = cache_mid
+    launcher_mid.find.return_value = make_find_outcome({}, receipt=mid_receipt)
+    host_mid = InMemoryRepoHost(change_context=self.change_ctx)
+    wf_mid = Workflow(host_mid, launcher_mid, self.config)
+    outcome_mid = wf_mid.run_find()
+    self.assertEqual(outcome_mid.status, FindStatus.ERROR)
+    self.assertGreater(len(outcome_mid.error or ""), 600)
+    self.assertIn(
+        "cm: root cause preserved past char 500", outcome_mid.error or ""
+    )
+    self.assertEqual(
+        host_mid.latest_security_gate.description,
+        "CodeMender: Scan failed during analysis (see CI logs)",
+    )
+    out_mid = self.root / "out_mid_err"
+    wf_mid.export_artifacts(out_mid)
+    summary_mid = json.loads(
+        (out_mid / "cm-logs/summary.json").read_text(encoding="utf-8")
+    )
+    self.assertEqual(summary_mid["status"], "ERROR")
+    self.assertFalse(summary_mid["truncated"])
+    self.assertEqual(summary_mid["error"], outcome_mid.error)
+    self.assertIn(
+        "cm: root cause preserved past char 500", summary_mid["error"]
+    )
+
+    # 2. Run error exceeding LOG_BUNDLE_MAX_ERROR_CHARS (4,096) is capped by
+    # export.py with truncation suffix and sets truncated: True.
+    cache_long = LocalArtifactCache(self.root / "cache_long_err")
+    oversized_err = "cm: " + ("E" * (export_mod.LOG_BUNDLE_MAX_ERROR_CHARS + 500))
+    launcher_long = MagicMock()
+    launcher_long.cache = cache_long
+    launcher_long.find.side_effect = LauncherError(oversized_err)
+    host_long = InMemoryRepoHost(change_context=self.change_ctx)
+    wf_long = Workflow(host_long, launcher_long, self.config)
+    outcome_long = wf_long.run_find()
+    self.assertEqual(outcome_long.status, FindStatus.ERROR)
+    self.assertEqual(outcome_long.error, oversized_err)
+    self.assertEqual(
+        host_long.latest_security_gate.description,
+        "CodeMender: Scan failed during analysis (see CI logs)",
+    )
+    out_long = self.root / "out_long_err"
+    wf_long.export_artifacts(out_long)
+    summary_long = json.loads(
+        (out_long / "cm-logs/summary.json").read_text(encoding="utf-8")
+    )
+    self.assertEqual(summary_long["status"], "ERROR")
+    self.assertTrue(summary_long["truncated"])
+    self.assertEqual(
+        len(summary_long["error"]), export_mod.LOG_BUNDLE_MAX_ERROR_CHARS
+    )
+    self.assertTrue(summary_long["error"].endswith("... [truncated]"))
 
   # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0004
   # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0006

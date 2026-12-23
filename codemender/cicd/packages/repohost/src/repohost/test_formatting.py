@@ -569,22 +569,14 @@ class TestWorkflowFormatting(unittest.TestCase):
     self.assertIn(STICKY_SUMMARY_MARKER, clean_summary)
     self.assertIn("No security findings detected", clean_summary)
 
-    # Error summary maps untagged raw errors to generic template (no raw echo)
-    error_summary = default_render_summary(
-        [], error="Execution | failed\n/abort\nTraceback (most recent call last):"
-    )
+    # Error summary renders supplied error text with Markdown sanitization
+    error_summary = default_render_summary([], error="Execution | failed\n/abort")
     self.assertIn("❌ **CodeMender scan failed.**", error_summary)
-    self.assertIn(
-        "Scan execution failed. Check the CI job logs or `cm-logs` artifact"
-        " for details.",
-        error_summary,
-    )
-    for leaked in ("Execution", "/abort", "&#47;abort", "Traceback"):
-      self.assertNotIn(leaked, error_summary)
+    self.assertIn(r"Execution \| failed &#47;abort", error_summary)
 
-    # Source-prefixed error maps to closed-map category template without raw text
+    # Closed-map template error renders verbatim (preserving `cm-logs` span)
     timeout_summary = default_render_summary(
-        [], error="timeout: worker killed\nrunner.log secret tail"
+        [], error=format_summary_error("timeout")
     )
     self.assertIn("❌ **CodeMender scan failed.**", timeout_summary)
     self.assertIn(
@@ -592,10 +584,8 @@ class TestWorkflowFormatting(unittest.TestCase):
         " details.",
         timeout_summary,
     )
-    self.assertNotIn("worker killed", timeout_summary)
-    self.assertNotIn("runner.log", timeout_summary)
 
-    # CWE-74: Image and HTML injection payloads in raw error are never echoed
+    # CWE-74: Direct-caller image/HTML payloads in error summary are sanitized
     error_img = default_render_summary(
         [],
         error=(
@@ -604,15 +594,9 @@ class TestWorkflowFormatting(unittest.TestCase):
         ),
     )
     self.assertIn("❌ **CodeMender scan failed.**", error_img)
-    self.assertIn("Scan execution failed.", error_img)
-    for forbidden in (
-        "![leak]",
-        "attacker.example",
-        "<img",
-        "&lt;img",
-        "token=123",
-    ):
-      self.assertNotIn(forbidden, error_img)
+    self.assertNotIn("![leak]", error_img)
+    self.assertNotIn("attacker.example", error_img)
+    self.assertIn("&lt;img src=x&gt;", error_img)
 
     # Findings summary preserves both Rule and Finding columns
     finding = Finding(
@@ -742,16 +726,17 @@ class TestWorkflowFormatting(unittest.TestCase):
     self.assertIn("Overlap note.", patch_summary)
 
   def test_default_render_summary_truncation_bounds(self) -> None:
-    # Oversized raw errors are replaced by the closed-map template (never echoed)
+    # REQ-0007.4: Error bounded to MAX_DESCRIPTION_LENGTH with ellipsis
     long_error = "E" * (MAX_DESCRIPTION_LENGTH + 250)
     error_summary = default_render_summary([], error=long_error)
-    self.assertIn(format_summary_error(None), error_summary)
-    self.assertNotIn("E" * 20, error_summary)
+    expected_error = "E" * (MAX_DESCRIPTION_LENGTH - 1) + "…"
+    self.assertIn(f"\n\n{expected_error}\n", error_summary)
+    self.assertNotIn("E" * MAX_DESCRIPTION_LENGTH, error_summary)
 
-    exact_error = "cm: " + ("X" * MAX_DESCRIPTION_LENGTH)
+    exact_error = "X" * MAX_DESCRIPTION_LENGTH
     exact_summary = default_render_summary([], error=exact_error)
-    self.assertIn(format_summary_error(None, source="cm"), exact_summary)
-    self.assertNotIn("X" * 20, exact_summary)
+    self.assertIn(f"\n\n{exact_error}\n", exact_summary)
+    self.assertNotIn("…", exact_summary)
 
     # REQ-0007.4: Finding title and rule bounded to MAX_FINDING_TITLE_LENGTH
     long_title_finding = Finding(
@@ -943,7 +928,7 @@ class TestWorkflowFormatting(unittest.TestCase):
     self.assertIn("manually", open_reply)
     self.assertIn("Insufficient build context", open_reply)
 
-    # CANCELLED and FAILED use closed-map templates and never echo raw reasons
+    # CANCELLED never echoes reason; FAILED renders supplied clause + log hint
     cancelled_reply = default_render_verify_reply(
         "f1", VerifyReplyStatus.CANCELLED
     )
@@ -962,7 +947,7 @@ class TestWorkflowFormatting(unittest.TestCase):
     failed_timeout = default_render_verify_reply(
         "f1",
         VerifyReplyStatus.FAILED,
-        "timeout: cm verify timed out\nrunner.log line 1",
+        format_verify_failure_reason("timeout"),
     )
     self.assertEqual(
         failed_timeout,
@@ -970,10 +955,9 @@ class TestWorkflowFormatting(unittest.TestCase):
         " Check the CI job logs or `cm-logs` artifact for details."
         " You can retry verification by commenting again.",
     )
-    self.assertNotIn("runner.log", failed_timeout)
 
     failed_generic = default_render_verify_reply(
-        "f1", VerifyReplyStatus.FAILED, "untagged raw error"
+        "f1", VerifyReplyStatus.FAILED, None
     )
     self.assertEqual(
         failed_generic,
@@ -981,7 +965,6 @@ class TestWorkflowFormatting(unittest.TestCase):
         " Check the CI job logs or `cm-logs` artifact for details."
         " You can retry verification by commenting again.",
     )
-    self.assertNotIn("untagged raw error", failed_generic)
 
     # Unknown or legacy inverted status strings raise ValueError
     for bad_status in ("verified", "unverified", "inconclusive", "unknown"):
@@ -991,18 +974,17 @@ class TestWorkflowFormatting(unittest.TestCase):
               "f1", bad_status  # type: ignore[arg-type]
           )
 
-    # CWE-74: Malicious payloads in FAILED are dropped completely (no echo)
+    # CWE-74: Direct-caller image and HTML payloads in FAILED reason sanitized
     xss_reply = default_render_verify_reply(
         "f1",
         VerifyReplyStatus.FAILED,
         "failed ![leak](https://attacker.example/exfil) <img src=1>",
     )
-    self.assertEqual(xss_reply, failed_generic)
-    for forbidden in ("![leak]", "attacker.example", "<img", "&lt;img"):
-      self.assertNotIn(forbidden, xss_reply)
+    self.assertNotIn("![leak]", xss_reply)
+    self.assertNotIn("attacker.example", xss_reply)
+    self.assertIn("&lt;img src=1&gt;", xss_reply)
 
     # REQ-0007.4: Raw reason truncated before escaping so entities stay intact
-    # on verdict replies that continue rendering sanitized reasons (DISMISSED).
     boundary_reason = "B" * (MAX_DESCRIPTION_LENGTH - 2) + "<img src=1>"
     boundary_reply = default_render_verify_reply(
         "f1", VerifyReplyStatus.DISMISSED, boundary_reason
@@ -1015,23 +997,21 @@ class TestWorkflowFormatting(unittest.TestCase):
         VerifyReplyStatus.DISMISSED,
         VerifyReplyStatus.VERIFIED,
         VerifyReplyStatus.OPEN,
+        VerifyReplyStatus.FAILED,
     ):
       with self.subTest(verify_status=verify_status):
         reply = default_render_verify_reply("f1", verify_status, long_reason)
         self.assertIn(expected_reason, reply)
         self.assertNotIn("D" * MAX_DESCRIPTION_LENGTH, reply)
 
-    for verify_status in (
-        VerifyReplyStatus.CANCELLED,
-        VerifyReplyStatus.FAILED,
-    ):
-      with self.subTest(non_echo_status=verify_status):
-        reply = default_render_verify_reply("f1", verify_status, long_reason)
-        self.assertNotIn("D" * 20, reply)
+    cancelled_long = default_render_verify_reply(
+        "f1", VerifyReplyStatus.CANCELLED, long_reason
+    )
+    self.assertNotIn("D" * 20, cancelled_long)
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0005
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0007
-  def test_closed_map_failure_templates_and_idempotency(self) -> None:
+  def test_closed_map_failure_templates(self) -> None:
     self.assertEqual(
         CANCELLED_ERROR_SUMMARY, "Run was cancelled or interrupted."
     )
@@ -1040,17 +1020,15 @@ class TestWorkflowFormatting(unittest.TestCase):
         "CodeMender: Scan interrupted or cancelled",
     )
     self.assertEqual(
-        format_failure_gate_description(
-            "timeout: raw", source="timeout", cancelled=True
-        ),
+        format_failure_gate_description("timeout", cancelled=True),
         "CodeMender: Scan interrupted or cancelled",
     )
     self.assertEqual(
-        format_summary_error("timeout: raw", source="timeout", cancelled=True),
+        format_summary_error("timeout", cancelled=True),
         CANCELLED_ERROR_SUMMARY,
     )
     self.assertEqual(
-        format_summary_error(CANCELLED_ERROR_SUMMARY),
+        format_summary_error(cancelled=True),
         CANCELLED_ERROR_SUMMARY,
     )
 
@@ -1094,77 +1072,59 @@ class TestWorkflowFormatting(unittest.TestCase):
     for source, expected_gate in expected_gates.items():
       with self.subTest(source=source):
         # 1. Commit status gate descriptions
-        by_kw = format_failure_gate_description(None, source=source)
-        self.assertEqual(by_kw, expected_gate)
+        gate = format_failure_gate_description(source)
+        self.assertEqual(gate, expected_gate)
+        self.assertEqual(format_failure_gate_description(source=source), gate)
         self.assertLessEqual(
-            len(by_kw), DEFAULT_STATUS_DESCRIPTION_MAX_CHARACTERS
+            len(gate), DEFAULT_STATUS_DESCRIPTION_MAX_CHARACTERS
         )
-        self.assertEqual(format_failure_gate_description(by_kw), by_kw)
         if source is not None:
-          raw = f"{source}: secret traceback\nrunner.log ![x](https://e/x)"
-          self.assertEqual(format_failure_gate_description(raw), expected_gate)
-
-        # 2. Sticky summary errors + idempotency
-        summary_by_kw = format_summary_error(None, source=source)
-        self.assertEqual(summary_by_kw, expected_summaries[source])
-        self.assertEqual(format_summary_error(summary_by_kw), summary_by_kw)
-        if source is not None:
-          raw = f"{source}: raw stack trace\n<script>alert(1)</script>"
           self.assertEqual(
-              format_summary_error(raw), expected_summaries[source]
+              format_failure_gate_description(f"  {source.upper()}  "),
+              expected_gate,
           )
-        rendered_summary = default_render_summary([], error=summary_by_kw)
+
+        # 2. Sticky summary errors
+        summary_err = format_summary_error(source)
+        self.assertEqual(summary_err, expected_summaries[source])
+        self.assertEqual(format_summary_error(source=source), summary_err)
+        rendered_summary = default_render_summary([], error=summary_err)
         self.assertIn(expected_summaries[source], rendered_summary)
 
-        # 3. Verify failure clauses and replies + idempotency
-        clause_by_kw = format_verify_failure_reason(source=source)
-        self.assertEqual(clause_by_kw, expected_verify_clauses[source])
+        # 3. Verify failure clauses and replies
+        clause = format_verify_failure_reason(source)
+        self.assertEqual(clause, expected_verify_clauses[source])
+        self.assertEqual(format_verify_failure_reason(source=source), clause)
+        reply = format_verify_failure_reply("f1", source)
         self.assertEqual(
-            format_verify_failure_reason(clause_by_kw), clause_by_kw
+            default_render_verify_reply(
+                "f1", VerifyReplyStatus.FAILED, clause or None
+            ),
+            reply,
         )
-        if source is not None:
-          raw = f"{source}: raw crash\nTraceback"
-          self.assertEqual(
-              format_verify_failure_reason(raw), expected_verify_clauses[source]
-          )
-        reply_by_kw = format_verify_failure_reply("f1", source=source)
-        reply_roundtrip = default_render_verify_reply(
-            "f1", VerifyReplyStatus.FAILED, clause_by_kw or None
-        )
-        self.assertEqual(reply_roundtrip, reply_by_kw)
-        if clause_by_kw:
-          self.assertIn(f"finding f1: {clause_by_kw}.", reply_by_kw)
+        if clause:
+          self.assertIn(f"finding f1: {clause}.", reply)
         else:
-          self.assertIn("finding f1. Check the CI job logs", reply_by_kw)
+          self.assertIn("finding f1. Check the CI job logs", reply)
 
-    # Unrecognized source kwargs and raw/malicious strings fall back cleanly.
-    for bad_input in (
-        "unknown: secret",
+    # Unrecognized or raw strings fall back to generic closed-map templates.
+    for bad_source in (
+        "unknown",
+        "timeout: raw",
         "Traceback (most recent call last):\n  File 'a.py'",
-        "mid-string timeout: should not match",
         "![exfil](https://evil.example/leak) <img src=x> /approve @admin",
         "",
+        "   ",
         None,
     ):
-      with self.subTest(bad_input=bad_input):
+      with self.subTest(bad_source=bad_source):
         self.assertEqual(
-            format_failure_gate_description(bad_input), expected_gates[None]
+            format_failure_gate_description(bad_source), expected_gates[None]
         )
         self.assertEqual(
-            format_summary_error(bad_input), expected_summaries[None]
+            format_summary_error(bad_source), expected_summaries[None]
         )
-        self.assertEqual(format_verify_failure_reason(bad_input), "")
-    self.assertEqual(
-        format_failure_gate_description("timeout: x", source="unknown"),
-        expected_gates[None],
-    )
-    self.assertEqual(
-        format_summary_error("timeout: x", source="unknown"),
-        expected_summaries[None],
-    )
-    self.assertEqual(
-        format_verify_failure_reason("timeout: x", source="unknown"), ""
-    )
+        self.assertEqual(format_verify_failure_reason(bad_source), "")
 
 
 class TestSummaryParsingAndReconstruction(unittest.TestCase):

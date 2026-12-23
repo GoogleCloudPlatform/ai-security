@@ -47,7 +47,6 @@ from codemender.cm import Finding
 from codemender.log_format import (
     DEFAULT_LOG_LEVEL,
     extract_error_source,
-    sanitize_log_error,
 )
 from codemender.sarif import SarifDocument, SarifError
 from codemender.vcs.git import (
@@ -63,6 +62,7 @@ from launcher.base import (
     Launcher,
     LauncherConfig,
     VerifyOutcome,
+    is_clean_no_fix_receipt,
 )
 from launcher.cache import ArtifactCache
 from repohost import formatting
@@ -585,10 +585,7 @@ class Workflow:
     try:
       self.host.upsert_summary(body)
     except RepoHostError as exc:
-      logger.warning(
-          "Could not post or update sticky summary: %s",
-          sanitize_log_error(str(exc)),
-      )
+      logger.warning("Could not post or update sticky summary: %s", exc)
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0006
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
@@ -601,10 +598,7 @@ class Workflow:
     try:
       self.launcher.stop()
     except Exception as e:  # pylint: disable=broad-exception-caught
-      logger.warning(
-          "Error stopping launcher during cancellation: %s",
-          sanitize_log_error(str(e)),
-      )
+      logger.warning("Error stopping launcher during cancellation: %s", e)
 
     for fid in list(self._cell_statuses.keys()):
       if self._cell_statuses[fid] in (CELL_WORKING, "Pending"):
@@ -616,14 +610,11 @@ class Workflow:
             self.render_summary(
                 self._active_findings,
                 self._rendered_cell_statuses(),
-                error=CANCELLED_ERROR_SUMMARY,
+                error=format_summary_error(cancelled=True),
             )
         )
       except Exception as e:  # pylint: disable=broad-exception-caught
-        logger.warning(
-            "Error updating summary during cancellation: %s",
-            sanitize_log_error(str(e)),
-        )
+        logger.warning("Error updating summary during cancellation: %s", e)
 
     if self.config.fail_on_findings:
       try:
@@ -634,10 +625,7 @@ class Workflow:
             )
         )
       except Exception as e:  # pylint: disable=broad-exception-caught
-        logger.warning(
-            "Error updating security gate on cancellation: %s",
-            sanitize_log_error(str(e)),
-        )
+        logger.warning("Error updating security gate on cancellation: %s", e)
 
   def _deduplicate_findings(
       self, findings: Sequence[Finding]
@@ -674,8 +662,7 @@ class Workflow:
             commented_urls.pop(fid, None)
     except Exception as e:  # pylint: disable=broad-exception-caught
       logger.warning(
-          "Could not list existing comments for deduplication: %s",
-          sanitize_log_error(str(e)),
+          "Could not list existing comments for deduplication: %s", e
       )
 
     for finding in findings:
@@ -759,11 +746,7 @@ class Workflow:
     receipt = fix_outcome.receipt
     if receipt is None:
       return False
-    if (
-        receipt.exit_code == 3
-        and receipt.error is None
-        and getattr(receipt, "error_code", None) is None
-    ):
+    if is_clean_no_fix_receipt(receipt):
       return True
     error = fix_outcome.error or ""
     if receipt.status == "SUCCESS":
@@ -1077,7 +1060,7 @@ class Workflow:
               "Could not post overlap reply to comment %s for finding %s: %s",
               prev.comment_id,
               fid,
-              sanitize_log_error(str(e)),
+              e,
           )
     if posted_fixes is not None:
       posted_fixes.append(
@@ -1104,9 +1087,9 @@ class Workflow:
       set_gate: bool = True,
   ) -> WorkflowFindOutcome:
     """Publishes an ERROR security gate (when enabled) and returns ERROR."""
-    safe_err = sanitize_log_error(err)
     if set_gate and self.config.fail_on_findings:
-      description = format_failure_gate_description(err, source=error_source)
+      resolved_source = error_source or extract_error_source(err)
+      description = format_failure_gate_description(resolved_source)
       self.host.set_security_gate(
           SecurityGate(
               state=SecurityGateState.ERROR,
@@ -1121,7 +1104,7 @@ class Workflow:
         finding_ids=list(finding_ids) if finding_ids is not None else [],
         findings=list(findings) if findings is not None else [],
         gate_state=gate_state,
-        error=safe_err,
+        error=err,
     )
 
   def _finish_actionable_find(
@@ -1183,9 +1166,7 @@ class Workflow:
         self._cell_statuses[fp] = CELL_FAILED
     except Exception as fix_err:  # pylint: disable=broad-exception-caught
       logger.warning(
-          "Failed to process remediation for finding %s: %s",
-          fp,
-          sanitize_log_error(str(fix_err)),
+          "Failed to process remediation for finding %s: %s", fp, fix_err
       )
       self._cell_statuses[fp] = CELL_FAILED
 
@@ -1201,7 +1182,7 @@ class Workflow:
       logger.warning(
           "Could not update progressive summary after finding %s: %s",
           finding_id,
-          sanitize_log_error(str(sum_err)),
+          sum_err,
       )
 
   def _abort_fixes(
@@ -1212,27 +1193,23 @@ class Workflow:
       self.launcher.stop()
     except Exception as stop_err:  # pylint: disable=broad-exception-caught
       logger.warning(
-          "Error stopping launcher after fix failure: %s",
-          sanitize_log_error(str(stop_err)),
+          "Error stopping launcher after fix failure: %s", stop_err
       )
     for fid in list(self._cell_statuses.keys()):
       if self._cell_statuses[fid] in (CELL_WORKING, "Pending"):
         self._cell_statuses[fid] = CELL_FAILED
-    source = getattr(err, "error_source", None) or extract_error_source(
-        str(err)
-    )
+    source = extract_error_source(str(err))
     try:
       self.host.upsert_summary(
           self.render_summary(
               unique_findings,
               self._rendered_cell_statuses(),
-              error=format_summary_error(None, source=source),
+              error=format_summary_error(source),
           )
       )
     except Exception as sum_err:  # pylint: disable=broad-exception-caught
       logger.warning(
-          "Error updating summary after fix failure: %s",
-          sanitize_log_error(str(sum_err)),
+          "Error updating summary after fix failure: %s", sum_err
       )
 
   def _cancelled_find_outcome(
@@ -1324,14 +1301,10 @@ class Workflow:
             finding_ids=unique_finding_ids,
             findings=unique_findings,
         )
-      source = getattr(e, "error_source", None) or extract_error_source(str(e))
-      logger.error(
-          "Error during parallel fix dispatch: %s", sanitize_log_error(str(e))
-      )
+      logger.error("Error during parallel fix dispatch: %s", e)
       self._abort_fixes(unique_findings, e)
       return self._fail_find(
           str(e),
-          error_source=source,
           finding_ids=unique_finding_ids,
           findings=unique_findings,
       )
@@ -1358,17 +1331,11 @@ class Workflow:
     except BaseException as exc:
       if self._last_run_status is None:
         self._last_run_status = "ERROR"
-        self._last_run_error = sanitize_log_error(
-            str(exc) or type(exc).__name__
-        )
+        self._last_run_error = str(exc) or type(exc).__name__
       raise
     if self._last_run_status is None:
       self._last_run_status = outcome.status.value
-      self._last_run_error = (
-          sanitize_log_error(outcome.error)
-          if outcome.error is not None
-          else None
-      )
+      self._last_run_error = outcome.error
     return outcome
 
   def _run_find_impl(self) -> WorkflowFindOutcome:
@@ -1389,10 +1356,7 @@ class Workflow:
           " valid hex commit hashes."
       )
       logger.error(
-          "%s (base_sha=%s, head_sha=%s)",
-          err,
-          sanitize_log_error(repr(ctx.base_sha)),
-          sanitize_log_error(repr(ctx.head_sha)),
+          "%s (base_sha=%r, head_sha=%r)", err, ctx.base_sha, ctx.head_sha
       )
       return self._fail_find(err)
 
@@ -1425,11 +1389,8 @@ class Workflow:
     except Exception as e:  # pylint: disable=broad-exception-caught
       if self._cancelled:
         return self._cancelled_find_outcome()
-      source = getattr(e, "error_source", None) or extract_error_source(str(e))
-      logger.error(
-          "Find command failed or timed out: %s", sanitize_log_error(str(e))
-      )
-      return self._fail_find(str(e), error_source=source)
+      logger.error("Find command failed or timed out: %s", e)
+      return self._fail_find(str(e))
 
     if self._cancelled:
       return self._cancelled_find_outcome()
@@ -1452,7 +1413,7 @@ class Workflow:
         raise SarifError("SARIF 'runs' entries must be JSON objects.")
       raw_findings = sarif_doc.to_findings()
     except SarifError as e:
-      err = f"Failed to parse SARIF report: {sanitize_log_error(str(e))}"
+      err = f"Failed to parse SARIF report: {e}"
       logger.error("%s", err)
       return self._fail_find(err, finding_ids=reported_ids)
 
@@ -1591,7 +1552,7 @@ class Workflow:
         logger.warning(
             "Could not list existing comments to update summary for %s: %s",
             finding_id,
-            sanitize_log_error(str(e)),
+            e,
         )
         return
 
@@ -1617,7 +1578,7 @@ class Workflow:
       logger.warning(
           "Could not update sticky summary to dismissed for %s: %s",
           finding_id,
-          sanitize_log_error(str(e)),
+          e,
       )
 
   def _hydrate_verify_sarif(
@@ -1632,7 +1593,7 @@ class Workflow:
       logger.warning(
           "Could not resolve change context during verify for %s: %s",
           finding_id,
-          sanitize_log_error(str(e)),
+          e,
       )
 
     sarif_data: Mapping[str, Any] | None = None
@@ -1646,7 +1607,7 @@ class Workflow:
             "Primary ArtifactStore lookup failed for finding %s: %s;"
             " falling back to trusted bot comments",
             finding_id,
-            sanitize_log_error(str(e)),
+            e,
         )
         sarif_data = None
       else:
@@ -1671,7 +1632,7 @@ class Workflow:
         logger.warning(
             "Could not list existing comments for SARIF fallback (%s): %s",
             finding_id,
-            sanitize_log_error(str(e)),
+            e,
         )
       finding_comment, sticky_comment = self._find_bot_verify_comments(
           existing_comments or (), finding_id
@@ -1722,7 +1683,6 @@ class Workflow:
       fallback_reply: str = "Verification failed.",
   ) -> WorkflowVerifyOutcome:
     """Posts a failure reply, emits dismissed=false, and returns ERROR."""
-    safe_err = sanitize_log_error(err)
     display_fid = finding_id or "invalid"
     if reply_status is VerifyReplyStatus.CANCELLED:
       rendered = (
@@ -1730,9 +1690,8 @@ class Workflow:
           or fallback_reply
       )
     else:
-      reason_arg = (
-          format_verify_failure_reason(err, source=error_source) or None
-      )
+      resolved_source = error_source or extract_error_source(err)
+      reason_arg = format_verify_failure_reason(resolved_source) or None
       rendered = (
           self.render_verify_reply(display_fid, reply_status, reason_arg)
           or fallback_reply
@@ -1751,14 +1710,14 @@ class Workflow:
           "Could not post verify failure reply on comment %s for %s: %s",
           comment_id,
           finding_id,
-          sanitize_log_error(str(e)),
+          e,
       )
     self._safe_emit_ci_outputs({"dismissed": "false"})
     return WorkflowVerifyOutcome(
         status=VerifyStatus.ERROR,
         dismissed=False,
         finding_id=finding_id or "",
-        error=safe_err,
+        error=err,
         reply_posted=reply_posted,
     )
 
@@ -1797,17 +1756,11 @@ class Workflow:
     except BaseException as exc:
       if self._last_run_status is None:
         self._last_run_status = "ERROR"
-        self._last_run_error = sanitize_log_error(
-            str(exc) or type(exc).__name__
-        )
+        self._last_run_error = str(exc) or type(exc).__name__
       raise
     if self._last_run_status is None:
       self._last_run_status = outcome.status.value
-      self._last_run_error = (
-          sanitize_log_error(outcome.error)
-          if outcome.error is not None
-          else None
-      )
+      self._last_run_error = outcome.error
     return outcome
 
   def _run_verify_impl(
@@ -1841,11 +1794,7 @@ class Workflow:
       try:
         self.host.add_reaction(comment_id, "eyes")
       except Exception as e:  # pylint: disable=broad-exception-caught
-        logger.debug(
-            "Could not add reaction to comment %s: %s",
-            comment_id,
-            sanitize_log_error(str(e)),
-        )
+        logger.debug("Could not add reaction to comment %s: %s", comment_id, e)
 
       try:
         self.host.reply_to_comment(
@@ -1856,21 +1805,18 @@ class Workflow:
             ),
         )
       except RepoHostError as e:
-        safe_exc = sanitize_log_error(str(e))
         logger.error(
             "Could not post in-progress verify reply on comment %s for %s: %s",
             comment_id,
             finding_id,
-            safe_exc,
+            e,
         )
         self._safe_emit_ci_outputs({"dismissed": "false"})
         return WorkflowVerifyOutcome(
             status=VerifyStatus.ERROR,
             dismissed=False,
             finding_id=finding_id,
-            error=sanitize_log_error(
-                f"Failed to post verification acknowledgment: {e}"
-            ),
+            error=f"Failed to post verification acknowledgment: {e}",
             reply_posted=False,
         )
 
@@ -1887,17 +1833,13 @@ class Workflow:
           reply_status=VerifyReplyStatus.CANCELLED,
       )
     except Exception as e:
-      source = getattr(e, "error_source", None) or extract_error_source(str(e))
       logger.error(
-          "Unexpected error hydrating SARIF for %s: %s",
-          finding_id,
-          sanitize_log_error(str(e)),
+          "Unexpected error hydrating SARIF for %s: %s", finding_id, e
       )
       self._fail_verify(
           comment_id,
           finding_id,
           str(e),
-          error_source=source,
           fallback_reply="Verification failed.",
       )
       raise
@@ -1928,16 +1870,11 @@ class Workflow:
           reply_status=VerifyReplyStatus.CANCELLED,
       )
     except Exception as e:  # pylint: disable=broad-exception-caught
-      source = getattr(e, "error_source", None) or extract_error_source(str(e))
-      logger.error(
-          "Launcher error during verification: %s",
-          sanitize_log_error(str(e)),
-      )
+      logger.error("Launcher error during verification: %s", e)
       return self._fail_verify(
           comment_id,
           finding_id,
           str(e),
-          error_source=source,
           fallback_reply="Verification failed.",
       )
 
@@ -1978,19 +1915,18 @@ class Workflow:
           + self.render_verify_reply(finding_id, reply_status, reason=reason),
       )
     except RepoHostError as e:
-      safe_exc = sanitize_log_error(str(e))
       logger.error(
           "Could not post verify verdict reply on comment %s for %s: %s",
           comment_id,
           finding_id,
-          safe_exc,
+          e,
       )
       self._safe_emit_ci_outputs({"dismissed": "false"})
       return WorkflowVerifyOutcome(
           status=VerifyStatus.ERROR,
           dismissed=False,
           finding_id=finding_id,
-          error=sanitize_log_error(f"Failed to post verification reply: {e}"),
+          error=f"Failed to post verification reply: {e}",
           reply_posted=False,
       )
     if dismissed:
@@ -2054,7 +1990,7 @@ class Workflow:
         logger.warning(
             "Could not add reaction to comment %s: %s",
             event.comment_id,
-            sanitize_log_error(str(e)),
+            e,
         )
     reply_target = event.parent_comment_id or event.comment_id
     if reply_target:
@@ -2064,7 +2000,7 @@ class Workflow:
         logger.warning(
             "Could not post preflight notice reply on %s: %s",
             reply_target,
-            sanitize_log_error(str(e)),
+            e,
         )
 
   @staticmethod
@@ -2250,12 +2186,11 @@ class Workflow:
       try:
         existing = self.host.list_existing_comments()
       except RepoHostError as e:
-        safe_exc = sanitize_log_error(str(e))
         logger.warning(
-            "Could not check existing comments in preflight: %s", safe_exc
+            "Could not check existing comments in preflight: %s", e
         )
         return self._reject_preflight(
-            f"Could not verify existing comments: {safe_exc}"
+            f"Could not verify existing comments: {e}"
         )
       rejection, resolved_finding_id = self._check_preflight_locks(
           event, existing
@@ -2272,7 +2207,7 @@ class Workflow:
         logger.warning(
             "Could not add reaction to comment %s: %s",
             event.comment_id,
-            sanitize_log_error(str(e)),
+            e,
         )
 
     reply_target = event.parent_comment_id or event.comment_id
@@ -2285,14 +2220,13 @@ class Workflow:
       try:
         reply = self.host.reply_to_comment(reply_target, lock_body)
       except RepoHostError as e:
-        safe_exc = sanitize_log_error(str(e))
         logger.warning(
             "Could not post verification lock reply on %s: %s",
             reply_target,
-            safe_exc,
+            e,
         )
         return self._reject_preflight(
-            f"Could not acquire verification lock: {safe_exc}"
+            f"Could not acquire verification lock: {e}"
         )
       if reply is not None:
         verify_reply_id = reply.comment_id or None
