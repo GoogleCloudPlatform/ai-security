@@ -329,6 +329,15 @@ and the [Security and Trust Zones System Design](../../systems/security-and-trus
   - Gate `provider "github"` on GitHub activation. Export a per-host
     `wif_hosts` map alongside legacy top-level GitHub outputs (`null` when
     GitHub is inactive).
+  - **Standalone example escape hatch:** When adding a VCS provider to root
+    `terraform/provider.tf` would introduce extra provider downloads, sentinel
+    credentials, or ambient CLI probes (such as `integrations/github` v6's
+    `gh auth token` probe) on unrelated runs, a platform MAY compose the same
+    child modules (`modules/gcp`, `modules/wif`, and `modules/<platform>`) from
+    standalone roots under `terraform/examples/<platform>/` (as used by
+    [Terraform (Azure DevOps)](../terraform-azuredevops/design.md#decision-1)).
+    Because `modules/<platform>/` still exports the shared OIDC contract,
+    integrating it into root `terraform/` later remains reversible.
 - **Alternatives Considered:**
   - *Single-choice host selector (`repo_host = "github" | "gitlab"`) with two
     workspaces for dual-host teams:* Forces dual-host teams into two Terraform
