@@ -22,7 +22,7 @@ sdd_extends: docs/openspec/specs/tech/components/repohost/spec.md
 
 `templates/azure-pipelines-codemender.yml` adds pull request scanning and remediation (`cm-azuredevops find`) to Azure Pipelines using shared Cloud Run and GCS transit resources ([Terraform REQ-0004](../terraform/spec.md#req-0004), [Terraform (Azure DevOps)](../terraform-azuredevops/spec.md)). On-demand verification, inbound comment-webhook dispatching, and scheduled deep-scan campaigns are out of scope for this revision.
 
-This specification inherits unchanged contracts from [Find-Diff](../find-diff/spec.md), [Fix](../fix/spec.md), [Verify](../verify/spec.md), [Timeouts](../timeouts/spec.md), [Runner Attribution](../runner-attribution/spec.md), [Launcher](../launcher/spec.md), [RepoHost](../repohost/spec.md), and [ADR-0002](../../../../../adr/ADR-0002.md)–[ADR-0005](../../../../../adr/ADR-0005.md), and defines only the behavior specific to Azure DevOps.
+This specification inherits unchanged contracts from [Find-Diff](../find-diff/spec.md), [Fix](../fix/spec.md), [Timeouts](../timeouts/spec.md), [Runner Attribution](../runner-attribution/spec.md), [Launcher](../launcher/spec.md), [RepoHost](../repohost/spec.md), and [ADR-0002](../../../../../adr/ADR-0002.md)–[ADR-0005](../../../../../adr/ADR-0005.md), and defines only the behavior specific to Azure DevOps.
 
 ## Requirements
 
@@ -33,16 +33,15 @@ This specification inherits unchanged contracts from [Find-Diff](../find-diff/sp
 | Variable(s) | Requirement / Default | Contract |
 | :--- | :--- | :--- |
 | `GCP_PROJECT_ID`, `GCP_WIF_PROVIDER`, `GCP_SERVICE_ACCOUNT`, `CODEMENDER_GCS_TRANSIT_BUCKET`, `CODEMENDER_CLOUD_RUN_JOB_NAME`, `CODEMENDER_GCP_REGION` | Required (no defaults) | `GCP_WIF_PROVIDER` uses the numeric project-number resource name; bucket and job names are bare identifiers; `'global'` is invalid for region. |
-| `ADO_SERVICE_CONNECTION_ID`, `SYSTEM_ACCESSTOKEN`, `SYSTEM_OIDCREQUESTURI`, `SYSTEM_COLLECTIONURI`, `SYSTEM_TEAMPROJECTID`, `BUILD_REPOSITORY_ID`, `BUILD_BUILDID` | Required runtime | Service connection, project, and repository IDs must be valid UUIDs; `SYSTEM_ACCESSTOKEN` is always required for OIDC minting. `SYSTEM_PULLREQUEST_PULLREQUESTID` is also required for PR scans. |
+| `ADO_SERVICE_CONNECTION_ID`, `SYSTEM_ACCESSTOKEN`, `SYSTEM_OIDCREQUESTURI`, `SYSTEM_COLLECTIONURI`, `SYSTEM_TEAMPROJECTID`, `BUILD_REPOSITORY_ID`, `BUILD_BUILDID`, `SYSTEM_PULLREQUEST_PULLREQUESTID` | Required runtime | Service connection, project, and repository IDs must be valid UUIDs; `SYSTEM_ACCESSTOKEN` is always required for OIDC minting. |
 | `SYSTEM_PULLREQUEST_SOURCECOMMITID`, `SYSTEM_PULLREQUEST_ISFORK`, `AGENT_TEMPDIRECTORY` | Optional runtime | Preferred PR head SHA (falls back to `HEAD^2`), local fork indicator, and default parent directory for staged outputs. |
 | `CODEMENDER_ADO_TOKEN` | Optional (`''`) | Overrides Azure DevOps Git, Repos, and Builds REST calls only; MUST NOT be used for OIDC token minting. |
-| `CODEMENDER_ADO_OIDC_MODE` | `'direct'` | `'direct'` or `'entra'`. When `'entra'`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_TOKEN_SCOPE` are required. |
 | `CODEMENDER_GATE_MODE`, `CODEMENDER_FAIL_ON_FINDINGS` | `'pr_status'`, `'true'` | Gate mode accepts `'pr_status'` or `'exit_code'` (`'both'` MUST be rejected); see `REQ-0007`. |
 | `CODEMENDER_FIX_ENABLED`, `CODEMENDER_MAX_WORKERS`, `CODEMENDER_DIFF_WORKERS`, `CODEMENDER_LOG_LEVEL` | `'true'`, `'4'`, `'8'`, `'info'` | `CODEMENDER_MAX_WORKERS >= 1`; `CODEMENDER_DIFF_WORKERS` in `1..16`. |
 | `CODEMENDER_PROTECTED_PATHS` | `''` | Comma-separated repo-relative paths or wildcard globs, trimmed, normalized to POSIX slashes with leading `./`/`/` and trailing `/` stripped, matched case-insensitively. NUL bytes and `..` segments MUST be rejected. Entries with glob metacharacters (`*`, `?`, `[`) match by glob; plain paths match an exact file or directory prefix. |
 | `CODEMENDER_OUT_DIR`, `CODEMENDER_SARIF_DIR` | `$(Agent.TempDirectory)/codemender-out`, `$(Agent.TempDirectory)/codemender-sarif` | Output staging directory and sibling isolated single-file SARIF directory. |
 | `CM_TEAM_ID` | Unset | Optional customer team identifier (`""` opts out; governed by [Runner Attribution](../runner-attribution/spec.md)). |
-| `HTTPS_PROXY`, `NO_PROXY`, `REQUESTS_CA_BUNDLE`, `AGENT_CAINFO` | Unset | Outbound proxy and custom CA settings (`REQ-0006`). |
+| `HTTPS_PROXY`, `NO_PROXY`, `REQUESTS_CA_BUNDLE`, `AGENT_CAINFO` | Unset | Proxy and custom CA settings for outbound Azure DevOps REST and OIDC/STS HTTP requests (`REQ-0006`). |
 
 #### Scenario: Failing closed on invalid or missing configuration before network calls
 
@@ -64,18 +63,13 @@ Implementing [Launcher REQ-0009](../launcher/spec.md#req-0009) and [Runner Attri
 - **WHEN** `cm-azuredevops find` dispatches a Cloud Run task and receives `SIGTERM`
 - **THEN** the execution override MUST contain only worker cache/task selectors and `CM_TEAM_ID="sec-team"` with zero host tokens, and the active Cloud Run execution MUST be cancelled.
 
-### REQ-0004: CLI Subcommands & Stream Contract {#req-0004}
+### REQ-0004: CLI Subcommand & Stream Contract {#req-0004}
 
-`cm-azuredevops` MUST provide:
-
-1. `find`: Runs PR differential scanning and optional parallel fix generation.
-1. `verify`: Exits `1` with an error stating that on-demand verification is not enabled in this release.
-
-For both subcommands, human diagnostics MUST write to `stderr` and only Azure Pipelines logging commands (`##vso[...]`) MAY write to `stdout`.
+`cm-azuredevops` MUST provide the `find` subcommand to execute PR differential scanning and optional parallel fix generation. Human diagnostics MUST write to `stderr`, and only Azure Pipelines logging commands (`##vso[...]`) MAY write to `stdout`.
 
 ### REQ-0005: On-Demand Keyless WIF Impersonation {#req-0005}
 
-Implementing [Security and Trust Zones REQ-0004](../../systems/security-and-trust-zones/spec.md#req-0004): `cm-azuredevops` MUST authenticate to Google Cloud via keyless Workload Identity Federation impersonating `GCP_SERVICE_ACCOUNT`, minting OIDC assertions on demand in memory from `SYSTEM_OIDCREQUESTURI` using `SYSTEM_ACCESSTOKEN`. It MUST support 1-hop direct OIDC JWTs (for Entra-issuer and legacy Azure DevOps-issuer connections) and optional 2-hop Entra v2 `client_credentials` exchange (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_TOKEN_SCOPE`) without requiring the `az` CLI.
+Implementing [Security and Trust Zones REQ-0004](../../systems/security-and-trust-zones/spec.md#req-0004): `cm-azuredevops` MUST authenticate to Google Cloud via keyless Workload Identity Federation impersonating `GCP_SERVICE_ACCOUNT`, minting Entra-issuer OIDC assertions on demand in memory from `SYSTEM_OIDCREQUESTURI` using `SYSTEM_ACCESSTOKEN` without requiring the `az` CLI.
 
 `cm-azuredevops` MUST refresh Google Cloud access tokens automatically across runs exceeding 60 minutes without writing raw OIDC JWTs or temporary credential files to disk. It MUST ignore any pre-existing `GOOGLE_APPLICATION_CREDENTIALS` (logging a warning), never fall back to VM or GCE metadata, never log tokens or JWTs, and exit `1` before Cloud Run dispatch if token acquisition fails.
 
@@ -88,14 +82,14 @@ Implementing [Security and Trust Zones REQ-0004](../../systems/security-and-trus
 ### REQ-0006: Synthetic Merge-Commit Checkout, Path Hygiene & Custom CA {#req-0006}
 
 1. **Fork and workspace hygiene:** Before WIF exchange or Cloud Run dispatch, `cm-azuredevops find` MUST reject cross-repo fork PRs (`SYSTEM_PULLREQUEST_ISFORK` locally and PR `forkSource` remotely) and reject symlinked checkout roots, symlinked `.git` entries, `.git` worktree pointers, submodules, or partial clones (inheriting [Launcher REQ-0002](../launcher/spec.md#req-0002) and [Security and Trust Zones REQ-0003](../../systems/security-and-trust-zones/spec.md#req-0003)).
-1. **Merge-commit detach and diff range:** Resolve `head_sha` from the build's checked-out PR source commit (matching the corresponding PR iteration rather than reading the live latest iteration) and `base_sha` from that iteration's common ancestor. When Azure Pipelines checks out a synthetic `refs/pull/<id>/merge` commit, capture merge parents before detaching `HEAD` so local merge-base fallback works without `origin/<target_branch>` (never `HEAD~1`). Verify local presence of `head_sha`, `base_sha`, and their common ancestor (exiting `1` advising `fetchDepth: 0` if shallow), then detach `HEAD` at `head_sha` with Git hooks disabled before snapshot bundling.
-1. **Transport, path normalization, and protected paths:** Honor `HTTPS_PROXY`, `NO_PROXY`, `REQUESTS_CA_BUNDLE`, and `AGENT_CAINFO` on outbound Azure DevOps, OIDC/Entra, and Google Cloud HTTPS requests. Strip Azure Pipelines workspace prefixes (`/__w/<n>/s/` and `/home/vsts/work/<n>/s/`) without dropping repository subdirectories. Downgrade any remediation patch touching `.azuredevops/`, `.azure-pipelines/`, `azure-pipelines.yml`, `azure-pipelines.yaml`, `azure-pipelines-*.y(a)ml` (case-insensitively, at repo root or in subdirectories), or any `CODEMENDER_PROTECTED_PATHS` entry from Tier 1 inline suggestions to Tier 2 patches ([Security and Trust Zones REQ-0007](../../systems/security-and-trust-zones/spec.md#req-0007)).
+1. **Merge-commit detach and diff range:** Capture merge parents (`HEAD^1` as target commit and `HEAD^2` as source commit) when Azure Pipelines checks out a synthetic `refs/pull/<id>/merge` commit before detaching `HEAD`, so local merge-base fallback works without `origin/<target_branch>` (never `HEAD~1`). Resolve `head_sha` from the build's checked-out PR source commit (`SYSTEM_PULLREQUEST_SOURCECOMMITID`, falling back to `HEAD^2`), match the latest PR iteration whose `sourceRefCommit` matches `head_sha` and (when `HEAD^1` is captured) whose `targetRefCommit` matches `HEAD^1` so PR retargeting picks the updated merge base without racing concurrent pushes, and resolve `base_sha` from that iteration's `commonRefCommit` (falling back to local `git merge-base`). Verify local presence of `head_sha`, `base_sha`, and their common ancestor (exiting `1` advising `fetchDepth: 0` if shallow), then detach `HEAD` at `head_sha` with Git hooks disabled before snapshot bundling.
+1. **Transport, path normalization, and protected paths:** Honor `HTTPS_PROXY`, `NO_PROXY`, `REQUESTS_CA_BUNDLE`, and `AGENT_CAINFO` on outbound Azure DevOps REST and OIDC/STS HTTPS requests. Strip Azure Pipelines workspace prefixes (`/__w/<n>/s/` and `/home/vsts/work/<n>/s/`) without dropping repository subdirectories. Downgrade any remediation patch touching `.azuredevops/`, `.azure-pipelines/`, `azure-pipelines.yml`, `azure-pipelines.yaml`, `azure-pipelines-*.y(a)ml` (case-insensitively, at repo root or in subdirectories), or any `CODEMENDER_PROTECTED_PATHS` entry from Tier 1 inline suggestions to Tier 2 patches ([Security and Trust Zones REQ-0007](../../systems/security-and-trust-zones/spec.md#req-0007)).
 
-#### Scenario: Detaching a synthetic merge commit without running hooks
+#### Scenario: Detaching a synthetic merge commit and handling PR retargeting without running hooks
 
-- **GIVEN** a synthetic `refs/pull/42/merge` checkout with an executable `.git/hooks/post-checkout`, `head_sha != HEAD`, no `origin/<target_branch>`, and a reported path `/__w/1/s/src/app.py`
+- **GIVEN** a synthetic `refs/pull/42/merge` checkout with an executable `.git/hooks/post-checkout`, `head_sha != HEAD`, no `origin/<target_branch>`, two PR iterations sharing `sourceRefCommit` across different target commits, and a reported path `/__w/1/s/src/app.py`
 - **WHEN** `cm-azuredevops find` prepares the repository snapshot
-- **THEN** it MUST capture merge parents before detaching `HEAD` at `head_sha` without executing hooks and normalize the path to `src/app.py`
+- **THEN** it MUST match the iteration matching both `sourceRefCommit` and `targetRefCommit`, detach `HEAD` at `head_sha` without executing hooks, and normalize the path to `src/app.py`
 - **AND** a cross-repo fork PR MUST fail closed with exit code `1` before WIF exchange.
 
 ### REQ-0007: Auth Fail-Fast, Gating, CI Outputs & Sticky PR Summary {#req-0007}
@@ -104,7 +98,7 @@ Implementing [Security and Trust Zones REQ-0004](../../systems/security-and-trus
 1. **Exit codes and security gating:** Exit `1` if scanning fails or yields no valid SARIF report (non-empty `runs`), without posting or updating the summary thread on scan failure. Individual fix or PR comment failures MUST NOT change the exit code. Following [ADR-0004](../../../../../adr/ADR-0004.md) and [RepoHost REQ-0005](../repohost/spec.md#req-0005):
    - `CODEMENDER_GATE_MODE='pr_status'` with `CODEMENDER_FAIL_ON_FINDINGS='true'` (default): publish PR status under context genre `codemender` and name `security-gate` scoped to the scanned PR `iterationId` (`pending` → `succeeded`, `failed`, or `error`; description `<= 140` chars; linking to build results) and exit `0` on findings (exit `1` only on error or cancellation).
    - `CODEMENDER_GATE_MODE='exit_code'` with `CODEMENDER_FAIL_ON_FINDINGS='true'`: MUST NOT publish or update `codemender/security-gate`, and MUST exit `1` when findings remain.
-   - `CODEMENDER_FAIL_ON_FINDINGS='false'`: MUST NOT publish or update `codemender/security-gate`, and MUST exit `0`.
+   - `CODEMENDER_FAIL_ON_FINDINGS='false'`: MUST NOT publish or update `codemender/security-gate`, and MUST exit `0` on completed scans even when findings remain (execution failures, timeouts, and cancellations MUST still exit `1`).
 1. **Sticky summary and VSO outputs:** Update `<!-- codemender-summary -->` only on a top-level thread authored by the caller's user ID; neutralize `@` mentions and `/` commands outside code fences; truncate at 140,000 characters on a line boundary with open fences and `<details>` closed. Emit CI outputs via VSO-escaped `##vso[task.setvariable ...]` (`%` → `%AZP25`, `\r` → `%0D`, `\n` → `%0A`) and `ci-outputs.json`, neutralizing leading `##` directives on untrusted output. Before emitting `##vso[build.addbuildtag]` (`codemender-pr-<pr_id>`, `codemender-sha-<head_sha>`), validate `pr_id` as a positive integer and `head_sha` as strict 40-character hex.
 
 #### Scenario: Failing fast on HTTP `203`
@@ -125,16 +119,17 @@ Implementing [Security and Trust Zones REQ-0004](../../systems/security-and-trus
 1. **Job image:** The container image MUST be digest-pinned, contain `cm-azuredevops` and `git` (no `cm` or `az` CLI), run Python in isolated mode with GCE metadata probing disabled, and satisfy Azure Pipelines Linux container-job startup requirements (glibc, `bash`, `groupadd`/`useradd`, no `ENTRYPOINT`, and root default user for agent UID mapping).
 1. **Reusable template:** `templates/azure-pipelines-codemender.yml` MUST support Azure Pipelines `extends:` (enabling Required Template Checks on the WIF service connection) as a `container:` job only:
    - Reject unpinned or non-`@sha256:` image references at YAML compile time before container pull (verifying `@sha256:` delimiter, no whitespace, non-empty repository prefix with no stray `@`, and 64-character digest suffix), and accept an optional `containerRegistryEndpoint` parameter for private ACR or Artifact Registry pulls.
-   - Bind a compile-time service connection parameter to a never-executed `AzureCLI@2` step (`condition: eq(1, 2)`), map `SYSTEM_ACCESSTOKEN: $(System.AccessToken)` on the scan step, and preserve unset vs. empty `CM_TEAM_ID` semantics (never emitting unexpanded `$(CM_TEAM_ID)` or an unconditional empty default).
+   - Accept a compile-time service connection template parameter so Azure Pipelines authorizes OIDC token minting for that connection and enforces its Protected Resource checks without executing a cloud CLI task, map `SYSTEM_ACCESSTOKEN: $(System.AccessToken)` on the scan step, and preserve unset vs. empty `CM_TEAM_ID` semantics (never emitting unexpanded `$(CM_TEAM_ID)` or an unconditional empty default).
    - Configure `checkout: self` with `fetchDepth: 0`, `submodules: false`, `persistCredentials: false`, and `clean: true`.
    - Set `cancelTimeoutInMinutes: 5` and a `timeoutInMinutes` parameter defaulting to `60` ([Timeouts](../timeouts/spec.md)).
-   - Publish artifacts with `target: host` on `succeededOrFailed()` using `$(Agent.TempDirectory)` macros: `PublishPipelineArtifact@1` for `codemender-findings` (`codemender-out`), `PublishBuildArtifacts@1` for `CodeAnalysisLogs` (`codemender-sarif` when SARIF exists), and optional `AdvancedSecurity-Publish@1` (`codemender-sarif`).
+   - Publish artifacts on `succeededOrFailed()` outside the scan container using `$(Agent.TempDirectory)` paths: pipeline artifact `codemender-findings` from `CODEMENDER_OUT_DIR`, build artifact `CodeAnalysisLogs` from sibling `CODEMENDER_SARIF_DIR` when SARIF exists, and optional GitHub Advanced Security for Azure DevOps SARIF publication from `CODEMENDER_SARIF_DIR`.
 
-#### Scenario: Reusing cached bundles, publishing artifacts on findings, and blocking unpinned images
+#### Scenario: Reusing or invalidating cached bundles, publishing artifacts on findings, and blocking unpinned images
 
-- **GIVEN** a prior scan cached `shared/repo.bundle` for a PR and head SHA
-- **WHEN** `cm-azuredevops find` retries on the same PR and head SHA with findings
-- **THEN** it MUST reuse the cached repository bundle and publish `codemender-findings` and `CodeAnalysisLogs` from the isolated SARIF directory
+- **GIVEN** a prior scan cached `shared/repo.bundle` for a PR, `HEAD` SHA, `base_ref`, and resolved `base_ref` SHA
+- **WHEN** `cm-azuredevops find` retries on the same PR with matching `HEAD`, `base_ref`, and resolved `base_ref` SHA and produces findings
+- **THEN** it MUST reuse the cached repository bundle and publish `codemender-findings` from `CODEMENDER_OUT_DIR` and `CodeAnalysisLogs` from sibling `CODEMENDER_SARIF_DIR`
+- **AND** if the PR is retargeted so the resolved `base_ref` commit SHA changes, it MUST invalidate and regenerate `shared/repo.bundle` per [Launcher REQ-0002](../launcher/spec.md#req-0002)
 - **AND** a pipeline referencing a tag-only image MUST fail YAML compilation before container pull.
 
 ### REQ-0009: PR Threads, Inline Suggestions, Fallbacks & Pagination {#req-0009}
