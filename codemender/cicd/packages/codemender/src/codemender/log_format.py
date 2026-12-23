@@ -23,6 +23,7 @@ Kept strictly on the Python standard library so lightweight entrypoints such as
 from __future__ import annotations
 
 from collections.abc import Iterator
+from collections.abc import Mapping
 import contextlib
 import contextvars
 from datetime import datetime
@@ -30,6 +31,10 @@ from datetime import timezone
 import logging
 import re
 import sys
+import traceback
+from types import TracebackType
+from typing import Any
+from typing import Literal
 from typing import TypeVar
 
 DEFAULT_LOG_LEVEL: str = "info"
@@ -146,7 +151,31 @@ def task_log_context(task_id: str | None) -> Iterator[None]:
 
 
 class CodeMenderFormatter(logging.Formatter):
-  """Plain-text formatter emitting UTC ISO-8601 timestamps and optional task ID."""
+  """Plain-text formatter emitting UTC ISO-8601 logs with optional CI sanitization."""
+
+  def __init__(
+      self,
+      fmt: str | None = None,
+      datefmt: str | None = None,
+      style: Literal["%", "{", "$"] = "%",
+      validate: bool = True,
+      *,
+      defaults: Mapping[str, Any] | None = None,
+      sanitize: bool = True,
+  ) -> None:
+    super().__init__(
+        fmt=fmt,
+        datefmt=datefmt,
+        style=style,
+        validate=validate,
+        defaults=defaults,
+    )
+    self._sanitize = sanitize
+
+  @property
+  def sanitize(self) -> bool:
+    """Whether formatted records are collapsed and CI-neutralized."""
+    return self._sanitize
 
   def usesTime(self) -> bool:
     """Always requests `record.asctime` from `logging.Formatter.format`."""
@@ -161,15 +190,71 @@ class CodeMenderFormatter(logging.Formatter):
 
   def formatMessage(self, record: logging.LogRecord) -> str:
     """Formats the message line without mutating formatter state across threads."""
-    task_id = getattr(record, "task_id", None) or get_task_id()
-    if task_id:
-      return (
-          f"{record.asctime} [{record.levelname}] {record.name}"
-          f" [{task_id}] {record.message}"
-      )
-    return (
-        f"{record.asctime} [{record.levelname}] {record.name} {record.message}"
+    raw_task_id = getattr(record, "task_id", None) or get_task_id()
+    raw_message = (
+        record.message if hasattr(record, "message") else record.getMessage()
     )
+    if not self._sanitize:
+      if raw_task_id:
+        return (
+            f"{record.asctime} [{record.levelname}] {record.name}"
+            f" [{raw_task_id}] {raw_message}"
+        )
+      return (
+          f"{record.asctime} [{record.levelname}] {record.name} {raw_message}"
+      )
+    asctime = _neutralize_log_text(record.asctime)
+    levelname = _neutralize_log_text(record.levelname)
+    name = _neutralize_log_text(record.name)
+    task_id = _neutralize_log_text(str(raw_task_id)) if raw_task_id else ""
+    message = _neutralize_log_text(raw_message)
+    header = (
+        f"{asctime} [{levelname}] {name} [{task_id}]"
+        if task_id
+        else f"{asctime} [{levelname}] {name}"
+    )
+    return f"{header} {message}" if message else header
+
+  def formatException(
+      self,
+      ei: (
+          tuple[type[BaseException], BaseException, TracebackType | None]
+          | tuple[None, None, None]
+      ),
+  ) -> str:
+    """Formats exception info, neutralizing it when `sanitize=True`."""
+    text = super().formatException(ei)
+    if not self._sanitize:
+      return text
+    return _neutralize_log_text(text)
+
+  def formatStack(self, stack_info: str) -> str:
+    """Formats stack info, neutralizing it when `sanitize=True`."""
+    text = super().formatStack(stack_info)
+    if not self._sanitize:
+      return text
+    return _neutralize_log_text(text)
+
+  def format(self, record: logging.LogRecord) -> str:
+    """Formats `record`, keeping output single-line and CI-safe when `sanitize=True`."""
+    if not self._sanitize:
+      return super().format(record)
+    record.message = record.getMessage()
+    if self.usesTime():
+      record.asctime = self.formatTime(record, self.datefmt)
+    formatted = self.formatMessage(record)
+    exc_text = record.exc_text
+    if record.exc_info and not exc_text:
+      exc_text = self.formatException(record.exc_info)
+    if exc_text:
+      sanitized_exc = _neutralize_log_text(exc_text)
+      if sanitized_exc:
+        formatted = f"{formatted} | {sanitized_exc}"
+    if record.stack_info:
+      sanitized_stack = self.formatStack(record.stack_info)
+      if sanitized_stack:
+        formatted = f"{formatted} | {sanitized_stack}"
+    return formatted
 
 
 class PackageScopedDebugFilter(logging.Filter):
@@ -189,16 +274,21 @@ class PackageScopedDebugFilter(logging.Filter):
     )
 
 
-def configure_handler(handler: _HandlerT) -> _HandlerT:
+def configure_handler(
+    handler: _HandlerT, *, sanitize: bool = True
+) -> _HandlerT:
   """Applies `CodeMenderFormatter` and `PackageScopedDebugFilter` to `handler`.
 
   Args:
     handler: Target `logging.Handler` to configure in place.
+    sanitize: Whether `CodeMenderFormatter` neutralizes newlines, ASCII control
+      characters, and CI workflow commands (default: `True`). Pass `False` for
+      Layer 2 worker diagnostic logs that preserve raw multi-line tool output.
 
   Returns:
     The configured `handler`.
   """
-  handler.setFormatter(CodeMenderFormatter())
+  handler.setFormatter(CodeMenderFormatter(sanitize=sanitize))
   if not any(isinstance(f, PackageScopedDebugFilter) for f in handler.filters):
     handler.addFilter(PackageScopedDebugFilter())
   return handler
@@ -329,56 +419,101 @@ def _truncate_error(text: str, max_length: int) -> str:
   return text[: max_length - 3].rstrip() + "..."
 
 
-def sanitize_log_error(
-    text: str | None,
-    *,
-    max_length: int = MAX_ERROR_SUMMARY_LENGTH,
-) -> str:
-  """Sanitizes an error message into a single CI-safe log line.
-
-  Collapses `\\r`, `\\n`, and runs of whitespace to single spaces, strips ASCII
-  control characters (`ord(c) < 0x20` or `ord(c) == 0x7f`), neutralizes CI
-  workflow-command markers (`::` runs and `##[` runs) without altering single
-  colons in source prefixes, URLs, or UTC timestamps, and truncates cleanly to
-  `max_length`.
-
-  Args:
-    text: Raw error text, or `None`.
-    max_length: Maximum character length of the returned string.
-
-  Returns:
-    A single-line sanitized string bounded to `max_length` characters, or `""`
-    when `text` is `None`, blank, or `max_length <= 0`.
-  """
+def _neutralize_log_text(text: str | None) -> str:
+  """Normalizes text to a single line and neutralizes CI workflow commands."""
   single_line = _collapse_single_line(text)
   if not single_line:
     return ""
   neutralized = _COLON_RUN_RE.sub(
       lambda match: " ".join(match.group(0)), single_line
   )
-  neutralized = _HASH_BRACKET_RE.sub(
+  return _HASH_BRACKET_RE.sub(
       lambda match: " ".join(match.group(0)[:-1]) + "[", neutralized
   )
+
+
+def sanitize_log_error(
+    text: str | None,
+    *,
+    max_length: int | None = MAX_ERROR_SUMMARY_LENGTH,
+) -> str:
+  """Sanitizes an error message into a single CI-safe log line.
+
+  Collapses `\\r`, `\\n`, and runs of whitespace to single spaces, strips ASCII
+  control characters (`ord(c) < 0x20` or `ord(c) == 0x7f`), neutralizes CI
+  workflow-command markers (`::` runs and `##[` runs) without altering single
+  colons in source prefixes, URLs, or UTC timestamps, and optionally truncates
+  cleanly to `max_length`.
+
+  Args:
+    text: Raw error text, or `None`.
+    max_length: Maximum character length of the returned string, or `None` to
+      disable truncation.
+
+  Returns:
+    A single-line sanitized string bounded to `max_length` characters (when
+    `max_length` is not `None`), or `""` when `text` is `None`, blank, or
+    `max_length <= 0`.
+  """
+  neutralized = _neutralize_log_text(text)
+  if not neutralized:
+    return ""
+  if max_length is None:
+    return neutralized
   return _truncate_error(neutralized, max_length)
+
+
+def log_sanitized_exception(
+    log: logging.Logger,
+    context: str,
+    exc: BaseException,
+    *,
+    max_traceback_length: int = 2000,
+) -> None:
+  """Logs a sanitized single-line ERROR and optional DEBUG traceback.
+
+  Args:
+    log: Target logger to emit the error and optional debug traceback on.
+    context: Short description of the failing operation.
+    exc: Raised exception instance.
+    max_traceback_length: Maximum character length of the sanitized `DEBUG`
+      traceback line (default: `2000`).
+  """
+  safe_context = sanitize_log_error(context, max_length=None)
+  log.error("%s: %s", safe_context, sanitize_log_error(str(exc)))
+  if log.isEnabledFor(logging.DEBUG):
+    if sys.exc_info()[1] is exc:
+      tb_text = traceback.format_exc()
+    else:
+      tb_text = "".join(
+          traceback.format_exception(type(exc), exc, exc.__traceback__)
+      )
+    log.debug(
+        "%s traceback: %s",
+        safe_context,
+        sanitize_log_error(tb_text, max_length=max_traceback_length),
+    )
 
 
 def format_source_error(
     source: str,
     message: str,
     *,
-    max_length: int = MAX_ERROR_SUMMARY_LENGTH,
+    max_length: int | None = MAX_ERROR_SUMMARY_LENGTH,
 ) -> str:
   """Formats a canonical single-line `<source>: <summary>` error string.
 
   Args:
     source: Canonical error source; must be a member of `ERROR_SOURCES`.
     message: Runner-authored error detail to normalize into a single line.
-    max_length: Maximum character length of the returned string.
+    max_length: Maximum character length of the returned string, or `None` to
+      disable truncation.
 
   Returns:
     A single-line `<source>: <message>` string bounded to `max_length`
-    characters, avoiding double-prefixing when `message` already starts with
-    `<source>:` and substituting a non-empty fallback when `message` is blank.
+    characters (when `max_length` is not `None`), avoiding double-prefixing
+    when `message` already starts with `<source>:` and substituting a non-empty
+    fallback when `message` is blank.
 
   Raises:
     ValueError: If `source` is not in `ERROR_SOURCES`.
@@ -389,14 +524,14 @@ def format_source_error(
         f" {', '.join(ERROR_SOURCES)}."
     )
   body = _collapse_single_line(message)
-  prefix = f"{source}:"
-  if body.lower().startswith(prefix) and (
-      len(body) == len(prefix) or body[len(prefix)].isspace()
-  ):
-    body = body[len(prefix) :].lstrip()
+  if extract_error_source(body) == source:
+    body = body.split(":", 1)[1].lstrip()
   if not body:
     body = _DEFAULT_ERROR_FALLBACK
-  return _truncate_error(f"{source}: {body}", max_length)
+  formatted = f"{source}: {body}"
+  if max_length is None:
+    return formatted
+  return _truncate_error(formatted, max_length)
 
 
 def extract_error_source(text: str | None) -> str | None:
