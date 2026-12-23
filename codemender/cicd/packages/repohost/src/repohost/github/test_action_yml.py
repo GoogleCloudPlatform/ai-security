@@ -855,15 +855,13 @@ class TestCompositeActionsShaPinning(unittest.TestCase):
   def test_all_external_action_uses_are_pinned_to_full_commit_shas(self):
     sha_ref_pattern = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
     for action_yml in (_CODEMENDER_YML, _CODEMENDER_LOCAL_YML):
-      with self.subTest(action=str(action_yml)):
-        uses_refs = []
-        for line in action_yml.read_text(encoding="utf-8").splitlines():
-          stripped = line.strip()
-          if stripped.startswith("#"):
-            continue
-          match = re.match(r"^(?:-\s+)?uses:\s*['\"]?([^\s'\"#]+)", stripped)
-          if match:
-            uses_refs.append(match.group(1))
+      with self.subTest(action=action_yml.parent.name):
+        manifest = yaml.safe_load(action_yml.read_text(encoding="utf-8"))
+        uses_refs = [
+            str(step["uses"]).strip()
+            for step in manifest["runs"]["steps"]
+            if "uses" in step
+        ]
         self.assertGreaterEqual(
             len(uses_refs),
             3,
