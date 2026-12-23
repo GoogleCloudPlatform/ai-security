@@ -23,6 +23,7 @@ from collections.abc import Callable, Sequence
 import logging
 from pathlib import Path
 
+from artifactstore import base as artifactstore_base
 from launcher import base as launcher_base
 from launcher import cache as launcher_cache
 from repohost import base as repohost_base
@@ -30,7 +31,6 @@ from repohost import formatting
 from repohost import models
 from repohost import workflow
 from repohost.gitlab import runner
-from repohost.store import ArtifactStore
 
 logger = logging.getLogger(__name__)
 
@@ -167,13 +167,53 @@ def _build_verify_reply_renderer(job_url: str = "") -> Callable[..., str]:
 
 
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
+def _evaluate_verify_exit_code(
+    outcome: workflow.WorkflowBatchVerifyOutcome,
+) -> int:
+  """Logs batch verify status diagnostics and returns exit code `0` or `1`."""
+  unposted_count = sum(
+      1 for item in outcome.outcomes if not item.reply_posted
+  )
+  failed_count = sum(
+      1 for item in outcome.outcomes if item.reply_posted and not item.ok
+  )
+  if outcome.cancelled:
+    logger.error(
+        "CodeMender verification was cancelled before completion. Reply with"
+        " @codemender verify on unfinished threads and re-run the"
+        " codemender-verify job to retry."
+    )
+  if unposted_count:
+    logger.error(
+        "CodeMender failed to post %d verification reply(ies) to GitLab."
+        " Verify CODEMENDER_GITLAB_TOKEN has api scope and Reporter access,"
+        " then re-run codemender-verify.",
+        unposted_count,
+    )
+  if failed_count and outcome.fatal_error is None and not outcome.cancelled:
+    logger.warning(
+        "CodeMender verification failed for %d finding(s). Check the merge"
+        " request threads for details.",
+        failed_count,
+    )
+  if (
+      outcome.fatal_error is not None
+      or outcome.cancelled
+      or unposted_count > 0
+      or failed_count > 0
+  ):
+    return 1
+  return 0
+
+
+# Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
 def run_verify(
     config: runner.GitLabRunnerConfig,
     *,
     host: repohost_base.RepoHost,
     launcher: launcher_base.Launcher,
     scan_cache: launcher_cache.ArtifactCache,
-    artifact_store: ArtifactStore,
+    artifact_store: artifactstore_base.ArtifactStore,
     threads: Sequence[models.Comment],
     workspace_dir: Path,
     job_url: str = "",
@@ -221,36 +261,4 @@ def run_verify(
         workspace_dir.resolve(),
     )
 
-  unposted_count = sum(
-      1 for item in outcome.outcomes if not item.reply_posted
-  )
-  failed_count = sum(
-      1 for item in outcome.outcomes if item.reply_posted and not item.ok
-  )
-  if outcome.cancelled:
-    logger.error(
-        "CodeMender verification was cancelled before completion. Reply with"
-        " @codemender verify on unfinished threads and re-run the"
-        " codemender-verify job to retry."
-    )
-  if unposted_count:
-    logger.error(
-        "CodeMender failed to post %d verification reply(ies) to GitLab."
-        " Verify CODEMENDER_GITLAB_TOKEN has api scope and Reporter access,"
-        " then re-run codemender-verify.",
-        unposted_count,
-    )
-  if failed_count and outcome.fatal_error is None and not outcome.cancelled:
-    logger.warning(
-        "CodeMender verification failed for %d finding(s). Check the merge"
-        " request threads for details.",
-        failed_count,
-    )
-  if (
-      outcome.fatal_error is not None
-      or outcome.cancelled
-      or unposted_count > 0
-      or failed_count > 0
-  ):
-    return 1
-  return 0
+  return _evaluate_verify_exit_code(outcome)

@@ -315,39 +315,67 @@ def _parse_note_id(raw_comment_id: str) -> str:
   return cleaned
 
 
-def _is_bot_author(author: Mapping[str, Any], bot_user_id: int) -> bool:
-  """Returns True if a note author is CodeMender's token user or another bot."""
-  if _extract_gitlab_id(author) == bot_user_id:
-    return True
+def _is_bot_author(author: Mapping[str, Any]) -> bool:
+  """Returns True if a note author appears to be an external bot account."""
   if author.get("bot") is True:
     return True
   username = str(author.get("username") or "").strip()
   return bool(username and _GITLAB_BOT_USERNAME_RE.match(username))
 
 
-def _has_completed_verify_verdict(reply_body: str, finding_id: str) -> bool:
-  """Returns True if `reply_body` starts with a final verdict for `finding_id`.
+def _parse_bot_verify_reply_state(
+    reply_body: str, finding_id: str
+) -> str | None:
+  """Returns `'done'`, `'failed'`, or `None` for a bot reply on `finding_id`."""
+  tag_match = VERIFY_TAG_RE.match(reply_body.lstrip())
+  if tag_match is None or tag_match.group(2) != finding_id:
+    return None
+  state = tag_match.group(1)
+  if state == "done":
+    tag_status = (tag_match.group(3) or "").strip().upper()
+    return "done" if tag_status in _COMPLETED_VERIFY_STATUSES else None
+  if state == "failed":
+    return "failed"
+  return None
 
-  Only `done` tags matching `finding_id` with `VERIFIED`, `DISMISSED`, or
-  `OPEN` count as final verdicts.
+
+def _classify_verify_replies(
+    notes: Sequence[Any],
+    *,
+    finding_id: str,
+    current_user_id: int,
+) -> tuple[bool, bool]:
+  """Scans thread replies for a completed verdict or pending verify request.
+
+  Returns:
+    `(is_completed, has_verify_request)` where `is_completed` is True if the
+    bot already posted a terminal verdict, and `has_verify_request` is True if
+    a non-bot `@codemender verify` reply appears after any bot `failed` reply.
   """
-  tag_match = VERIFY_TAG_RE.match(reply_body.lstrip())
-  if (
-      tag_match is None
-      or tag_match.group(1) != "done"
-      or tag_match.group(2) != finding_id
-  ):
-    return False
-  tag_status = (tag_match.group(3) or "").strip().upper()
-  return tag_status in _COMPLETED_VERIFY_STATUSES
+  has_verify_request = False
+  for reply_note in notes[1:]:
+    if not isinstance(reply_note, Mapping) or reply_note.get("system"):
+      continue
+    author = reply_note.get("author")
+    author_mapping = author if isinstance(author, Mapping) else {}
+    author_id = _extract_gitlab_id(author_mapping)
+    reply_body = str(reply_note.get("body") or "")
 
+    if author_id == current_user_id:
+      reply_state = _parse_bot_verify_reply_state(reply_body, finding_id)
+      if reply_state == "done":
+        return True, False
+      if reply_state == "failed":
+        has_verify_request = False
+      continue
 
-def _has_failed_verify_reply(reply_body: str, finding_id: str) -> bool:
-  """Returns True if `reply_body` starts with a `failed` tag for `finding_id`."""
-  tag_match = VERIFY_TAG_RE.match(reply_body.lstrip())
-  if tag_match is None:
-    return False
-  return tag_match.group(1) == "failed" and tag_match.group(2) == finding_id
+    if author_id is None or _is_bot_author(author_mapping):
+      continue
+
+    if not has_verify_request and has_verify_command(reply_body):
+      has_verify_request = True
+
+  return False, has_verify_request
 
 
 def _parse_diff_line_map(diff_text: str) -> dict[int, int | None]:
@@ -1598,13 +1626,38 @@ class GitLabRepoHost(RepoHost):
       return
     check_response(response, context, self._tokens(), host_name="GitLab")
 
+  # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
+  def get_live_head_sha(self) -> str:
+    """Fetches the merge request's current live head commit SHA from GitLab."""
+    self._require_token("get_live_head_sha")
+    encoded_project_id, merge_request_iid = (
+        self._resolve_merge_request_target()
+    )
+    data = self._fetch_mr_metadata(encoded_project_id, merge_request_iid)
+    diff_refs = (
+        data.get("diff_refs")
+        if isinstance(data.get("diff_refs"), Mapping)
+        else {}
+    )
+    # Check top-level `sha` first (which falls back to source_branch_head
+    # before a merge request diff is persisted), then `diff_refs.head_sha`.
+    live_head = str(
+        data.get("sha") or diff_refs.get("head_sha") or ""
+    ).strip()
+    if not live_head or not _SHA_RE.match(live_head):
+      raise RepoHostError(
+          "Invalid or missing live head commit SHA for merge request"
+          f" !{merge_request_iid} (got {live_head!r})."
+      )
+    return live_head
+
   def list_verify_threads(self) -> list[Comment]:
     """Discovers uncompleted bot finding threads requesting verification.
 
     Returns:
       Deduplicated list of eligible finding root `Comment` objects for current
       MR finding discussions that have a non-bot `@codemender verify` reply
-      after any bot `failed` reply and no completed verdict.
+      after any bot `failed` reply and no completed verdict across any thread.
 
     Raises:
       RepoHostAuthError: If `CODEMENDER_GITLAB_TOKEN` is missing or rejected.
@@ -1614,22 +1667,27 @@ class GitLabRepoHost(RepoHost):
     change_context = self.get_change_context()
     encoded_project_id = self._encoded_project_id(change_context.repo_id)
     current_user_id = self._get_current_user_id()
-    threads: list[Comment] = []
-    seen_finding_ids: set[str] = set()
+    completed_finding_ids: set[str] = set()
+    candidates_by_finding_id: dict[str, Comment] = {}
     for discussion in self._fetch_discussions(
         encoded_project_id, change_context.change_id
     ):
-      thread = self._parse_verify_thread(
+      completed_id, candidate = self._parse_verify_thread(
           discussion,
           merge_request_iid=change_context.change_id,
           head_sha=change_context.head_sha,
           current_user_id=current_user_id,
-          seen_finding_ids=seen_finding_ids,
       )
-      if thread is not None and thread.finding_id:
-        seen_finding_ids.add(thread.finding_id)
-        threads.append(thread)
-    return threads
+      if completed_id:
+        completed_finding_ids.add(completed_id)
+      elif candidate is not None and candidate.finding_id:
+        candidates_by_finding_id.setdefault(candidate.finding_id, candidate)
+
+    return [
+        thread
+        for finding_id, thread in candidates_by_finding_id.items()
+        if finding_id not in completed_finding_ids
+    ]
 
   def _parse_verify_thread(
       self,
@@ -1638,62 +1696,40 @@ class GitLabRepoHost(RepoHost):
       merge_request_iid: str,
       head_sha: str,
       current_user_id: int,
-      seen_finding_ids: set[str],
-  ) -> Comment | None:
-    """Returns the root finding `Comment` if this thread should be verified.
+  ) -> tuple[str | None, Comment | None]:
+    """Parses one discussion as `(completed_finding_id, candidate_thread)`.
 
-    Skips non-bot roots, outdated commits, threads with a completed bot
-    verdict, and threads lacking a non-bot `@codemender verify` reply after any
-    bot `failed` reply.
+    Skips non-bot roots, outdated diff notes, and non-finding notes, returning
+    at most one populated element.
     """
     notes = _discussion_notes(discussion)
     if not notes:
-      return None
+      return None, None
 
     root_note = notes[0]
     root_comment_id = self._bot_note_id(root_note, current_user_id)
     if root_comment_id is None:
-      return None
+      return None, None
 
     # Skip outdated threads before scanning replies.
     if _is_diff_note_outdated(root_note, head_sha):
-      return None
+      return None, None
 
     root_body = str(root_note.get("body") or "")
     finding_match = FINDING_TAG_RE.match(root_body.lstrip())
     if finding_match is None:
-      return None
+      return None, None
 
     finding_id = finding_match.group(1)
-    if finding_id in seen_finding_ids:
-      return None
-
-    has_verify_request = False
-    for reply_note in notes[1:]:
-      if not isinstance(reply_note, Mapping) or reply_note.get("system"):
-        continue
-      author = reply_note.get("author")
-      author_mapping = author if isinstance(author, Mapping) else {}
-      author_id = _extract_gitlab_id(author_mapping)
-      reply_body = str(reply_note.get("body") or "")
-
-      if author_id == current_user_id:
-        if _has_completed_verify_verdict(reply_body, finding_id):
-          return None
-        if _has_failed_verify_reply(reply_body, finding_id):
-          has_verify_request = False
-        continue
-
-      if author_id is None or _is_bot_author(author_mapping, current_user_id):
-        continue
-
-      if not has_verify_request and has_verify_command(reply_body):
-        has_verify_request = True
-
+    is_completed, has_verify_request = _classify_verify_replies(
+        notes, finding_id=finding_id, current_user_id=current_user_id
+    )
+    if is_completed:
+      return finding_id, None
     if not has_verify_request:
-      return None
+      return None, None
 
-    return self._comment_from_note(
+    comment = self._comment_from_note(
         root_note,
         comment_id=root_comment_id,
         mr_iid=merge_request_iid,
@@ -1702,3 +1738,4 @@ class GitLabRepoHost(RepoHost):
         kind="suggestion" if "```suggestion" in root_body else "patch",
         body=root_body,
     )
+    return None, comment

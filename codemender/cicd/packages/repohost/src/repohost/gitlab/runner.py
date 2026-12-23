@@ -169,6 +169,12 @@ def _validate_secret_token(
             "in your GitLab CI job YAML so GitLab mints an OIDC token for "
             "Google Cloud sign-in"
         )
+      elif name == "CODEMENDER_GITLAB_TOKEN":
+        errors.append(
+            "CODEMENDER_GITLAB_TOKEN is unset; configure a Reporter-role "
+            "GitLab access token with 'api' scope as a Masked, Unprotected "
+            "CI/CD variable named CODEMENDER_GITLAB_TOKEN"
+        )
       else:
         errors.append(f"{name} is required")
     return ""
@@ -244,7 +250,12 @@ class GitLabRunnerConfig:
   max_workers: int = DEFAULT_MAX_WORKERS
 
   @classmethod
-  def from_env(cls, env: Mapping[str, str] | None = None) -> Self:
+  def from_env(
+      cls,
+      env: Mapping[str, str] | None = None,
+      *,
+      require_gitlab_token: bool = False,
+  ) -> Self:
     """Loads and validates `GitLabRunnerConfig` in a single read-only pass."""
     source = os.environ if env is None else env
     # Gather every config problem into `errors` so CI reports them all at once.
@@ -270,7 +281,7 @@ class GitLabRunnerConfig:
     gitlab_token = _validate_secret_token(
         source.get("CODEMENDER_GITLAB_TOKEN", ""),
         "CODEMENDER_GITLAB_TOKEN",
-        False,
+        require_gitlab_token,
         errors,
     )
     log_level, fail_on_findings, fix_enabled, max_workers = (

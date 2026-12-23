@@ -45,6 +45,7 @@ from repohost.gitlab.repo_host import (
     MAX_GITLAB_NOTE_CHARACTERS,
     STICKY_SUMMARY_MARKER,
     _SHA_RE,
+    is_fork_from_env,
     sanitize_gitlab_markdown,
     truncate_gitlab_note,
 )
@@ -2541,12 +2542,71 @@ class TestGitLabRepoHost(unittest.TestCase):
     self.mock_session.get.side_effect = _route_get
     return requested_urls
 
+  # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0006
+  def test_is_fork_from_env(self):
+    self.assertFalse(
+        is_fork_from_env({
+            "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "100",
+            "CI_MERGE_REQUEST_PROJECT_ID": "100",
+            "CI_PROJECT_ID": "100",
+        })
+    )
+    self.assertFalse(
+        is_fork_from_env({
+            "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "100",
+            "CI_PROJECT_ID": "100",
+        })
+    )
+    self.assertTrue(
+        is_fork_from_env({
+            "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "200",
+            "CI_MERGE_REQUEST_PROJECT_ID": "100",
+            "CI_PROJECT_ID": "200",
+        })
+    )
+    self.assertTrue(
+        is_fork_from_env({
+            "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "100",
+            "CI_MERGE_REQUEST_PROJECT_ID": "100",
+            "CI_PROJECT_ID": "200",
+        })
+    )
+    self.assertIsNone(is_fork_from_env({"CI_PROJECT_ID": "100"}))
+    self.assertIsNone(
+        is_fork_from_env({"CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "100"})
+    )
+
+  # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
+  def test_get_live_head_sha(self):
+    no_token_env = {**self.default_env, "CODEMENDER_GITLAB_TOKEN": ""}
+    with self.assertRaises(RepoHostAuthError):
+      GitLabRepoHost(
+          env=no_token_env, session=self.mock_session
+      ).get_live_head_sha()
+
+    sha_from_diff_refs = "a" * 40
+    sha_from_top_level = "b" * 40
+    self.mock_session.get.return_value = _mock_response({
+        "sha": sha_from_top_level,
+        "diff_refs": {"head_sha": sha_from_diff_refs},
+    })
+    host = GitLabRepoHost(env=self.default_env, session=self.mock_session)
+    self.assertEqual(host.get_live_head_sha(), sha_from_top_level)
+
+    self.mock_session.get.return_value = _mock_response(
+        {"diff_refs": {"head_sha": sha_from_diff_refs}}
+    )
+    self.assertEqual(host.get_live_head_sha(), sha_from_diff_refs)
+
+    for bad_payload in ({}, {"sha": "not-a-sha"}):
+      with self.subTest(bad_payload=bad_payload):
+        self.mock_session.get.return_value = _mock_response(bad_payload)
+        with self.assertRaises(RepoHostError):
+          host.get_live_head_sha()
+
   # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
-  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0008
-  def test_list_verify_threads_requires_token_discovers_eligible_and_filters_bots(
-      self,
-  ):
+  def test_list_verify_threads_requires_token_and_caches_reply_targets(self):
     no_token_env = {
         **self.default_env,
         "CODEMENDER_GITLAB_TOKEN": "",
@@ -2559,13 +2619,17 @@ class TestGitLabRepoHost(unittest.TestCase):
     self.mock_session.get.assert_not_called()
 
     discussion_diff = "a" * 40
+    suggestion_body = (
+        "<!-- codemender-finding:f_diff -->\n"
+        "```suggestion:-0+0\nfixed()\n```"
+    )
     discussions = [
         _discussion(
             discussion_diff,
             notes=[
                 _note(
                     3001,
-                    "<!-- codemender-finding:f_diff -->\nInline fix",
+                    suggestion_body,
                     note_type="DiffNote",
                     position={"head_sha": _DEFAULT_HEAD_SHA, "new_line": 12},
                 ),
@@ -2579,18 +2643,60 @@ class TestGitLabRepoHost(unittest.TestCase):
             ],
         ),
         _discussion(
-            "h" * 40,
+            "0a" * 20,
             notes=[
-                _note(3005, "<!-- codemender-finding:f_mixed -->\nMixed replies"),
-                _note(
-                    3006,
-                    "@codemender verify",
-                    author_id=805,
-                    author_bot=True,
-                ),
-                _note(3007, "@codemender verify", author_id=802),
+                _note(3025, "<!-- codemender-finding:f_diff -->\nDuplicate"),
+                _note(3026, "@codemender verify", author_id=804),
             ],
         ),
+    ]
+    requested_urls = self._stub_verify_session(discussions)
+    self.mock_session.post.return_value = _mock_response(
+        {"id": 3999, "body": "Cached reply"}, status_code=201
+    )
+
+    host = GitLabRepoHost(env=self.default_env, session=self.mock_session)
+    threads = host.list_verify_threads()
+
+    self.assertEqual(
+        threads,
+        [
+            Comment(
+                comment_id="3001",
+                url="",
+                finding_id="f_diff",
+                outdated=False,
+                kind="suggestion",
+                body=suggestion_body,
+                author="user-701",
+                is_bot_comment=True,
+            ),
+        ],
+    )
+    self.assertEqual(
+        requested_urls,
+        [
+            "https://gitlab.example.com/api/v4/user",
+            f"{_MR_API_BASE}/discussions?per_page=100",
+        ],
+    )
+
+    # _note_to_discussion was populated so reply_to_comment makes zero GETs.
+    self.mock_session.get.reset_mock()
+    reply = host.reply_to_comment("3001", "Verdict posted")
+    self.mock_session.get.assert_not_called()
+    post_url = self.mock_session.post.call_args.args[0]
+    self.assertEqual(
+        post_url, f"{_MR_API_BASE}/discussions/{discussion_diff}/notes"
+    )
+    self.assertEqual(reply.comment_id, "3999")
+
+  # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
+  def test_list_verify_threads_skips_ineligible_roots_bots_and_non_command_text(
+      self,
+  ):
+    discussions = [
         _discussion(
             "b" * 40,
             notes=[
@@ -2616,13 +2722,6 @@ class TestGitLabRepoHost(unittest.TestCase):
             ],
         ),
         _discussion(
-            "g" * 40,
-            notes=[
-                _note(3025, "<!-- codemender-finding:f_diff -->\nDuplicate"),
-                _note(3026, "@codemender verify", author_id=804),
-            ],
-        ),
-        _discussion(
             "d" * 40,
             notes=[
                 _note(
@@ -2636,7 +2735,7 @@ class TestGitLabRepoHost(unittest.TestCase):
         _discussion("e" * 40, notes=[_note(3040, "Plain bot note")]),
         _discussion("f" * 40, notes=[_note(3050, system=True)]),
         _discussion(
-            "i" * 40,
+            "0c" * 20,
             notes=[
                 _note(
                     3060,
@@ -2645,9 +2744,9 @@ class TestGitLabRepoHost(unittest.TestCase):
                 )
             ],
         ),
-        _discussion("j" * 40, notes=[]),
+        _discussion("0d" * 20, notes=[]),
         _discussion(
-            "k" * 40,
+            "0e" * 20,
             notes=[
                 _note(5001, "<!-- codemender-finding:f_bots -->\nPatch"),
                 _note(5002, "@codemender verify", author_id=701),
@@ -2670,66 +2769,39 @@ class TestGitLabRepoHost(unittest.TestCase):
                     author_id=813,
                     username="group_7_bot",
                 ),
+                _note(5006, "@codemender verify", author_id=None),
+                _note(5007, "@codemender verify", author_id="bad-id"),
+            ],
+        ),
+        _discussion(
+            "0b" * 20,
+            notes=[
+                _note(
+                    3005, "<!-- codemender-finding:f_mixed -->\nMixed replies"
+                ),
+                _note(
+                    3006,
+                    "@codemender verify",
+                    author_id=805,
+                    author_bot=True,
+                ),
+                _note(3007, "@codemender verify", author_id=802),
             ],
         ),
     ]
-    requested_urls = self._stub_verify_session(discussions)
-    self.mock_session.post.return_value = _mock_response(
-        {"id": 3999, "body": "Cached reply"}, status_code=201
-    )
-
+    self._stub_verify_session(discussions)
     host = GitLabRepoHost(env=self.default_env, session=self.mock_session)
     threads = host.list_verify_threads()
 
-    self.assertEqual(
-        threads,
-        [
-            Comment(
-                comment_id="3001",
-                url="",
-                finding_id="f_diff",
-                outdated=False,
-                kind="patch",
-                body="<!-- codemender-finding:f_diff -->\nInline fix",
-                author="user-701",
-                is_bot_comment=True,
-            ),
-            Comment(
-                comment_id="3005",
-                url="",
-                finding_id="f_mixed",
-                outdated=False,
-                kind="patch",
-                body="<!-- codemender-finding:f_mixed -->\nMixed replies",
-                author="user-701",
-                is_bot_comment=True,
-            ),
-        ],
-    )
-    self.assertEqual(
-        requested_urls,
-        [
-            "https://gitlab.example.com/api/v4/user",
-            f"{_MR_API_BASE}/discussions?per_page=100",
-        ],
-    )
-
-    # _note_to_discussion was populated so reply_to_comment makes zero GETs.
-    self.mock_session.get.reset_mock()
-    reply = host.reply_to_comment("3001", "Verdict posted")
-    self.mock_session.get.assert_not_called()
-    post_url = self.mock_session.post.call_args[0][0]
-    self.assertEqual(
-        post_url, f"{_MR_API_BASE}/discussions/{discussion_diff}/notes"
-    )
-    self.assertEqual(reply.comment_id, "3999")
+    self.assertEqual([thread.finding_id for thread in threads], ["f_mixed"])
+    self.assertEqual(threads[0].kind, "patch")
 
   # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
-  def test_list_verify_threads_tracks_terminal_verdicts_and_retryable_states(
+  def test_list_verify_threads_skips_completed_verdicts_across_discussions(
       self,
   ):
-    discussions = [
+    completed_first = [
         _discussion(
             "1" * 40,
             notes=[
@@ -2740,6 +2812,7 @@ class TestGitLabRepoHost(unittest.TestCase):
                     "<!-- codemender-verify:done finding:f_verified"
                     " status:VERIFIED -->\nVerified",
                 ),
+                _note(6004, "@codemender verify", author_id=806),
             ],
         ),
         _discussion(
@@ -2766,6 +2839,32 @@ class TestGitLabRepoHost(unittest.TestCase):
                 ),
             ],
         ),
+        _discussion(
+            "4" * 40,
+            notes=[
+                _note(
+                    6025, "<!-- codemender-finding:f_verified -->\nDuplicate"
+                ),
+                _note(6026, "@codemender verify", author_id=807),
+            ],
+        ),
+    ]
+    eligible_first = [completed_first[3], *completed_first[:3]]
+    for order_label, discussions in (
+        ("completed_first", completed_first),
+        ("eligible_first", eligible_first),
+    ):
+      with self.subTest(order=order_label):
+        self._stub_verify_session(discussions)
+        host = GitLabRepoHost(env=self.default_env, session=self.mock_session)
+        self.assertEqual(host.list_verify_threads(), [])
+
+  # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
+  def test_list_verify_threads_retries_crashed_active_and_fresh_failed_threads(
+      self,
+  ):
+    discussions = [
         _discussion(
             "4" * 40,
             notes=[
