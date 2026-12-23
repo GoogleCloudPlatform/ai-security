@@ -227,7 +227,7 @@ On non-zero worker exit, the CI step reads at most the trailing **64 KiB** (65,5
 
 No tail appears when:
 
-- The task is a `fix` task that exited `3` (download `cm-logs/` to inspect `tasks/fix-finding-NNN/runner.log` instead).
+- The task is a `fix` task that exited `3` with an empty `receipt.error` (download `cm-logs/` to inspect `tasks/fix-finding-NNN/runner.log` instead).
 - The worker terminated before uploading `runner.log` (OOM kill, startup crash, or local Docker `SIGKILL` timeout).
 - The upload failed inside the worker. In that case, `cm-worker` dumps `runner.log` to container stderr between these markers:
 
