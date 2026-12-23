@@ -47,7 +47,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import traceback
 from typing import Any
 
 import attrs
@@ -56,6 +55,7 @@ from codemender.log_format import (
     align_truncated_tail,
     extract_error_source,
     format_source_error,
+    log_sanitized_exception,
     parse_log_level,
     sanitize_log_error,
     task_log_context,
@@ -103,12 +103,6 @@ _MAX_ARTIFACT_BYTES = 10 * 1024 * 1024
 
 class LauncherError(Exception):
   """cm-runner or worker task could not be started or timed out."""
-
-  def __init__(
-      self, message: str = "", *, error_source: str | None = None
-  ) -> None:
-    super().__init__(message)
-    self.error_source: str | None = error_source
 
 
 @dataclass
@@ -193,13 +187,9 @@ class ParallelResult:
       object.__setattr__(self, "key", self.task_id)
     if self.exit_code is None and self.receipt is not None:
       object.__setattr__(self, "exit_code", self.receipt.exit_code)
-    is_clean_exit_3 = (
-        self.exit_code == EXIT_EXECUTION_FAILURE
-        and self.receipt is not None
-        and self.receipt.error is None
-        and getattr(self.receipt, "error_code", None) is None
-    )
-    if self.error is None or is_clean_exit_3:
+    if self.error is None or is_clean_no_fix_receipt(
+        self.receipt, task_id=self.task_id
+    ):
       object.__setattr__(self, "error", "")
 
   @property
@@ -345,28 +335,20 @@ def _resolve_ref_sha(repo_dir: Path | str, ref: str) -> str:
 def is_clean_no_fix_receipt(
     receipt: ExecutionReceipt | None,
     *,
-    command: str = "",
     task_id: str = "",
 ) -> bool:
   """Returns True only for a clean `fix` exit-3 receipt with no error."""
   if receipt is None:
     return False
-  receipt_command = getattr(receipt, "command", "") or ""
-  receipt_task_id = getattr(receipt, "task_id", "") or ""
-  is_fix = (
-      command == "fix"
-      or receipt_command == "fix"
-      or task_id.startswith("fix-")
-      or (
-          isinstance(receipt_task_id, str)
-          and receipt_task_id.startswith("fix-")
-      )
-  )
+  receipt_command = getattr(receipt, "command", None)
+  if receipt_command:
+    is_fix = receipt_command == "fix"
+  else:
+    is_fix = bool(task_id) and task_id.startswith("fix-")
   return (
       is_fix
       and receipt.exit_code == EXIT_EXECUTION_FAILURE
       and receipt.error is None
-      and getattr(receipt, "error_code", None) is None
   )
 
 
@@ -443,7 +425,7 @@ def _spill_runner_log(cache: ArtifactCache, task_id: str) -> None:
     logger.debug(
         "Failed to spill runner.log for task %s: %s",
         task_id,
-        sanitize_log_error(str(exc)),
+        exc,
     )
 
 
@@ -620,23 +602,17 @@ class Launcher(abc.ABC):
         logger.warning(
             "Worker dispatch timed out for task %s: %s",
             task_id,
-            sanitize_log_error(str(exc)),
+            exc,
         )
         dispatch_error = exc
         exit_code = 124
       except Exception as exc:  # pylint: disable=broad-exception-caught
-        logger.error(
-            "Worker dispatch raised %s for task %s: %s",
-            type(exc).__name__,
-            task_id,
-            sanitize_log_error(str(exc)),
+        log_sanitized_exception(
+            logger,
+            f"Worker dispatch raised {type(exc).__name__} for task {task_id}",
+            exc,
+            max_traceback_length=2000,
         )
-        if logger.isEnabledFor(logging.DEBUG):
-          logger.debug(
-              "Worker dispatch traceback for task %s: %s",
-              task_id,
-              sanitize_log_error(traceback.format_exc(), max_length=2000),
-          )
         dispatch_error = exc
         exit_code = 1
 
@@ -678,7 +654,7 @@ class Launcher(abc.ABC):
             "Worker exited with code %s but receipt unreadable for %s: %s",
             exit_code,
             task_id,
-            sanitize_log_error(str(exc)),
+            exc,
         )
 
       if receipt is None:
@@ -734,7 +710,7 @@ class Launcher(abc.ABC):
           logger.warning(
               "Failed to probe runner.log for %s: %s",
               task_id,
-              sanitize_log_error(str(exc)),
+              exc,
           )
 
         receipt = _synthesize_fallback_receipt(
@@ -752,13 +728,11 @@ class Launcher(abc.ABC):
           logger.warning(
               "Failed to writeback synthesized receipt for %s: %s",
               task_id,
-              sanitize_log_error(str(exc)),
+              exc,
           )
 
       # REQ-0007 #3: failure-spill runner.log to stderr on abnormal exit
-      is_clean_no_fix = is_clean_no_fix_receipt(
-          receipt, command=command, task_id=task_id
-      )
+      is_clean_no_fix = is_clean_no_fix_receipt(receipt, task_id=task_id)
       if receipt.exit_code != 0 and not is_clean_no_fix:
         _spill_runner_log(cache, task_id)
 
@@ -825,11 +799,13 @@ class Launcher(abc.ABC):
           sanitized_error
           or "no error details recorded in receipt; check CI logs or cm-logs/"
       )
-      raise LauncherError(
+      msg = (
           f"find-diff failed with exit code {receipt.exit_code} "
-          f"(status={receipt.status}): {err_detail}",
-          error_source=source,
+          f"(status={receipt.status}): {err_detail}"
       )
+      if source is not None:
+        msg = format_source_error(source, msg, max_length=None)
+      raise LauncherError(msg)
 
     log_text = ""
     try:
@@ -1312,21 +1288,13 @@ class Launcher(abc.ABC):
             t.manifest.command, timeout_seconds
         )
         receipt = self.run_worker(t.task_id, timeout_seconds=task_timeout)
-        error_msg = (
-            ""
-            if receipt.status == "SUCCESS"
-            or is_clean_no_fix_receipt(
-                receipt, command=t.manifest.command, task_id=t.task_id
-            )
-            else (receipt.error or "")
-        )
         return ParallelResult(
             key=t.key or t.task_id,
             task_id=t.task_id,
             receipt=receipt,
             exit_code=receipt.exit_code,
             log=receipt.error or "",
-            error=error_msg,
+            error=receipt.error or "",
         )
       return self.run_isolated(
           t,
@@ -1346,18 +1314,13 @@ class Launcher(abc.ABC):
         except NotImplementedError:
           raise
         except Exception as e:  # pylint: disable=broad-exception-caught
-          logger.error(
-              "Unexpected %s in parallel task %r: %s",
-              type(e).__name__,
-              task.key or task.task_id,
-              sanitize_log_error(str(e)),
+          log_sanitized_exception(
+              logger,
+              f"Unexpected {type(e).__name__} in parallel task"
+              f" {task.key or task.task_id!r}",
+              e,
+              max_traceback_length=2000,
           )
-          if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                "Unexpected exception traceback in parallel task %r: %s",
-                task.key or task.task_id,
-                sanitize_log_error(traceback.format_exc(), max_length=2000),
-            )
           result = ParallelResult(
               key=task.key,
               task_id=task.task_id,

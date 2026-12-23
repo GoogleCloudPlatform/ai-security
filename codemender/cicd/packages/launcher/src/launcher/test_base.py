@@ -48,6 +48,7 @@ from unittest import mock
 from codemender.log_format import (
     CodeMenderFormatter,
     DEFAULT_LOG_LEVEL,
+    extract_error_source,
     get_task_id,
     scoped_stderr_logging,
     task_log_context,
@@ -409,40 +410,9 @@ class TestLauncherContract(unittest.TestCase):
     finally:
       temp_dir.cleanup()
 
-  def test_run_worker_fix_exit_3_with_error_code_spills_runner_log(self):
-    temp_dir = tempfile.TemporaryDirectory()
-    try:
-      cache = LocalArtifactCache(Path(temp_dir.name))
-      launcher = _TestLauncher(cache=cache)
-      task_id = "fix-finding-005"
-      log_key = f"tasks/{task_id}/output/runner.log"
-      cache.put_bytes(log_key, b"Timeout diagnostic line\n")
-
-      duck_receipt = SimpleNamespace(
-          status="FAILURE",
-          exit_code=3,
-          command="fix",
-          task_id=task_id,
-          error=None,
-          error_code="CM_TIMEOUT",
-          artifacts={"log": log_key},
-      )
-      launcher.worker_exit_codes[task_id] = 3
-
-      buf = io.StringIO()
-      with (
-          mock.patch.object(cache, "get_receipt", return_value=duck_receipt),
-          mock.patch.object(sys, "stderr", buf),
-      ):
-        res = launcher.run_worker(task_id)
-
-      self.assertIs(res, duck_receipt)
-      self.assertIn("Timeout diagnostic line", buf.getvalue())
-    finally:
-      temp_dir.cleanup()
-
   def test_is_clean_no_fix_receipt_predicates(self):
-    self.assertFalse(is_clean_no_fix_receipt(None, command="fix"))
+    self.assertFalse(is_clean_no_fix_receipt(None))
+    self.assertFalse(is_clean_no_fix_receipt(None, task_id="fix-1"))
     clean = ExecutionReceipt(
         status="FAILURE",
         exit_code=3,
@@ -453,20 +423,17 @@ class TestLauncherContract(unittest.TestCase):
         error=None,
     )
     self.assertTrue(is_clean_no_fix_receipt(clean))
+    # Fallback to task_id only when receipt lacks .command.
     self.assertTrue(
         is_clean_no_fix_receipt(
-            SimpleNamespace(
-                command="unknown", task_id="t1", exit_code=3, error=None
-            ),
-            command="fix",
+            SimpleNamespace(exit_code=3, error=None),
+            task_id="fix-123",
         )
     )
-    self.assertTrue(
+    self.assertFalse(
         is_clean_no_fix_receipt(
-            SimpleNamespace(
-                command="unknown", task_id="t1", exit_code=3, error=None
-            ),
-            task_id="fix-123",
+            SimpleNamespace(exit_code=3, error=None),
+            task_id="verify-123",
         )
     )
     self.assertFalse(
@@ -482,29 +449,19 @@ class TestLauncherContract(unittest.TestCase):
             )
         )
     )
-    self.assertFalse(
-        is_clean_no_fix_receipt(
-            SimpleNamespace(
-                command="fix",
-                task_id="fix-finding-001",
-                exit_code=3,
-                error=None,
-                error_code="CM_TIMEOUT",
-            )
-        )
+    verify_exit3 = ExecutionReceipt(
+        status="FAILURE",
+        exit_code=3,
+        command="verify",
+        task_id="verify-finding-001",
+        started_at="2026-11-01T00:00:00Z",
+        completed_at="2026-11-01T00:01:00Z",
+        error=None,
     )
+    self.assertFalse(is_clean_no_fix_receipt(verify_exit3))
+    # Authoritative receipt.command="verify" wins even if task_id starts with fix-.
     self.assertFalse(
-        is_clean_no_fix_receipt(
-            ExecutionReceipt(
-                status="FAILURE",
-                exit_code=3,
-                command="verify",
-                task_id="verify-finding-001",
-                started_at="2026-11-01T00:00:00Z",
-                completed_at="2026-11-01T00:01:00Z",
-                error=None,
-            )
-        )
+        is_clean_no_fix_receipt(verify_exit3, task_id="fix-override")
     )
     self.assertFalse(
         is_clean_no_fix_receipt(
@@ -1144,8 +1101,9 @@ class TestFindOrchestration(unittest.TestCase):
       self.launcher.find(self.repo_dir, base_ref="main")
 
     err_msg = str(ctx.exception)
-    self.assertEqual(ctx.exception.error_source, "cm")
-    self.assertIn("find-diff failed with exit code 3", err_msg)
+    self.assertFalse(hasattr(ctx.exception, "error_source"))
+    self.assertEqual(extract_error_source(err_msg), "cm")
+    self.assertTrue(err_msg.startswith("cm: find-diff failed with exit code 3"))
     self.assertIn("cm: 'cm find --diff' failed", err_msg)
     self.assertNotIn("RAW_RUNNER_LOG_SHOULD_NOT_APPEAR", err_msg)
     self.assertNotIn("\n", err_msg)
@@ -1181,21 +1139,39 @@ class TestFindOrchestration(unittest.TestCase):
       self.launcher.find(self.repo_dir, base_ref="main")
 
     err_msg = str(ctx.exception)
-    self.assertIsNone(ctx.exception.error_source)
+    self.assertFalse(hasattr(ctx.exception, "error_source"))
+    self.assertIsNone(extract_error_source(err_msg))
     self.assertIn(
         "no error details recorded in receipt; check CI logs or cm-logs/",
         err_msg,
     )
     self.assertNotIn("RAW_OLD_WORKER_RUNNER_LOG_CONTENT", err_msg)
 
-  def test_launcher_error_error_source_defaults_to_none(self):
-    plain = LauncherError("simple message")
-    self.assertEqual(str(plain), "simple message")
-    self.assertIsNone(plain.error_source)
+  def test_find_worker_failure_preserves_full_bounded_receipt_error(self):
+    self.launcher.worker_exit_codes["find"] = EXIT_EXECUTION_FAILURE
+    bounded_error = "cm: " + ("x" * 486) + "ROOT_CAUSE"
+    self.assertEqual(len(bounded_error), 500)
+    receipt = ExecutionReceipt(
+        status="FAILURE",
+        exit_code=EXIT_EXECUTION_FAILURE,
+        command="find-diff",
+        task_id="find",
+        started_at="2026-10-30T00:00:00Z",
+        completed_at="2026-10-30T00:01:00Z",
+        error=bounded_error,
+    )
+    self.cache.put_receipt("find", receipt)
 
-    tagged = LauncherError("timed out", error_source="timeout")
-    self.assertEqual(str(tagged), "timed out")
-    self.assertEqual(tagged.error_source, "timeout")
+    with (
+        mock.patch("sys.stderr.write"),
+        self.assertRaises(LauncherError) as ctx,
+    ):
+      self.launcher.find(self.repo_dir, base_ref="main")
+
+    err_msg = str(ctx.exception)
+    self.assertEqual(extract_error_source(err_msg), "cm")
+    self.assertIn("ROOT_CAUSE", err_msg)
+    self.assertTrue(err_msg.endswith("ROOT_CAUSE"))
 
   def test_find_propagates_storage_cache_errors(self):
     receipt = ExecutionReceipt(
@@ -2365,7 +2341,7 @@ class TestBug08RobustnessAndInputSanitization(unittest.TestCase):
     )
     self.assertEqual(r3.error, "timeout: worker timed out")
 
-    # Clean exit_code=3 receipt (error=None, no error_code) clears error to "".
+    # Clean fix exit_code=3 receipt (error=None) clears error to "".
     clean_rec = ExecutionReceipt(
         status="FAILURE",
         exit_code=3,
@@ -2395,22 +2371,23 @@ class TestBug08RobustnessAndInputSanitization(unittest.TestCase):
     self.assertEqual(r5.exit_code, 3)
     self.assertEqual(r5.error, "cm: 'cm fix' exited with code 1")
 
-    # Exit_code=3 duck-typed receipt with error_code set preserves error.
-    code_rec = SimpleNamespace(
+    # Non-fix exit_code=3 receipt (e.g., verify) with error=None preserves error.
+    verify_exit3_rec = ExecutionReceipt(
         status="FAILURE",
         exit_code=3,
-        command="fix",
-        task_id="fix-3",
+        command="verify",
+        task_id="verify-x",
+        started_at="2026-11-01T00:00:00Z",
+        completed_at="2026-11-01T00:01:00Z",
         error=None,
-        error_code="CM_TIMEOUT",
     )
     r6 = ParallelResult(
-        key="k6",
-        receipt=code_rec,  # type: ignore[arg-type]
-        error="timeout: cm fix timed out",
+        task_id="verify-x",
+        receipt=verify_exit3_rec,
+        error="boom",
     )
     self.assertEqual(r6.exit_code, 3)
-    self.assertEqual(r6.error, "timeout: cm fix timed out")
+    self.assertEqual(r6.error, "boom")
 
 
 # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0001
