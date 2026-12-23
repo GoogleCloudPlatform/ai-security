@@ -50,8 +50,38 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
+      # Governing: docs/openspec/specs/tech/components/telemetry/spec.md#req-0001
+      - name: Verify base telemetry wheel excludes BigQuery and tests
+        run: |
+          python -m venv "$RUNNER_TEMP/telemetry-base"
+          source "$RUNNER_TEMP/telemetry-base/bin/activate"
+          python -m pip install ./packages/telemetry
+          python -I - <<'PY'
+          from importlib import metadata
+          from pathlib import Path
+          from telemetry import NoOpTelemetrySink, TelemetryRecord
+
+          installed = {d.metadata["Name"].lower() for d in metadata.distributions()}
+          assert "google-cloud-bigquery" not in installed
+          files = metadata.files("codemender-telemetry")
+          source = Path("packages/telemetry/src")
+          expected = {
+              path.relative_to(source) for path in (source / "telemetry").rglob("*.py")
+              if not path.name.startswith("test_")
+          }
+          actual = {Path(path) for path in files if path.suffix == ".py"}
+          assert actual == expected, (expected - actual, actual - expected)
+          sink = NoOpTelemetrySink()
+          sink.emit(TelemetryRecord(
+              run_id="run-1", task_id="find", host_provider="github",
+              organization="acme", repository="acme/payments", event_type="find-diff",
+              execution_mode="local", task_status="SUCCESS", duration_seconds=1.0,
+          ))
+          sink.close()
+          PY
       # Governing: docs/openspec/specs/tech/systems/codemender-runner/spec.md#req-0001
       # Governing: docs/openspec/specs/tech/components/github/spec.md#req-0005
+      # Governing: docs/openspec/specs/tech/components/telemetry/spec.md#req-0001
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -60,6 +90,7 @@ jobs:
             -e ./packages/codemender \
             -e "./packages/launcher[cloudrun]" \
             -e "./packages/repohost[github,gitlab]" \
+            -e ./packages/telemetry \
             pytest pytest-cov
       - name: Run package unit tests
         run: make test-package

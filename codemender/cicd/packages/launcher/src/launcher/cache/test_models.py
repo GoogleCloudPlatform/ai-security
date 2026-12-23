@@ -18,6 +18,7 @@
 # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0006
 """Unit tests for ArtifactCache wire models."""
 
+import json
 import unittest
 
 import attrs
@@ -230,12 +231,27 @@ class TestExecutionReceipt(unittest.TestCase):
         ),
         ExecutionReceipt.from_dict(
             self._base_payload(
-                status="FAILURE", exit_code=2, error="Validation failed"
+                status="FAILURE",
+                exit_code=3,
+                error=None,
+                error_code="LAYER1_TIMEOUT",
+            )
+        ),
+        ExecutionReceipt.from_dict(
+            self._base_payload(
+                status="FAILURE",
+                exit_code=2,
+                error="Validation failed",
+                error_code="VALIDATION_ERROR",
             )
         ),
     ]
     for receipt in cases:
-      with self.subTest(status=receipt.status, exit_code=receipt.exit_code):
+      with self.subTest(
+          status=receipt.status,
+          exit_code=receipt.exit_code,
+          error_code=receipt.error_code,
+      ):
         self.assertEqual(
             ExecutionReceipt.from_dict(receipt.to_dict()), receipt
         )
@@ -243,11 +259,59 @@ class TestExecutionReceipt(unittest.TestCase):
             ExecutionReceipt.from_json(receipt.to_json()), receipt
         )
 
+  def test_to_dict_omits_unset_error_code(self):
+    unset = ExecutionReceipt.from_dict(self._base_payload()).to_dict()
+    self.assertIn("error", unset)
+    self.assertNotIn("error_code", unset)
+
+    with_code = ExecutionReceipt.from_dict(
+        self._base_payload(
+            status="FAILURE", exit_code=3, error_code="LAYER1_TIMEOUT"
+        )
+    ).to_dict()
+    self.assertEqual(with_code["error_code"], "LAYER1_TIMEOUT")
+
+  def test_from_dict_and_from_json_ignore_unknown_keys(self):
+    cases = [
+        ("scalar_unknown", {"future_schema_version": 2}),
+        (
+            "future_telemetry_fields",
+            {
+                "cm_version": "",
+                "cm_stats": {"input_tokens": 500},
+                "unused": None,
+            },
+        ),
+    ]
+    for name, extras in cases:
+      with self.subTest(case=name):
+        payload = self._base_payload(**extras)
+        from_dict = ExecutionReceipt.from_dict(payload)
+        from_json = ExecutionReceipt.from_json(json.dumps(payload))
+        self.assertEqual(from_dict, from_json)
+        self.assertTrue(from_dict.ok)
+
+    with self.subTest(case="non_string_unknown_key"):
+      payload = dict(self._base_payload())
+      payload[123] = "ignored"  # type: ignore[index]
+      self.assertEqual(ExecutionReceipt.from_dict(payload).task_id, "find")
+
+    with self.subTest(case="manifest_and_scan_meta_remain_strict"):
+      with self.assertRaises(ValidationError):
+        RunManifest.from_dict(
+            {"command": "init", "task_id": "init-1", "unknown_key": 1}
+        )
+      with self.assertRaises(ValidationError):
+        ScanMetadata.from_dict(
+            {"base_ref": "main", "head_sha": "abc123", "unknown_key": 1}
+        )
+
   def test_validation_invariants(self):
     invalid_overrides = [
         {"status": "FAILURE", "exit_code": 0, "error": None},
         {"status": "SUCCESS", "exit_code": 2, "error": "err"},
         {"status": "SUCCESS", "exit_code": 0, "error": "unexpected"},
+        {"status": "SUCCESS", "exit_code": 0, "error_code": "UNEXPECTED"},
         {"status": "FAILURE", "exit_code": 2, "error": None},
         {"status": "FAILURE", "exit_code": 143, "error": ""},
         {"status": "UNKNOWN"},
@@ -261,11 +325,20 @@ class TestExecutionReceipt(unittest.TestCase):
         {"finding_count": 1.5},
         {"artifacts": {"log": "../escape.log"}},
         {"artifacts": {"log": "tasks/find/output/.tmp.runner.log"}},
+        {"status": "FAILURE", "exit_code": 3, "error_code": ""},
+        {"status": "FAILURE", "exit_code": 3, "error_code": "   "},
+        {"status": "FAILURE", "exit_code": 3, "error_code": "ERR\x00"},
+        {"status": "FAILURE", "exit_code": 3, "error_code": 42},
     ]
     for overrides in invalid_overrides:
       with self.subTest(overrides=overrides):
         with self.assertRaises(ValidationError):
           ExecutionReceipt.from_dict(self._base_payload(**overrides))
+
+    for non_mapping in (None, ["not", "a", "mapping"], "raw"):
+      with self.subTest(non_mapping=non_mapping):
+        with self.assertRaises(ValidationError):
+          ExecutionReceipt.from_dict(non_mapping)  # type: ignore[arg-type]
 
   def test_hashable_despite_artifacts_mapping(self):
     first = ExecutionReceipt.from_dict(self._base_payload())
@@ -288,6 +361,40 @@ class TestExecutionReceipt(unittest.TestCase):
         )
     )
     self.assertFalse(failure_err.ok)
+
+  def test_is_clean_exit_3_property(self):
+    cases = [
+        ("success", {"status": "SUCCESS", "exit_code": 0}, False),
+        ("clean_exit_3", {"status": "FAILURE", "exit_code": 3}, True),
+        (
+            "exit_3_error_only",
+            {"status": "FAILURE", "exit_code": 3, "error": "Storage failure"},
+            False,
+        ),
+        (
+            "exit_3_error_code_only",
+            {
+                "status": "FAILURE",
+                "exit_code": 3,
+                "error_code": "CM_EXECUTION_ERROR",
+            },
+            False,
+        ),
+        (
+            "exit_3_both_errors",
+            {
+                "status": "FAILURE",
+                "exit_code": 3,
+                "error": "Layer 1 timeout",
+                "error_code": "LAYER1_TIMEOUT",
+            },
+            False,
+        ),
+    ]
+    for name, overrides, expected in cases:
+      with self.subTest(case=name):
+        receipt = ExecutionReceipt.from_dict(self._base_payload(**overrides))
+        self.assertEqual(receipt.is_clean_exit_3, expected)
 
 
 class TestScanMetadata(unittest.TestCase):
