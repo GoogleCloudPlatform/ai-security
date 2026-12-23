@@ -27,6 +27,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -37,6 +39,7 @@ from typing import Any
 import unittest
 from unittest import mock
 
+from codemender import log_format
 from launcher import base as launcher_base
 from launcher import cache as launcher_cache
 from launcher.cloudrun import client as cloudrun_client
@@ -676,7 +679,11 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         scan_cache,
         dispatch_error=RuntimeError("boom\n::error::injected\n##[error]pwn"),
     )
-    with self.assertLogs(gitlab_workflow.logger, level="ERROR") as logs:
+    stderr_buf = io.StringIO()
+    with (
+        contextlib.redirect_stderr(stderr_buf),
+        log_format.scoped_stderr_logging("info"),
+    ):
       exit_code = gitlab_workflow.run_find(
           _make_config(),
           host=host,
@@ -684,11 +691,17 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
           workspace_dir=repo_dir,
       )
     self.assertEqual(exit_code, 1)
-    self.assertEqual(len(logs.output), 1)
-    line = logs.output[0]
+    stderr_text = stderr_buf.getvalue()
+    error_lines = [
+        ln
+        for ln in stderr_text.splitlines()
+        if "[ERROR] repohost.gitlab.gitlab_workflow " in ln
+    ]
+    self.assertEqual(len(error_lines), 1)
+    line = error_lines[0]
     self.assertNotIn("\n", line)
-    self.assertNotIn("::error::injected", line)
-    self.assertNotIn("##[error]", line)
+    self.assertNotIn("::error::injected", stderr_text)
+    self.assertNotIn("##[error]", stderr_text)
     self.assertIn(": :error: :injected", line)
     self.assertIn("# #[error]pwn", line)
 
@@ -1278,7 +1291,7 @@ class TestCmGitLabCliWiring(gitlab_helpers.IsolatedEnvironTestCase):
     tb_lines = [
         ln
         for ln in stderr_dbg.splitlines()
-        if "Unexpected cm-gitlab traceback:" in ln
+        if "Unexpected RuntimeError in cm-gitlab traceback:" in ln
     ]
     self.assertEqual(len(tb_lines), 1)
     self.assertIn("[DEBUG]", tb_lines[0])

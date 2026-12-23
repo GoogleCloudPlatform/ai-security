@@ -948,8 +948,20 @@ class TestMain(unittest.TestCase):
     self.assertEqual(snapshot_log_levels(), sentinel_snapshot)
     self.assertEqual(list(root.handlers), handlers_before)
 
-    with patch.object(gha_runner, "run_pr", side_effect=RuntimeError("boom")):
-      with self.assertRaisesRegex(RuntimeError, "boom"):
+    with (
+        patch.object(gha_runner, "run_pr", side_effect=RuntimeError("boom")),
+        patch("sys.stdout", io.StringIO()),
+        patch("sys.stderr", io.StringIO()),
+    ):
+      rc_err = gha_runner.main(
+          self._env(CODEMENDER_LOG_LEVEL="debug"), argv=[]
+      )
+    self.assertEqual(rc_err, 1)
+    self.assertEqual(snapshot_log_levels(), sentinel_snapshot)
+    self.assertEqual(list(root.handlers), handlers_before)
+
+    with patch.object(gha_runner, "run_pr", side_effect=KeyboardInterrupt()):
+      with self.assertRaises(KeyboardInterrupt):
         gha_runner.main(self._env(CODEMENDER_LOG_LEVEL="debug"), argv=[])
     self.assertEqual(snapshot_log_levels(), sentinel_snapshot)
     self.assertEqual(list(root.handlers), handlers_before)
@@ -1264,6 +1276,97 @@ class TestMain(unittest.TestCase):
         self.assertNotIn("##[error]", lines[0])
         self.assertNotIn("##[warning]", lines[0])
     mock_run_pr.assert_not_called()
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  def test_main_sanitizes_unexpected_exceptions_without_multiline_traceback(
+      self,
+  ):
+    poisoned = "boom\n::error::injected\n##[error]pwn"
+
+    # 1. Default INFO verbosity: sanitized ERROR + ::error:: annotation, no TB.
+    stdout_info = io.StringIO()
+    stderr_info = io.StringIO()
+    with (
+        patch.object(
+            gha_runner, "run_pr", side_effect=RuntimeError(poisoned)
+        ),
+        patch("sys.stdout", stdout_info),
+        patch("sys.stderr", stderr_info),
+    ):
+      rc = gha_runner.main(self._env(CODEMENDER_LOG_LEVEL="info"), argv=[])
+    self.assertEqual(rc, 1)
+    out_lines = [ln for ln in stdout_info.getvalue().splitlines() if ln]
+    error_annotations = [ln for ln in out_lines if ln.startswith("::error::")]
+    self.assertEqual(len(error_annotations), 1)
+    self.assertTrue(
+        error_annotations[0].startswith(
+            "::error::Unexpected RuntimeError in cm-github:"
+        )
+    )
+    self.assertNotIn("::error::injected", stdout_info.getvalue())
+    self.assertNotIn("##[error]", stdout_info.getvalue())
+    self.assertIn(": :error: :injected", error_annotations[0])
+    self.assertIn("# #[error]pwn", error_annotations[0])
+    for line in out_lines:
+      self.assertRegex(line, r"^::(?:error|warning|notice)::")
+
+    err_lines = [ln for ln in stderr_info.getvalue().splitlines() if ln]
+    error_records = [ln for ln in err_lines if "[ERROR]" in ln]
+    self.assertEqual(len(error_records), 1)
+    self.assertIn("Unexpected RuntimeError in cm-github:", error_records[0])
+    self.assertIn(": :error: :injected", error_records[0])
+    self.assertIn("# #[error]pwn", error_records[0])
+    self.assertNotIn("::error::injected", stderr_info.getvalue())
+    self.assertNotIn("##[error]", stderr_info.getvalue())
+    self.assertNotIn("Traceback", stderr_info.getvalue())
+
+    # 2. DEBUG verbosity: single-line sanitized DEBUG traceback, no raw TB.
+    stdout_dbg = io.StringIO()
+    stderr_dbg = io.StringIO()
+    with (
+        patch.object(
+            gha_runner, "run_pr", side_effect=RuntimeError(poisoned)
+        ),
+        patch("sys.stdout", stdout_dbg),
+        patch("sys.stderr", stderr_dbg),
+    ):
+      rc_dbg = gha_runner.main(
+          self._env(CODEMENDER_LOG_LEVEL="debug"), argv=[]
+      )
+    self.assertEqual(rc_dbg, 1)
+    self.assertNotIn("::error::injected", stderr_dbg.getvalue())
+    self.assertNotIn("##[error]", stderr_dbg.getvalue())
+    dbg_lines = [ln for ln in stderr_dbg.getvalue().splitlines() if ln]
+    tb_lines = [
+        ln for ln in dbg_lines if "[DEBUG]" in ln and "RuntimeError" in ln
+    ]
+    self.assertEqual(len(tb_lines), 1)
+    for line in dbg_lines:
+      self.assertRegex(line, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[")
+
+    # 3. Preflight unexpected exception fails closed with should_run=false.
+    host = InMemoryRepoHost()
+    stdout_pre = io.StringIO()
+    stderr_pre = io.StringIO()
+    with (
+        patch.object(
+            gha_runner, "run_preflight", side_effect=RuntimeError(poisoned)
+        ),
+        patch("sys.stdout", stdout_pre),
+        patch("sys.stderr", stderr_pre),
+    ):
+      rc_pre = gha_runner.main(
+          self._env(CODEMENDER_LOG_LEVEL="info"),
+          argv=["--preflight"],
+          host=host,
+      )
+    self.assertEqual(rc_pre, 1)
+    self.assertEqual(host.emitted_outputs.get("should_run"), "false")
+    self.assertTrue(
+        stdout_pre.getvalue().strip().startswith("::error::Unexpected")
+    )
+    self.assertNotIn("::error::injected", stdout_pre.getvalue())
+    self.assertNotIn("##[error]", stdout_pre.getvalue())
 
   @patch.object(gha_runner, "run_pr")
   def test_invalid_cm_team_id_fails_before_running(self, mock_run_pr):

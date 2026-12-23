@@ -24,7 +24,6 @@
 import logging
 from pathlib import Path
 
-from codemender.log_format import sanitize_log_error
 from launcher import base as launcher_base
 from repohost import base as repohost_base
 from repohost import models
@@ -40,9 +39,7 @@ def _evaluate_find_exit_code(
 ) -> int:
   """Logs clear failure or findings-gate diagnostics and returns `0` or `1`."""
   if not outcome.ok:
-    error_message = (
-        sanitize_log_error(outcome.error) or "unknown error"
-    ).rstrip(".")
+    error_message = (outcome.error or "").strip().rstrip(".") or "unknown error"
     logger.error(
         "CodeMender scan failed: %s. Check the CI job log for worker details.",
         error_message,
