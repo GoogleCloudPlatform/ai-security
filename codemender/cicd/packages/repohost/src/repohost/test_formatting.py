@@ -997,6 +997,83 @@ class TestWorkflowFormatting(unittest.TestCase):
         self.assertIn(expected_reason, reply)
         self.assertNotIn("D" * MAX_DESCRIPTION_LENGTH, reply)
 
+  def test_default_render_verify_reply_punctuation_and_report_md_strip(
+      self,
+  ) -> None:
+    dismissed_with_report = default_render_verify_reply(
+        "f1",
+        VerifyReplyStatus.DISMISSED,
+        "Sanitized upstream. See REPORT.md in artifacts for details.",
+    )
+    self.assertIn(
+        "Reason: Sanitized upstream. The proposed fix",
+        dismissed_with_report,
+    )
+    self.assertNotIn("REPORT.md", dismissed_with_report)
+    self.assertNotIn("..", dismissed_with_report)
+
+    start = time.monotonic()
+    whitespace_reply = default_render_verify_reply(
+        "f1", VerifyReplyStatus.DISMISSED, "a" + (" " * 50_000) + "b"
+    )
+    elapsed = time.monotonic() - start
+    self.assertLess(elapsed, 2.0)
+    self.assertIn("Reason: a", whitespace_reply)
+
+    dismissed_only_report = default_render_verify_reply(
+        "f1",
+        VerifyReplyStatus.DISMISSED,
+        "See `REPORT.md` in artifacts for details.",
+    )
+    self.assertEqual(
+        dismissed_only_report,
+        default_render_verify_reply("f1", VerifyReplyStatus.DISMISSED),
+    )
+
+    verified_no_period = default_render_verify_reply(
+        "f1", VerifyReplyStatus.VERIFIED, "Exploit reproduced on head"
+    )
+    self.assertIn(
+        "Details: Exploit reproduced on head. Review and apply",
+        verified_no_period,
+    )
+
+    open_no_period = default_render_verify_reply(
+        "f1", VerifyReplyStatus.OPEN, "Could not verify exploit"
+    )
+    self.assertIn(
+        "Details: Could not verify exploit. Review the finding",
+        open_no_period,
+    )
+
+    failed_with_period = default_render_verify_reply(
+        "f1",
+        VerifyReplyStatus.FAILED,
+        "Source path does not exist.",
+        retry_hint="Reply with `@codemender verify` to retry.",
+    )
+    self.assertIn(
+        "Source path does not exist. Reply with `@codemender verify`",
+        failed_with_period,
+    )
+    self.assertNotIn("..", failed_with_period)
+
+    cancelled_with_period = default_render_verify_reply(
+        "f1",
+        VerifyReplyStatus.CANCELLED,
+        "Timed out.",
+        retry_hint="Reply to retry.",
+    )
+    self.assertIn("(Timed out). Reply to retry.", cancelled_with_period)
+
+    cancelled_with_ellipsis = default_render_verify_reply(
+        "f1",
+        VerifyReplyStatus.CANCELLED,
+        "Timed out...",
+        retry_hint="Reply to retry.",
+    )
+    self.assertIn("(Timed out...). Reply to retry.", cancelled_with_ellipsis)
+
 
 class TestVerifyCommandParsing(unittest.TestCase):
   """Tests Markdown-aware verify command parsing in `has_verify_command`."""

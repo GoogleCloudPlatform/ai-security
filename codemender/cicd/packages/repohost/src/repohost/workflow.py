@@ -1494,7 +1494,6 @@ class Workflow:
             finding_id,
             e,
         )
-        existing_comments = ()
 
     finding_comment, sticky_comment = self._find_bot_verify_comments(
         existing_comments or (), finding_id
@@ -1833,6 +1832,7 @@ class Workflow:
       self,
       outcomes: Sequence[WorkflowVerifyOutcome],
       unfinished: Mapping[str, Comment],
+      finding_ids_by_cache_id: Mapping[str, str],
       *,
       reason: str,
       cancelled: bool,
@@ -1850,22 +1850,92 @@ class Workflow:
     fallback_reply = (
         "Verification cancelled." if cancelled else "Verification failed."
     )
-    for thread in unfinished.values():
-      if not thread.comment_id or not thread.finding_id:
-        continue
-      self._fail_verify(
-          thread.comment_id,
-          thread.finding_id,
-          reason,
-          reply_status=reply_status,
-          fallback_reply=fallback_reply,
-          emit_ci_outputs=False,
+    all_outcomes = list(outcomes)
+    for cache_id, thread in unfinished.items():
+      all_outcomes.append(
+          self._fail_verify(
+              thread.comment_id,
+              finding_ids_by_cache_id[cache_id],
+              reason,
+              reply_status=reply_status,
+              fallback_reply=fallback_reply,
+              emit_ci_outputs=False,
+          )
       )
     return WorkflowBatchVerifyOutcome(
-        outcomes=tuple(outcomes),
+        outcomes=tuple(all_outcomes),
         fatal_error=reason,
         cancelled=cancelled,
     )
+
+  @staticmethod
+  def _index_verify_threads(
+      threads: Sequence[Comment],
+  ) -> tuple[dict[str, Comment], dict[str, str]]:
+    """Indexes valid, deduplicated verify threads by cache-safe task ID."""
+    unfinished: dict[str, Comment] = {}
+    finding_ids_by_cache_id: dict[str, str] = {}
+    seen_finding_ids: set[str] = set()
+    for thread in threads:
+      finding_id = thread.finding_id
+      if (
+          not thread.comment_id
+          or not finding_id
+          or _FINDING_ID_PATTERN.match(finding_id) is None
+      ):
+        logger.warning(
+            "Skipping verification thread with invalid comment_id=%r or"
+            " finding_id=%r",
+            thread.comment_id,
+            finding_id,
+        )
+        continue
+      if finding_id in seen_finding_ids:
+        continue
+      seen_finding_ids.add(finding_id)
+      cache_id = _verify_cache_id(finding_id)
+      unfinished[cache_id] = thread
+      finding_ids_by_cache_id[cache_id] = finding_id
+    return unfinished, finding_ids_by_cache_id
+
+  def _stage_verify_batch(
+      self,
+      unfinished: dict[str, Comment],
+      finding_ids_by_cache_id: Mapping[str, str],
+      *,
+      change_id: str | None,
+      outcomes: list[WorkflowVerifyOutcome],
+  ) -> tuple[list[str], Sequence[Comment] | None]:
+    """Hydrates and stages SARIF inputs for a batch, failing missing paths.
+
+    Pops threads missing source paths from `unfinished` and appends their
+    failure outcomes to `outcomes` in place. Returns
+    `(cache_ids, existing_comments)` so callers can reuse fetched comments.
+    """
+    existing_comments: Sequence[Comment] | None = None
+    cache_ids: list[str] = []
+    for cache_id, thread in list(unfinished.items()):
+      finding_id = finding_ids_by_cache_id[cache_id]
+      sarif_data, existing_comments = self._hydrate_verify_sarif(
+          finding_id,
+          change_id=change_id,
+          existing_comments=existing_comments,
+          finding_body=thread.body,
+      )
+      if sarif_data is None:
+        unfinished.pop(cache_id)
+        outcomes.append(
+            self._fail_verify(
+                thread.comment_id,
+                finding_id,
+                _MISSING_VERIFY_SOURCE_PATH_REASON,
+                fallback_reply="Verification failed.",
+                emit_ci_outputs=False,
+            )
+        )
+        continue
+      cache_ids.append(self._stage_verify_sarif(finding_id, sarif_data))
+    return cache_ids, existing_comments
 
   def run_verify_batch(
       self,
@@ -1880,55 +1950,20 @@ class Workflow:
       `WorkflowBatchVerifyOutcome` summarizing per-finding outcomes and any
       batch-level failure or cancellation.
     """
-    unfinished: dict[str, Comment] = {}
-    finding_ids_by_cache_id: dict[str, str] = {}
-    seen_finding_ids: set[str] = set()
-    for thread in threads:
-      finding_id = thread.finding_id
-      if (
-          not thread.comment_id
-          or not finding_id
-          or _FINDING_ID_PATTERN.match(finding_id) is None
-          or finding_id in seen_finding_ids
-      ):
-        continue
-      seen_finding_ids.add(finding_id)
-      cache_id = _verify_cache_id(finding_id)
-      unfinished[cache_id] = thread
-      finding_ids_by_cache_id[cache_id] = finding_id
+    unfinished, finding_ids_by_cache_id = self._index_verify_threads(threads)
     if not unfinished:
       return WorkflowBatchVerifyOutcome()
-
-    change_id = self._resolve_change_id()
-    existing_comments: Sequence[Comment] | None = None
 
     outcomes: list[WorkflowVerifyOutcome] = []
     sticky_body: str | None = None
     try:
-      cache_ids: list[str] = []
-      for cache_id, thread in list(unfinished.items()):
-        finding_id = finding_ids_by_cache_id[cache_id]
-        sarif_data, existing_comments = self._hydrate_verify_sarif(
-            finding_id,
-            change_id=change_id,
-            existing_comments=existing_comments,
-            finding_body=thread.body,
-        )
-        if sarif_data is None:
-          unfinished.pop(cache_id)
-          outcomes.append(
-              self._fail_verify(
-                  thread.comment_id,
-                  finding_id,
-                  _MISSING_VERIFY_SOURCE_PATH_REASON,
-                  fallback_reply="Verification failed.",
-                  emit_ci_outputs=False,
-              )
-          )
-          continue
-        cache_ids.append(
-            self._stage_verify_sarif(finding_id, sarif_data)
-        )
+      change_id = self._resolve_change_id()
+      cache_ids, existing_comments = self._stage_verify_batch(
+          unfinished,
+          finding_ids_by_cache_id,
+          change_id=change_id,
+          outcomes=outcomes,
+      )
       if not cache_ids:
         return WorkflowBatchVerifyOutcome(outcomes=tuple(outcomes))
 
@@ -1959,6 +1994,7 @@ class Workflow:
       return self._abort_batch_verify(
           outcomes,
           unfinished,
+          finding_ids_by_cache_id,
           reason="Verification was cancelled.",
           cancelled=True,
       )
@@ -1967,6 +2003,7 @@ class Workflow:
       return self._abort_batch_verify(
           outcomes,
           unfinished,
+          finding_ids_by_cache_id,
           reason=str(error),
           cancelled=False,
       )

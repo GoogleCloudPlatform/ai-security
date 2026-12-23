@@ -88,6 +88,10 @@ _GHA_NUM_HEADER_RE = re.compile(
     r"[ \t]*(?:—|--|-)[ \t]*([^\s\n][^\n]*?)\*\*",
     re.MULTILINE,
 )
+_REPORT_MD_TRAILER_RE = re.compile(
+    r"\bSee\s+`?REPORT\.md`?\s+in\s+artifacts\s+for\s+details\.?\Z",
+    re.IGNORECASE,
+)
 _GHA_SIMPLE_NUM_RE = re.compile(
     r"^[ \t]*\*\*(\d+)\.[ \t]+[^\s*\n][^*\n]*\*\*", re.MULTILINE
 )
@@ -1287,6 +1291,19 @@ def has_verify_command(comment_body: str) -> bool:
   return _flush_paragraph()
 
 
+def _clean_verify_reason(reason: str | None) -> str:
+  """Strips whitespace and dangling local-only `REPORT.md` artifact pointers."""
+  cleaned = (reason or "").strip()
+  return _REPORT_MD_TRAILER_RE.sub("", cleaned).strip()
+
+
+def _ensure_sentence_end(text: str) -> str:
+  """Appends a period if `text` is non-empty without end punctuation."""
+  if not text or text[-1] in ".!?…":
+    return text
+  return f"{text}."
+
+
 def default_render_verify_reply(
     finding_id: str,
     status: VerifyReplyStatus,
@@ -1319,49 +1336,58 @@ def default_render_verify_reply(
   except ValueError as err:
     raise ValueError(f"Unsupported verify reply status: {status!r}") from err
 
-  safe_fid = sanitize_markdown_cell(finding_id)
+  safe_finding_id = sanitize_markdown_cell(finding_id)
   safe_reason = _sanitize_truncated_cell(
-      (reason or "").strip(), MAX_DESCRIPTION_LENGTH
+      _clean_verify_reason(reason), MAX_DESCRIPTION_LENGTH
   )
+  sentence_reason = _ensure_sentence_end(safe_reason)
+
   if resolved is VerifyReplyStatus.IN_PROGRESS:
-    return f"⏳ CodeMender is verifying finding {safe_fid}..."
+    return f"⏳ CodeMender is verifying finding {safe_finding_id}..."
   if resolved is VerifyReplyStatus.DISMISSED:
-    detail = f" Reason: {safe_reason}" if safe_reason else ""
+    detail = f" Reason: {sentence_reason}" if sentence_reason else ""
     return (
         f"✅ **Dismissed (`DISMISSED`)** — CodeMender refuted finding"
-        f" {safe_fid} as not exploitable.{detail} The proposed fix can be"
-        " disregarded."
+        f" {safe_finding_id} as not exploitable.{detail} The proposed fix can"
+        " be disregarded."
     )
   if resolved is VerifyReplyStatus.VERIFIED:
-    detail = f" Details: {safe_reason}" if safe_reason else ""
+    detail = f" Details: {sentence_reason}" if sentence_reason else ""
     return (
         f"🚨 **Verified (`VERIFIED`)** — CodeMender confirmed finding"
-        f" {safe_fid} is exploitable.{detail} Review and apply the proposed"
-        " fix."
+        f" {safe_finding_id} is exploitable.{detail} Review and apply the"
+        " proposed fix."
     )
   if resolved is VerifyReplyStatus.OPEN:
-    detail = f" Details: {safe_reason}" if safe_reason else ""
+    detail = f" Details: {sentence_reason}" if sentence_reason else ""
     return (
         f"ℹ️ **Inconclusive (`OPEN`)** — CodeMender could neither confirm nor"
-        f" refute finding {safe_fid}.{detail} Review the finding and proposed"
-        " fix manually."
+        f" refute finding {safe_finding_id}.{detail} Review the finding and"
+        " proposed fix manually."
     )
+
   effective_retry_hint = (
       "You can retry verification by commenting again."
       if retry_hint is None
       else retry_hint.strip()
   )
   hint_suffix = f" {effective_retry_hint}" if effective_retry_hint else ""
+
   if resolved is VerifyReplyStatus.CANCELLED:
-    detail = f" ({safe_reason})" if safe_reason else ""
-    return (
-        f"⚠️ **Verification cancelled** for finding {safe_fid}{detail}."
-        f"{hint_suffix}"
+    cancelled_reason = (
+        safe_reason[:-1]
+        if safe_reason.endswith(".") and not safe_reason.endswith("..")
+        else safe_reason
     )
-  error_detail = safe_reason or "Unknown error"
+    detail = f" ({cancelled_reason})" if cancelled_reason else ""
+    return (
+        f"⚠️ **Verification cancelled** for finding {safe_finding_id}"
+        f"{detail}.{hint_suffix}"
+    )
+  error_detail = sentence_reason or "Unknown error."
   return (
-      f"⚠️ **Verification failed** for finding {safe_fid}: {error_detail}."
-      f"{hint_suffix}"
+      f"⚠️ **Verification failed** for finding {safe_finding_id}:"
+      f" {error_detail}{hint_suffix}"
   )
 
 

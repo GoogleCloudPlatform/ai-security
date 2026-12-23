@@ -1409,13 +1409,18 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
     batch_workflow = self._batch_workflow(
         host=host, launcher=launcher, artifact_store=store, max_parallel=3
     )
-    outcome = batch_workflow.run_verify_batch([
-        self._thread("../bad", "10"),
-        self._thread("f_no_root", ""),
-    ])
+    with self.assertLogs("codemender-workflow", level="WARNING") as logs:
+      outcome = batch_workflow.run_verify_batch([
+          self._thread("../bad", "10"),
+          self._thread("f_no_root", ""),
+      ])
     self.assertIsNone(outcome.fatal_error)
     self.assertFalse(outcome.cancelled)
     self.assertEqual(outcome.outcomes, ())
+    self.assertEqual(len(logs.output), 2)
+    self.assertTrue(
+        any("invalid comment_id" in message for message in logs.output)
+    )
     store.get_finding_sarif.assert_not_called()
     host.list_existing_comments.assert_not_called()
     self.assertEqual(launcher.verify_calls, [])
@@ -1659,10 +1664,12 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
     self.assertEqual(mixed_launcher.verify_calls[0]["finding_ids"], ["f_valid"])
     self.assertFalse(self.cache.exists("findings/f_missing.sarif"))
     self.assertEqual(len(self.host.replies), 2)
-    self.assertEqual(self.host.replies[0][0], "501")
-    self.assertIn(verify_tag("failed", "f_missing"), self.host.replies[0][1])
-    self.assertEqual(self.host.replies[1][0], "502")
-    self.assertIn(verify_tag("done", "f_valid", "VERIFIED"), self.host.replies[1][1])
+    missing_comment_id, missing_reply = self.host.replies[0]
+    valid_comment_id, valid_reply = self.host.replies[1]
+    self.assertEqual(missing_comment_id, "501")
+    self.assertIn(verify_tag("failed", "f_missing"), missing_reply)
+    self.assertEqual(valid_comment_id, "502")
+    self.assertIn(verify_tag("done", "f_valid", "VERIFIED"), valid_reply)
 
     empty_host = InMemoryRepoHost(change_context=self.change_ctx)
     empty_launcher = RecordingLauncher(cache=self.cache)
@@ -1750,6 +1757,14 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
     self.assertTrue(interrupt_launcher.stop_called)
     self.assertTrue(interrupt_batch.cancelled)
     self.assertIsNotNone(interrupt_batch.fatal_error)
+    self.assertEqual(
+        [item.finding_id for item in interrupt_batch.outcomes], ["f_1", "f_2"]
+    )
+    self.assertEqual(
+        [item.status for item in interrupt_batch.outcomes],
+        [VerifyStatus.VERIFIED, VerifyStatus.ERROR],
+    )
+    self.assertTrue(all(item.reply_posted for item in interrupt_batch.outcomes))
     self.assertEqual(len(interrupt_host.replies), 2)
     first_comment_id, first_interrupt_reply = interrupt_host.replies[0]
     second_comment_id, second_interrupt_reply = interrupt_host.replies[1]
@@ -1776,6 +1791,13 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
     self.assertTrue(error_launcher.stop_called)
     self.assertFalse(error_batch.cancelled)
     self.assertIn("Cloud Run unavailable", error_batch.fatal_error or "")
+    self.assertEqual(
+        [item.finding_id for item in error_batch.outcomes], ["f_1", "f_2"]
+    )
+    self.assertEqual(
+        [item.status for item in error_batch.outcomes],
+        [VerifyStatus.ERROR, VerifyStatus.ERROR],
+    )
     self.assertEqual(len(error_host.replies), 2)
     for _, abort_reply in error_host.replies:
       self.assertIn("Cloud Run unavailable", abort_reply)
@@ -1858,10 +1880,16 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
           [self._thread("f_1", "301"), self._thread("f_2", "302")]
       )
     self.assertIn("setup failed", abort_batch.fatal_error or "")
+    self.assertEqual(
+        [item.finding_id for item in abort_batch.outcomes], ["f_1", "f_2"]
+    )
+    self.assertEqual(
+        [item.reply_posted for item in abort_batch.outcomes], [False, True]
+    )
     self.assertTrue(
         any(
-            "Could not post verify failure reply on comment 301" in msg
-            for msg in logs.output
+            "Could not post verify failure reply on comment 301" in message
+            for message in logs.output
         )
     )
     self.assertEqual(len(raw_abort_host.replies), 1)
@@ -1932,6 +1960,123 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
     with self.assertLogs("codemender-workflow", level="WARNING"):
       export_verify_artifacts(self.cache, ["finding-001"], symlink_output)
     self.assertEqual(list(outside_dir.iterdir()), [])
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
+  def test_run_verify_batch_retries_summary_after_hydration_comment_error(
+      self,
+  ) -> None:
+    findings = [
+        Finding(finding_id="f_missing", file_path="src/a.py", index=1),
+        Finding(finding_id="f_valid", file_path="src/b.py", index=2),
+    ]
+    summary_body = default_render_summary(
+        findings, {"f_missing": CELL_PATCH, "f_valid": CELL_PATCH}
+    )
+    raw_host = InMemoryRepoHost(
+        change_context=self.change_ctx,
+        existing_comments=[
+            make_comment(
+                "sum-1",
+                kind="summary",
+                body=summary_body,
+                is_bot_comment=True,
+            ),
+            make_comment(
+                "fc-2",
+                kind="patch",
+                finding_id="f_valid",
+                body="<!-- codemender-finding:f_valid -->\nFix",
+                is_bot_comment=True,
+            ),
+        ],
+    )
+    host = MagicMock(wraps=raw_host)
+    list_calls = 0
+
+    def _fail_first_list() -> list[Comment]:
+      nonlocal list_calls
+      list_calls += 1
+      if list_calls == 1:
+        raise RepoHostError("transient 503 listing notes")
+      return raw_host.list_existing_comments()
+
+    host.list_existing_comments.side_effect = _fail_first_list
+    launcher = RecordingLauncher(
+        cache=self.cache,
+        outcomes=[make_verify_outcome("f_valid", "DISMISSED")],
+    )
+    batch_workflow = self._batch_workflow(
+        host=host, launcher=launcher, artifact_store=self._store_for("f_valid")
+    )
+    with self.assertLogs("codemender-workflow", level="WARNING") as logs:
+      batch = batch_workflow.run_verify_batch([
+          self._thread("f_missing", "201", finding_body="No path"),
+          self._thread("f_valid", "202", finding_body=""),
+      ])
+
+    self.assertIsNone(batch.fatal_error)
+    self.assertEqual(
+        [item.status for item in batch.outcomes],
+        [VerifyStatus.ERROR, VerifyStatus.DISMISSED],
+    )
+    self.assertEqual(list_calls, 2)
+    self.assertTrue(
+        any("transient 503 listing notes" in message for message in logs.output)
+    )
+    final_summary = raw_host.current_summary or ""
+    self.assertEqual(summary_cell(final_summary, "f_missing"), CELL_PATCH)
+    self.assertEqual(summary_cell(final_summary, "f_valid"), CELL_DISMISSED)
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
+  def test_run_verify_batch_staging_failure_and_interrupt_abort_unfinished(
+      self,
+  ) -> None:
+    cases: tuple[tuple[str, BaseException, bool, str], ...] = (
+        ("cache_error", OSError("disk full"), False, "disk full"),
+        ("interrupt", KeyboardInterrupt(), True, "cancelled"),
+    )
+    for label, staging_error, expected_cancelled, expected_fragment in cases:
+      with self.subTest(staging_abort=label):
+        host = InMemoryRepoHost(change_context=self.change_ctx)
+        launcher = RecordingLauncher(cache=self.cache)
+        batch_workflow = self._batch_workflow(
+            host=host,
+            launcher=launcher,
+            artifact_store=self._store_for("f_1", "f_2"),
+        )
+        with (
+            self.assertLogs("codemender-workflow", level="WARNING"),
+            patch.object(
+                self.cache, "put_finding", side_effect=staging_error
+            ),
+        ):
+          batch = batch_workflow.run_verify_batch([
+              self._thread("f_missing", "200"),
+              self._thread("f_1", "201"),
+              self._thread("f_2", "202"),
+          ])
+
+        self.assertTrue(launcher.stop_called)
+        self.assertEqual(launcher.verify_calls, [])
+        self.assertEqual(batch.cancelled, expected_cancelled)
+        self.assertIsNotNone(batch.fatal_error)
+        self.assertEqual(
+            [item.finding_id for item in batch.outcomes],
+            ["f_missing", "f_1", "f_2"],
+        )
+        self.assertEqual(
+            [item.status for item in batch.outcomes],
+            [VerifyStatus.ERROR, VerifyStatus.ERROR, VerifyStatus.ERROR],
+        )
+        self.assertEqual(
+            [comment_id for comment_id, _ in host.replies],
+            ["200", "201", "202"],
+        )
+        _, first_abort_reply = host.replies[1]
+        _, second_abort_reply = host.replies[2]
+        self.assertIn(expected_fragment, first_abort_reply.lower())
+        self.assertIn(expected_fragment, second_abort_reply.lower())
 
 
 if __name__ == "__main__":
