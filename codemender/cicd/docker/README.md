@@ -42,6 +42,13 @@ make build-gitlab
 
 # Optional: override the CodeMender CLI (cm) release version (defaults to CM_DEFAULT_VERSION in docker/runner.Dockerfile)
 make build-runner CM_VERSION=0.23.0
+
+# Optional: omit unused language toolchains to reduce image size and CVE surface
+docker build -f docker/runner.Dockerfile \
+  --build-arg INSTALL_NODE=false \
+  --build-arg INSTALL_JAVA=false \
+  --build-arg INSTALL_GO=false \
+  -t codemender-runner:slim .
 ```
 
 To push your own image for Local Docker + gVisor GitHub Actions
@@ -103,6 +110,10 @@ make deploy-cloudrun GCP_PROJECT_ID=my-gcp-project GCP_REGION=us-central1
 
 # Optional: deploy an ad-hoc CodeMender CLI (cm) release override:
 make deploy-cloudrun CM_VERSION=0.23.0
+
+# Optional: omit unused language toolchains via Cloud Build substitutions:
+gcloud builds submit --config=cloudbuild.yaml --project=<gcp-project> \
+  --substitutions=_REGION=<region>,_REPO_NAME=<repo>,_INSTALL_NODE=false,_INSTALL_GO=false .
 ```
 
 ### 3. Automated Container Build & Publishing
@@ -118,9 +129,11 @@ mode). Pick the one that matches how your repository holds the runner source:
   into `.github/workflows/` (ensure GitHub Actions has `packages: write`
   enabled for the repository). On pushes to `main` that touch `packages/`,
   `docker/runner.Dockerfile`, or `.dockerignore`, on `v*` tags, or on manual
-  `workflow_dispatch` runs, it builds [`runner.Dockerfile`](runner.Dockerfile)
-  from your repository, verifies the `["cm-worker"]` entrypoint, `cm-runner`
-  CLI, and Python package isolation, and publishes:
+  `workflow_dispatch` runs (with optional `cm_version`, `cm_custom_url`,
+  `install_node`, `install_java`, and `install_go` inputs), it builds
+  [`runner.Dockerfile`](runner.Dockerfile) from your repository, verifies the
+  `["cm-worker"]` entrypoint, `cm-runner` CLI, and Python package isolation, and
+  publishes:
   - `ghcr.io/<owner>/codemender-runner:latest`
   - `ghcr.io/<owner>/codemender-runner:<commit-sha>`
   - An optional custom GHCR target URI when the `CODEMENDER_RUNNER_IMAGE`
@@ -131,21 +144,24 @@ mode). Pick the one that matches how your repository holds the runner source:
   to `.github/workflows/codemender-cicd-build-image-upstream.yml` on your
   repository's default branch (`main`). No edits are required for default
   usage; optional `# TODO (optional):` comments mark where you can customize the
-  default branch, polling schedule, upstream fork, or pinned `UPSTREAM_REF`.
+  default branch, polling schedule, upstream fork, pinned `UPSTREAM_REF`, or
+  optional language toolchain toggles (`INSTALL_NODE`, `INSTALL_JAVA`,
+  `INSTALL_GO`).
   - **Source & Triggers:** Because GitHub Actions does not support native
     cross-repo push triggers (and the upstream repository cannot hold dispatch
     tokens for external consumer repositories), the workflow checks out the
     public `GoogleCloudPlatform/ai-security` repository (`codemender/cicd/`),
     polls upstream daily via `schedule` (`cron: '17 6 * * *'`), and skips
     rebuilding unless upstream runner inputs (`packages/codemender`,
-    `packages/launcher`, `docker/runner.Dockerfile`, `.dockerignore`) changed
-    relative to the published image's `org.codemender.upstream-source-sha` OCI
-    label. It also runs on pushes to `main` that touch
+    `packages/launcher`, `docker/runner.Dockerfile`, `.dockerignore`) or
+    configured `INSTALL_*` toolchain toggles changed relative to the published
+    image's `org.codemender.upstream-source-sha` OCI label. It also runs on
+    pushes to `main` that touch
     `.github/workflows/codemender-cicd-build-image-upstream.yml`, on pull
     requests that touch that file (verify-only, no push), and on manual
-    `workflow_dispatch` (with optional `upstream_ref`, `cm_version`, and
-    `cm_custom_url` inputs). Note
-    that GitHub only runs `schedule` triggers from your repository's default
+    `workflow_dispatch` (with optional `upstream_ref`, `cm_version`,
+    `cm_custom_url`, `install_node`, `install_java`, and `install_go` inputs).
+    Note that GitHub only runs `schedule` triggers from your repository's default
     branch, pauses schedules after 60 days of inactivity on public repositories,
     and disables schedules by default on forks until enabled in the Actions tab.
   - **Verification & Publishing:** The workflow builds

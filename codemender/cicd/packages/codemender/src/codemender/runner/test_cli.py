@@ -752,9 +752,17 @@ class TestPackagingAndDockerContract(unittest.TestCase):
     self.assertIn("ARG CM_DEFAULT_SHA256=", content)
     self.assertIn("sha256sum -c -", content)
     self.assertIn("VIRTUAL_ENV=/opt/codemender/venv", content)
+    self.assertIn("COREPACK_ENABLE_DOWNLOAD_PROMPT=0", content)
     self.assertIn("/opt/codemender/venv/bin", content)
     self.assertIn("ARG CM_DEFAULT_VERSION=0.23.0", content)
     self.assertIn("ARG CM_VERSION", content)
+    self.assertIn("ARG INSTALL_NODE=true", content)
+    self.assertIn("ARG INSTALL_JAVA=true", content)
+    self.assertIn("ARG INSTALL_GO=true", content)
+    self.assertIn("ARG NODE_MAJOR=24", content)
+    self.assertIn("ARG GO_VERSION=1.27.5", content)
+    self.assertIn("corepack enable", content)
+    self.assertNotIn("npm install -g yarn pnpm", content)
     self.assertIn("COPY packages/codemender ./packages/codemender/", content)
     self.assertIn("COPY packages/launcher ./packages/launcher/", content)
     self.assertIn(
@@ -786,7 +794,14 @@ class TestPackagingAndDockerContract(unittest.TestCase):
 
     self.assertEqual(
         cb_cfg["substitutions"],
-        {"_IMAGE_TAG": "", "_JOB_NAME": "", "_CM_VERSION": ""},
+        {
+            "_IMAGE_TAG": "",
+            "_JOB_NAME": "",
+            "_CM_VERSION": "",
+            "_INSTALL_NODE": "true",
+            "_INSTALL_JAVA": "true",
+            "_INSTALL_GO": "true",
+        },
     )
     self.assertEqual(cb_cfg["options"], {"logging": "CLOUD_LOGGING_ONLY"})
 
@@ -943,7 +958,12 @@ class TestPackagingAndDockerContract(unittest.TestCase):
     build_step = build_steps[0]
     self.assertEqual(
         build_step.get("env"),
-        ["CM_VERSION_OVERRIDE=${_CM_VERSION}"],
+        [
+            "CM_VERSION_OVERRIDE=${_CM_VERSION}",
+            "INSTALL_NODE=${_INSTALL_NODE}",
+            "INSTALL_JAVA=${_INSTALL_JAVA}",
+            "INSTALL_GO=${_INSTALL_GO}",
+        ],
     )
     return (
         build_step["args"][1]
@@ -1023,6 +1043,9 @@ class TestPackagingAndDockerContract(unittest.TestCase):
       tool_log: Path,
       cm_ver: str,
       cwd: Path | None = None,
+      install_node: str = "true",
+      install_java: str = "true",
+      install_go: str = "true",
   ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
     """Executes Step 1's bash script with a stubbed `docker` binary."""
     tool_log.unlink(missing_ok=True)
@@ -1030,6 +1053,9 @@ class TestPackagingAndDockerContract(unittest.TestCase):
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
     env["FAKE_TOOL_LOG"] = str(tool_log)
     env["CM_VERSION_OVERRIDE"] = cm_ver
+    env["INSTALL_NODE"] = install_node
+    env["INSTALL_JAVA"] = install_java
+    env["INSTALL_GO"] = install_go
     res = subprocess.run(
         ["bash", "-c", script],
         cwd=bin_dir.parent if cwd is None else cwd,
@@ -1065,6 +1091,12 @@ class TestPackagingAndDockerContract(unittest.TestCase):
                     "docker/runner.Dockerfile",
                     "--build-arg",
                     f"CM_VERSION={valid_ver}",
+                    "--build-arg",
+                    "INSTALL_NODE=true",
+                    "--build-arg",
+                    "INSTALL_JAVA=true",
+                    "--build-arg",
+                    "INSTALL_GO=true",
                     "-t",
                     f"{expected_repo}:abc1234",
                     "-t",
@@ -1106,11 +1138,54 @@ class TestPackagingAndDockerContract(unittest.TestCase):
         expected_build = [
             "docker", "build", "-f", dockerfile,
             "--build-arg", "CM_VERSION=",
+            "--build-arg", "INSTALL_NODE=true",
+            "--build-arg", "INSTALL_JAVA=true",
+            "--build-arg", "INSTALL_GO=true",
             "-t", f"{repo}:abc1234", "-t", f"{repo}:latest", context,
         ]
         self.assertEqual(
             calls, [expected_build, ["docker", "push", "--all-tags", repo]]
         )
+
+  def test_cloudbuild_yaml_install_flags_false_and_rejects_invalid_values(
+      self,
+  ) -> None:
+    """cloudbuild.yaml forwards false _INSTALL_* flags and rejects invalid ones."""
+    script = self._cloudbuild_runner_step_script()
+    bin_dir, tool_log = self._make_recording_tool_bin("docker")
+    repo = (
+        "us-central1-docker.pkg.dev/my-proj/codemender-runner/codemender-runner"
+    )
+    res, calls = self._run_cloudbuild_runner_step(
+        script,
+        bin_dir,
+        tool_log,
+        "",
+        install_node="false",
+        install_java="false",
+        install_go="false",
+    )
+    self.assertEqual(res.returncode, 0, msg=res.stderr)
+    self.assertEqual(
+        calls[0],
+        [
+            "docker", "build", "-f", "docker/runner.Dockerfile",
+            "--build-arg", "CM_VERSION=",
+            "--build-arg", "INSTALL_NODE=false",
+            "--build-arg", "INSTALL_JAVA=false",
+            "--build-arg", "INSTALL_GO=false",
+            "-t", f"{repo}:abc1234", "-t", f"{repo}:latest", ".",
+        ],
+    )
+
+    for bad_val in ("True", "1", "yes", "flase", ""):
+      with self.subTest(bad_install_node=bad_val):
+        bad_res, bad_calls = self._run_cloudbuild_runner_step(
+            script, bin_dir, tool_log, "", install_node=bad_val
+        )
+        self.assertNotEqual(bad_res.returncode, 0)
+        self.assertIn("_INSTALL_NODE", bad_res.stderr)
+        self.assertEqual(bad_calls, [])
 
   def test_cloudbuild_yaml_cm_version_rejects_invalid_values(self) -> None:
     """cloudbuild.yaml fails closed before docker on unsafe _CM_VERSION."""
