@@ -149,7 +149,7 @@ Extending [RepoHost REQ-0003–REQ-0004, REQ-0009](../repohost/spec.md#req-0009)
     - `cm-gitlab verify` MUST find the scan job with `CODEMENDER_GITLAB_TOKEN`, download the report with `CI_JOB_TOKEN`, and drop GitLab credentials on redirects to another host.
     - When the scan job or artifact is missing, expired, unreadable, or denied, `cm-gitlab verify` MUST fall back to 1-result SARIF reconstruction from trusted bot notes.
   - **Parallel Execution and Non-Blocking Verdicts:**
-    - `cm-gitlab verify` MUST run selected findings in parallel bounded by `CODEMENDER_MAX_WORKERS` and stage verified SARIF outputs under `verified/` and `cm-logs/` ([RepoHost REQ-0012](../repohost/spec.md#req-0012)) on a best-effort basis.
+    - `cm-gitlab verify` MUST run selected findings in parallel bounded by `CODEMENDER_MAX_WORKERS` and stage verified SARIF outputs under `verified/` and bounded logs under `cm-logs/` ([RepoHost REQ-0012](../repohost/spec.md#req-0012)) on a best-effort basis.
     - `cm-gitlab verify` MUST post a `VERIFIED`, `DISMISSED`, `OPEN`, `FAILED`, or `Verification cancelled` (tagged `failed`) reply with a pipeline job log link on each finding thread.
     - When a finding is `DISMISSED`, `cm-gitlab verify` MUST update that finding's sticky summary `Fix` cell to `🚫 Dismissed`; other verdicts MUST leave the cell unchanged.
     - During execution, batch transit failures MUST post a `FAILED` reply on unfinished findings, while cancellation or job-level timeouts MUST post `Verification cancelled` (tagged `failed`) when cleanup runs. Both cases MUST exit `1` without blocking the merge request ([REQ-0008](#req-0008)); pre-run setup failures MUST exit `1` without posting replies.
