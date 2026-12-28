@@ -63,7 +63,6 @@ from repohost.test_workflow_helpers import (
     summary_cell,
 )
 from repohost import export as repohost_export
-from repohost import workflow as workflow_mod
 from repohost.export import verify_cache_id
 from repohost.testing import InMemoryRepoHost
 from repohost.workflow import (

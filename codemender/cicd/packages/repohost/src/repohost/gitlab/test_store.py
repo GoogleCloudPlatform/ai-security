@@ -15,6 +15,7 @@
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0006
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 
 """Unit tests for `GitLabArtifactStore`."""
 
@@ -41,6 +42,7 @@ from codemender.sarif import SarifDocument
 
 from repohost import test_workflow_helpers as helpers
 from repohost.gitlab import GitLabArtifactStore
+from repohost.gitlab import store as gitlab_store
 from repohost.gitlab import test_gitlab_helpers as gitlab_helpers
 from repohost.gitlab.repo_host import GITLAB_API_URL
 
@@ -578,7 +580,7 @@ class TestGitLabArtifactStore(gitlab_helpers.IsolatedEnvironTestCase):
         with mock.patch.object(HTTPAdapter, "send", side_effect=transport.send):
           store = GitLabArtifactStore(env=env)
           with self.assertLogs(
-              "codemender-gitlab-artifactstore", level="WARNING"
+              "repohost.gitlab.store", level="WARNING"
           ) as logged:
             self.assertIsNone(store.get_finding_sarif("fp-1"))
           self.assertIn(missing_key, "\n".join(logged.output))
@@ -648,7 +650,7 @@ class TestGitLabArtifactStore(gitlab_helpers.IsolatedEnvironTestCase):
             _response_factory(raw_stream=stream),
         )]) as (oversized_store, _),
         self.assertLogs(
-            "codemender-gitlab-artifactstore", level="WARNING"
+            "repohost.gitlab.store", level="WARNING"
         ) as logs,
     ):
       self.assertIsNone(oversized_store.get_finding_sarif("fp-1"))
@@ -830,6 +832,10 @@ class TestGitLabArtifactStore(gitlab_helpers.IsolatedEnvironTestCase):
     self.assertNotIn("BODY_SECRET_67890", str(scrubbed_error.exception))
     self.assertNotIn("X-Goog-Signature", str(scrubbed_error.exception))
     self.assertIn("?[REDACTED]", str(scrubbed_error.exception))
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  def test_module_scoped_logger_name(self) -> None:
+    self.assertEqual(gitlab_store.logger.name, "repohost.gitlab.store")
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0006
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
 # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0010
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 
 """GitLab CI job artifact implementation of `ArtifactStore`."""
 
@@ -44,7 +45,8 @@ from repohost.models import (
     RepoHostRateLimitError,
 )
 
-logger = logging.getLogger("codemender-gitlab-artifactstore")
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+logger = logging.getLogger(__name__)
 
 _DEFAULT_SCAN_JOB_NAME = "codemender-scan"
 _REQUEST_TIMEOUT_SECONDS = 30

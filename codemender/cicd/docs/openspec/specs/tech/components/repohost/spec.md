@@ -242,7 +242,7 @@ The sticky summary MUST display each finding's severity as a human-readable labe
 1. **Mode Artifacts & Best-Effort Symlink Safety:**
    - For scan invocations, the entrypoint MUST export available `report.sarif`, `report.md`, and `findings/*.sarif` only when task `find` was attempted during that invocation, and non-blank `fixes/<finding_id>.diff` only for `fix-<finding_id>` tasks attempted during that invocation.
    - For verify invocations, it MUST export available `verified/finding-<cache_id>.sarif` only when task `verify-<cache_id>` was attempted during that invocation.
-   - For both modes, it MUST also export the bounded `cm-logs/` directory described below when `run_find` or `run_verify` was entered.
+   - For both modes, it MUST also export the bounded `cm-logs/` directory described below when a scan or verify invocation was entered.
    - Export MUST run on a best-effort basis and MUST reject symlinked export roots and symlinked targets without raising.
 2. **Invocation-Scoped Task Selection:**
    - For both mode artifacts and `cm-logs/`, `Workflow` MUST select only the task IDs attempted during that `Workflow` invocation (`find` for scan reports and `findings/*.sarif`, `fix-<finding_id>` for `fixes/<finding_id>.diff`, and `verify-<cache_id>` for `verified/finding-<cache_id>.sarif`).
@@ -254,7 +254,7 @@ The sticky summary MUST display each finding's severity as a human-readable labe
    - Run-level `error` and each task's `error` string in `summary.json` MUST be capped at `4,096` characters (appending a truncation suffix and setting `truncated: true` when shortened; the raw `receipt.json` file on disk remains verbatim).
    - `cm-logs/summary.json` MUST enforce a hard `1 MiB` cap (or `min(1 MiB, total bundle cap)` when the total bundle budget is smaller) rather than evicting already-exported diagnostic files on disk. When serialized output still exceeds that summary cap, `summary.json` MUST preserve core run metadata (`schema_version`, `mode`, `generated_at`, `limits`, `truncated`, `exported_files`, `exported_bytes`, `task_count`, `omitted_tasks`, and run `status`) and MUST keep higher-priority (failed or missing-receipt) task entries first while omitting excess lower-priority entries from `tasks`, recording `omitted_tasks` and `truncated: true`.
    - When a `Workflow` scan or verify invocation exits before dispatching any task, export MUST write `cm-logs/summary.json` with `tasks: []`, `task_count: 0`, and `omitted_tasks: 0`.
-   - If neither `run_find` nor `run_verify` was entered, export MUST skip writing `cm-logs/`.
+   - If no scan or verify invocation was entered, export MUST skip writing `cm-logs/`.
 5. **Raw Receipts, Integrity & Empty Logs:**
    - Export MUST copy each `receipt.json` as raw bytes and parse it leniently when populating `summary.json` so corrupt receipts and unknown additive fields are preserved verbatim.
    - When a receipt's `task_id` disagrees with the requested task, export MUST preserve the raw receipt bytes verbatim for troubleshooting while marking it invalid/untrusted rather than attributing its status or artifact references to the task.

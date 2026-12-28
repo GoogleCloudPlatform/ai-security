@@ -225,7 +225,8 @@ def run_verify(
     launcher: Cloud Run launcher executing finding verification tasks.
     artifact_store: Artifact store hydrating `report.sarif` finding slices.
     threads: Authorized, deduplicated finding threads ready for verification.
-    workspace_dir: Local repository checkout where `verified/` is exported.
+    workspace_dir: Local repository checkout where `verified/` and `cm-logs/`
+      are exported.
     job_url: Optional GitLab CI job URL linked in verification replies.
 
   Returns:
