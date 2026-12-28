@@ -29,6 +29,7 @@ import tempfile
 import threading
 from typing import Any
 
+from codemender.log_format import DEFAULT_LOG_LEVEL
 from launcher import timeouts as _timeouts
 from launcher.base import (
     Launcher,
@@ -57,7 +58,7 @@ __all__ = [
     "ExecutionReceipt",
 ]
 
-logger = logging.getLogger("codemender-github-actions")
+logger = logging.getLogger(__name__)
 
 
 def _read_bytes(path: str) -> bytes:
@@ -83,7 +84,7 @@ class CloudRunLauncher(Launcher):
   def __init__(
       self,
       client: Any | None = None,
-      log_level: str = "info",
+      log_level: str = DEFAULT_LOG_LEVEL,
       timeout_seconds: int | None = None,
       workspace_dir: str | None = None,
       out_dir: str | None = None,
@@ -111,12 +112,12 @@ class CloudRunLauncher(Launcher):
         cache=cache,
         config=config,
         explicit_timeout_seconds=timeout_seconds,
+        log_level=log_level,
     )
     if not client:
       raise ValueError("A CloudRunClient instance is required for Cloud Run.")
 
     self.client = client
-    self.log_level = log_level
     self.workspace_dir = workspace_dir
     self.out_dir = out_dir
     self._stopped = False

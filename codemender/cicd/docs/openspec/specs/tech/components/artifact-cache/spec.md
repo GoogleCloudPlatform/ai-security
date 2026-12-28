@@ -129,6 +129,17 @@ atomic read and write primitives backed by `fsspec`:
      parse the JSON document, and verify that the root JSON value is a `dict`,
      raising `ArtifactIntegrityError` if UTF-8 decoding fails, the JSON is
      malformed or truncated, or the root JSON value is not a `dict`.
+6. **`get_tail_bytes(key: str, max_bytes: int) -> tuple[bytes, int]` (Bounded Tail Byte Read):**
+   - MUST validate `key` and require `max_bytes` to be a non-negative integer,
+     raising `ValueError` for booleans or negative values.
+   - MUST read at most the trailing `max_bytes` bytes of `key` without
+     buffering an entire oversized object in memory, and return
+     `(tail_bytes, total_size)`.
+   - MUST return `(b"", total_size)` when `max_bytes == 0` and `(b"", 0)` for
+     empty files.
+   - MUST raise `ArtifactNotFoundError` if `key` does not exist or refers to a
+     directory or virtual prefix, and translate other backend errors into the
+     `ArtifactCacheError` hierarchy ([REQ-0004](#req-0004)).
 
 #### Scenario: Atomic Round-Trip and Directory-Prefix Rejection Across Backends
 
@@ -157,6 +168,18 @@ atomic read and write primitives backed by `fsspec`:
   `cache.get_file("missing.txt", dest_file)` or
   `cache.put_file("shared/repo.bundle", directory_path)` is called
 - **THEN** each call raises `ArtifactNotFoundError`.
+
+#### Scenario: Bounded Tail Read Returns Trailing Bytes and Rejects Invalid Limits
+
+- **GIVEN** a cache containing `"tasks/find/output/runner.log"` with content
+  `b"0123456789"` and an empty file `"tasks/find/output/empty.log"`
+- **WHEN** a caller calls `cache.get_tail_bytes` with `max_bytes=4` on
+  `runner.log`, `max_bytes=0` on `runner.log`, `max_bytes=4` on `empty.log`,
+  `max_bytes=-1` (or `True`) on `runner.log`, and `max_bytes=4` on the
+  directory prefix `"tasks/find"`
+- **THEN** the first three calls return `(b"6789", 10)`, `(b"", 10)`, and
+  `(b"", 0)`, the negative or boolean limit raises `ValueError`, and the
+  directory prefix raises `ArtifactNotFoundError`.
 
 ---
 
@@ -358,6 +381,10 @@ or imports the other (`Launcher --> ArtifactCache <-- Worker`):
      `command == "find-diff"`, requiring a canonical `findings/<id>.sarif`
      `finding_key` when `command in {"fix", "verify"}`, and validating
      `diff_workers` in `1..16` ([Find-Diff `REQ-0002`](../find-diff/spec.md#req-0002)).
+     When `log_level` is not `None`, `log_level` MUST be one of the canonical
+     lowercase levels `{"debug", "info", "warning", "error"}`. When `log_level`
+     is `None`, serialization MUST omit `log_level` (no new wire fields are
+     added).
    - **`ExecutionReceipt` ([design.md Section 5.2](design.md#52-executionreceipt-taskstask_idoutputreceiptjson)):**
      Immutable value object (`status`, `exit_code`, `command`, `task_id`,
      `started_at`, `completed_at`, `duration_seconds`, `finding_count`,

@@ -29,7 +29,7 @@ import re
 import subprocess
 from typing import List, Optional, Sequence, Tuple
 
-logger = logging.getLogger("codemender-orchestrator")
+logger = logging.getLogger(__name__)
 
 
 def _canonicalize_posix_relative(path: str) -> str:

@@ -17,6 +17,8 @@ For more information, see:
 - **Execution Environment Guides:**
   - [Google Cloud Run Jobs + GCS Cache (`gs://`)](../docs/user-guides/cloud-run.md)
   - [Local Docker + gVisor (`runsc`)](../docs/user-guides/local-gvisor.md)
+- **Troubleshooting:**
+  - [Troubleshooting Guide](../docs/user-guides/troubleshooting.md)
 
 ## Building Images
 

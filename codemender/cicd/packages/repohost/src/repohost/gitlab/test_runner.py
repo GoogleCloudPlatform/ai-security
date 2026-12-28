@@ -15,6 +15,7 @@
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0004
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0005
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 """Unit tests for cm-gitlab configuration, secret redaction, and WIF setup."""
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import json
+import logging
 import os
 import stat
 import tempfile
@@ -30,6 +32,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from codemender import log_format
 from launcher import base as launcher_base
 from launcher import cache as launcher_cache
 from repohost import models
@@ -151,6 +154,20 @@ class TestGitLabRunnerConfigValidation(_IsolatedEnvironTestCase):
     self.assertTrue(cfg.fix_enabled)
     self.assertEqual(cfg.max_workers, 4)
 
+    for blank in ("", "   "):
+      with self.subTest(blank_log_level=blank):
+        blank_level = runner.GitLabRunnerConfig.from_env(
+            _valid_env(CODEMENDER_LOG_LEVEL=blank)
+        )
+        self.assertEqual(blank_level.log_level, "info")
+
+    for crit in ("critical", " CRITICAL \n"):
+      with self.subTest(critical_log_level=crit):
+        crit_level = runner.GitLabRunnerConfig.from_env(
+            _valid_env(CODEMENDER_LOG_LEVEL=crit)
+        )
+        self.assertEqual(crit_level.log_level, "error")
+
     custom = runner.GitLabRunnerConfig.from_env(
         _valid_env(
             CODEMENDER_LOG_LEVEL="WARNING",
@@ -168,6 +185,7 @@ class TestGitLabRunnerConfigValidation(_IsolatedEnvironTestCase):
     env_cases = (
         ("CODEMENDER_GITLAB_TOKEN", "bad token"),
         ("CODEMENDER_LOG_LEVEL", "trace"),
+        ("CODEMENDER_LOG_LEVEL", "info\x00"),
         ("CODEMENDER_FAIL_ON_FINDINGS", "fasle"),
         ("CODEMENDER_FIX_ENABLED", "maybe"),
         ("CODEMENDER_MAX_WORKERS", "0"),
@@ -431,12 +449,21 @@ class TestCmGitLabCliEntrypoint(_IsolatedEnvironTestCase):
         self.assertEqual(code, 1)
         self.assertEqual(stdout, "")
 
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
   def test_error_messages_stay_visible_and_actionable(self) -> None:
     _, _, multi_error = _run_cli(["find"], {})
     self.assertIn("\n  - ", multi_error)
     self.assertIn("id_tokens", multi_error)
+    self.assertRegex(
+        multi_error,
+        r"(?m)^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z "
+        r"\[ERROR\] repohost\.gitlab cm-gitlab configuration error:",
+    )
 
     critical_env = _valid_env(CODEMENDER_LOG_LEVEL="critical")
+    self.assertEqual(
+        runner.GitLabRunnerConfig.from_env(critical_env).log_level, "error"
+    )
     with (
         mock.patch.object(runner, "setup_wif_credentials"),
         mock.patch.object(
@@ -447,7 +474,76 @@ class TestCmGitLabCliEntrypoint(_IsolatedEnvironTestCase):
     ):
       code, _, critical_stderr = _run_cli(["find"], critical_env)
     self.assertEqual(code, 1)
-    self.assertIn("post-config MR lookup failed", critical_stderr)
+    self.assertRegex(
+        critical_stderr,
+        r"(?m)^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z "
+        r"\[ERROR\] repohost\.gitlab cm-gitlab: post-config MR lookup failed$",
+    )
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  def test_debug_log_level_scopes_debug_and_restores_levels(self) -> None:
+    initial_snapshot = log_format.snapshot_log_levels()
+    self.addCleanup(log_format.restore_log_levels, initial_snapshot)
+
+    logging.getLogger().setLevel(logging.WARNING)
+    logging.getLogger("repohost").setLevel(logging.ERROR)
+    logging.getLogger("launcher").setLevel(logging.NOTSET)
+    sentinel_snapshot = log_format.snapshot_log_levels()
+
+    observed_levels: list[tuple[int, dict[str, int]]] = []
+
+    def _emit_logs(
+        _config: runner.GitLabRunnerConfig,
+        _env: object,
+        *,
+        should_fail: bool,
+    ) -> int:
+      observed_levels.append(log_format.snapshot_log_levels())
+      logging.getLogger("repohost.gitlab").debug("package debug visible")
+      logging.getLogger("thirdparty.noise").debug("thirdparty debug hidden")
+      logging.getLogger("thirdparty.noise").info("thirdparty info visible")
+      if should_fail:
+        raise RuntimeError("boom")
+      return 0
+
+    for should_fail, expected_code in ((False, 0), (True, 1)):
+      with self.subTest(should_fail=should_fail):
+        observed_levels.clear()
+        with mock.patch.object(
+            gitlab_main,
+            "_run_find_command",
+            side_effect=lambda cfg, env, fail=should_fail: _emit_logs(
+                cfg, env, should_fail=fail
+            ),
+        ):
+          code, stdout, stderr = _run_cli(
+              ["find"], _valid_env(CODEMENDER_LOG_LEVEL="debug")
+          )
+        self.assertEqual((code, stdout), (expected_code, ""))
+        self.assertEqual(
+            observed_levels,
+            [
+                (
+                    logging.INFO,
+                    {
+                        name: logging.DEBUG
+                        for name in log_format.PACKAGE_LOGGERS
+                    },
+                )
+            ],
+        )
+        self.assertRegex(
+            stderr,
+            r"(?m)^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z "
+            r"\[DEBUG\] repohost\.gitlab package debug visible$",
+        )
+        self.assertNotIn("thirdparty debug hidden", stderr)
+        self.assertRegex(
+            stderr,
+            r"(?m)^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z "
+            r"\[INFO\] thirdparty\.noise thirdparty info visible$",
+        )
+        self.assertEqual(log_format.snapshot_log_levels(), sentinel_snapshot)
 
 
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0005
@@ -692,7 +788,7 @@ class TestCmGitLabVerifyCommand(_IsolatedEnvironTestCase):
               mock.patch.object(
                   gitlab_main,
                   "_open_scan_resources",
-                  return_value=(mock.MagicMock(), mock.MagicMock()),
+                  return_value=mock.MagicMock(),
               )
           )
         stack.enter_context(

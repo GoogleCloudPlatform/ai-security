@@ -35,6 +35,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -46,6 +47,13 @@ import unittest
 from unittest import mock
 
 from codemender.cm import CmAdapter
+from codemender.log_format import (
+    PACKAGE_LOGGERS,
+    PackageScopedDebugFilter,
+    get_task_id,
+    restore_log_levels,
+    snapshot_log_levels,
+)
 from codemender.runner.commands import find_diff
 from codemender.runner.commands import fix
 from codemender.runner.commands import init
@@ -551,7 +559,21 @@ class TestWorkerTaskExecution(unittest.TestCase):
     self.assertEqual(receipt.exit_code, EXIT_USAGE_ERROR)
     self.assertTrue(receipt.error)
 
-    # Case 2: Corrupted repository bundle fails with exit code 2.
+    # Case 2: Non-canonical log_level in manifest.json fails with exit code 2.
+    for idx, bad_level in enumerate(("getLogger", "trace", "critical")):
+      task_id = f"bad-log-level-{idx}"
+      with self.subTest(log_level=bad_level):
+        self.cache.put_json(
+            f"tasks/{task_id}/input/manifest.json",
+            {"command": "init", "task_id": task_id, "log_level": bad_level},
+        )
+        self.assertEqual(worker.run_task(task_id), EXIT_USAGE_ERROR)
+        bad_level_receipt = self.cache.get_receipt(task_id)
+        self.assertEqual(bad_level_receipt.status, "FAILURE")
+        self.assertEqual(bad_level_receipt.exit_code, EXIT_USAGE_ERROR)
+        self.assertTrue(bad_level_receipt.error)
+
+    # Case 3: Corrupted repository bundle fails with exit code 2.
     bad_bundle = self.tmp_path / "bad.bundle"
     bad_bundle.write_bytes(b"corrupted bundle data")
     self.cache.put_repo_archive(bad_bundle)
@@ -672,6 +694,144 @@ class TestWorkerTaskExecution(unittest.TestCase):
         self.assertEqual(receipt.exit_code, expected_rc)
         self.assertTrue(receipt.error)
         self.assertFalse(self.work_dir.exists())
+
+  # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0005
+  def test_run_task_formats_logs_with_task_id_and_scopes_debug_to_packages(
+      self,
+  ):
+    before = snapshot_log_levels()
+    self.addCleanup(restore_log_levels, before)
+    logging.getLogger().setLevel(logging.WARNING)
+    for pkg in PACKAGE_LOGGERS:
+      logging.getLogger(pkg).setLevel(logging.ERROR)
+
+    task_id = "find-ctx-1"
+    self.cache.put_manifest(
+        task_id,
+        RunManifest(command="init", task_id=task_id, log_level="debug"),
+    )
+    explicit_third = logging.getLogger("thirdparty.http")
+    orig_third_level = explicit_third.level
+    self.addCleanup(explicit_third.setLevel, orig_third_level)
+    explicit_third.setLevel(logging.DEBUG)
+    observed: dict[str, object] = {}
+
+    def _fake_init(cfg, adapter, emitter=None) -> int:
+      del cfg, adapter, emitter
+      observed["task_id"] = get_task_id()
+      observed["root_level"] = logging.getLogger().level
+      observed["pkg_levels"] = {
+          pkg: logging.getLogger(pkg).level for pkg in PACKAGE_LOGGERS
+      }
+      logging.getLogger("codemender.runner.commands.init").debug(
+          "pkg-debug-msg"
+      )
+      logging.getLogger("third_party.noisy").debug("third-party-debug")
+      logging.getLogger("third_party.noisy").info("third-party-info")
+      explicit_third.debug("explicit-third-party-debug")
+      explicit_third.info("explicit-third-party-info")
+      return EXIT_OK
+
+    worker = Worker(self.cache, work_dir=self.work_dir, adapter=self.adapter)
+    with mock.patch.object(init, "run", side_effect=_fake_init):
+      rc = worker.run_task(task_id)
+
+    self.assertEqual(rc, EXIT_OK)
+    self.assertEqual(observed["task_id"], task_id)
+    self.assertEqual(observed["root_level"], logging.INFO)
+    self.assertEqual(
+        observed["pkg_levels"], {pkg: logging.DEBUG for pkg in PACKAGE_LOGGERS}
+    )
+    # Context and all logger levels are restored after run_task exits.
+    self.assertIsNone(get_task_id())
+    self.assertEqual(logging.getLogger().level, logging.WARNING)
+    for pkg in PACKAGE_LOGGERS:
+      self.assertEqual(logging.getLogger(pkg).level, logging.ERROR)
+
+    log_text = self.cache.get_bytes(
+        f"tasks/{task_id}/output/runner.log"
+    ).decode("utf-8")
+    self.assertRegex(
+        log_text,
+        re.compile(
+            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[DEBUG\] "
+            r"codemender\.runner\.commands\.init \[find-ctx-1\] pkg-debug-msg$",
+            re.MULTILINE,
+        ),
+    )
+    self.assertNotIn("third-party-debug", log_text)
+    self.assertIn(
+        "[INFO] third_party.noisy [find-ctx-1] third-party-info", log_text
+    )
+    self.assertNotIn("explicit-third-party-debug", log_text)
+    self.assertIn(
+        "[INFO] thirdparty.http [find-ctx-1] explicit-third-party-info",
+        log_text,
+    )
+
+  # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0005
+  def test_capture_runner_log_scoping_filter_and_restore_on_error(self):
+    before = snapshot_log_levels()
+    self.addCleanup(restore_log_levels, before)
+    worker = Worker(self.cache, work_dir=self.work_dir, adapter=self.adapter)
+    log_path = self.tmp_path / "runner.log"
+    root = logging.getLogger()
+
+    # Valid non-debug level sets root level, resets package loggers to NOTSET,
+    # and restores prior levels on exit.
+    root.setLevel(logging.NOTSET)
+    for pkg in PACKAGE_LOGGERS:
+      logging.getLogger(pkg).setLevel(logging.ERROR)
+    with worker._capture_runner_log(log_path, "warning"):
+      self.assertEqual(root.level, logging.WARNING)
+      for pkg in PACKAGE_LOGGERS:
+        self.assertEqual(logging.getLogger(pkg).level, logging.NOTSET)
+    self.assertEqual(root.level, logging.NOTSET)
+    for pkg in PACKAGE_LOGGERS:
+      self.assertEqual(logging.getLogger(pkg).level, logging.ERROR)
+
+    # Debug mode attaches PackageScopedDebugFilter to suppress third-party
+    # loggers that explicitly set DEBUG while keeping INFO and package DEBUG.
+    third = logging.getLogger("thirdparty.http")
+    orig_third_level = third.level
+    self.addCleanup(third.setLevel, orig_third_level)
+    third.setLevel(logging.DEBUG)
+    handlers_before = list(root.handlers)
+    with worker._capture_runner_log(log_path, "debug"):
+      added = [h for h in root.handlers if h not in handlers_before]
+      self.assertEqual(len(added), 1)
+      self.assertTrue(
+          any(isinstance(f, PackageScopedDebugFilter) for f in added[0].filters)
+      )
+      self.assertEqual(root.level, logging.INFO)
+      for pkg in PACKAGE_LOGGERS:
+        self.assertEqual(logging.getLogger(pkg).level, logging.DEBUG)
+      third.debug("unexpected-third-debug")
+      third.info("expected-third-info")
+      logging.getLogger("codemender.worker_probe").debug("expected-pkg-debug")
+
+    captured = log_path.read_text(encoding="utf-8")
+    self.assertNotIn("unexpected-third-debug", captured)
+    self.assertIn("[INFO] thirdparty.http expected-third-info", captured)
+    self.assertIn("[DEBUG] codemender.worker_probe expected-pkg-debug", captured)
+
+    # log_level=None leaves prior levels untouched.
+    root.setLevel(logging.ERROR)
+    logging.getLogger("launcher").setLevel(logging.DEBUG)
+    with worker._capture_runner_log(log_path, None):
+      self.assertEqual(root.level, logging.ERROR)
+      self.assertEqual(logging.getLogger("launcher").level, logging.DEBUG)
+
+    # Levels and handlers are restored even when the body raises.
+    handlers_before = list(root.handlers)
+    with self.assertRaisesRegex(RuntimeError, "boom"):
+      with worker._capture_runner_log(log_path, "debug"):
+        self.assertEqual(logging.getLogger("codemender").level, logging.DEBUG)
+        raise RuntimeError("boom")
+    self.assertEqual(root.level, logging.ERROR)
+    self.assertEqual(logging.getLogger("launcher").level, logging.DEBUG)
+    self.assertEqual(logging.getLogger("codemender").level, logging.ERROR)
+    self.assertEqual(root.handlers, handlers_before)
 
 
 if __name__ == "__main__":

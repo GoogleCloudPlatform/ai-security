@@ -281,3 +281,37 @@ def test_local_artifact_cache_scan_meta_and_exists(tmp_path: Path) -> None:
   cache.put_scan_meta(meta)
   assert cache.exists("shared/scan-meta.json")
   assert cache.get_scan_meta() == meta
+
+
+# Governing: docs/openspec/specs/tech/components/artifact-cache/spec.md#req-0001
+# Governing: docs/openspec/specs/tech/components/artifact-cache/spec.md#req-0002
+def test_local_get_tail_bytes_bounds_errors_and_symlink_rejection(
+    tmp_path: Path,
+) -> None:
+  cache = LocalArtifactCache(tmp_path / "tail_cache")
+  key = "tasks/find/output/runner.log"
+  cache.put_bytes(key, b"line-1\nline-2\nline-3\n")
+
+  assert cache.get_tail_bytes(key, 7) == (b"line-3\n", 21)
+  assert cache.get_tail_bytes(key, 21) == (b"line-1\nline-2\nline-3\n", 21)
+  assert cache.get_tail_bytes(key, 100) == (b"line-1\nline-2\nline-3\n", 21)
+  assert cache.get_tail_bytes(key, 0) == (b"", 21)
+
+  cache.put_bytes("tasks/find/output/empty.log", b"")
+  assert cache.get_tail_bytes("tasks/find/output/empty.log", 16) == (b"", 0)
+
+  with pytest.raises(ArtifactNotFoundError) as missing_exc:
+    cache.get_tail_bytes("tasks/find/output/missing.log", 16)
+  assert missing_exc.value.op == "get_tail_bytes"
+
+  with pytest.raises(ArtifactNotFoundError) as dir_exc:
+    cache.get_tail_bytes("tasks/find", 16)
+  assert dir_exc.value.op == "get_tail_bytes"
+
+  outside = tmp_path / "secret.txt"
+  outside.write_bytes(b"top-secret")
+  (cache.root_dir / "escape.txt").symlink_to(outside)
+  with pytest.raises(InvalidCacheKeyError):
+    cache.get_tail_bytes("escape.txt", 16)
+  with pytest.raises(InvalidCacheKeyError):
+    cache.get_tail_bytes("../secret.txt", 16)

@@ -106,7 +106,7 @@ class TestConfig(unittest.TestCase):
       }
       with (
           unittest.mock.patch.dict(os.environ, env, clear=True),
-          self.assertLogs("codemender-orchestrator", level="WARNING") as logs,
+          self.assertLogs("codemender.runner.config", level="WARNING") as logs,
       ):
         write_codemender_config(str(repo_dir))
 
@@ -146,7 +146,7 @@ class TestConfig(unittest.TestCase):
           unittest.mock.patch.dict(
               os.environ, {"HOME": str(home_dir)}, clear=True
           ),
-          self.assertNoLogs("codemender-orchestrator", level="WARNING"),
+          self.assertNoLogs("codemender.runner.config", level="WARNING"),
       ):
         write_codemender_config(str(repo_dir))
         write_codemender_config(str(repo_dir), warn_on_overwrite=False)
@@ -180,7 +180,7 @@ class TestConfig(unittest.TestCase):
           unittest.mock.patch.dict(
               os.environ, {"HOME": str(home_dir)}, clear=True
           ),
-          self.assertLogs("codemender-orchestrator", level="WARNING") as logs,
+          self.assertLogs("codemender.runner.config", level="WARNING") as logs,
       ):
         found = warn_legacy_repo_configs(repo_dir)
         write_codemender_config(str(repo_dir))

@@ -28,7 +28,7 @@ from typing import Optional
 
 import yaml
 
-logger = logging.getLogger("codemender-orchestrator")
+logger = logging.getLogger(__name__)
 
 # cm sandbox network profiles (`sandbox` -> `network.profile` in cm's config.yaml).
 #   permissive-closed: cm's own default. The sandbox gets its own network

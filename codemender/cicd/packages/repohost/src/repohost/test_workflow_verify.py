@@ -62,14 +62,15 @@ from repohost.test_workflow_helpers import (
     make_verify_outcome,
     summary_cell,
 )
+from repohost import export as repohost_export
 from repohost import workflow as workflow_mod
+from repohost.export import verify_cache_id
 from repohost.testing import InMemoryRepoHost
 from repohost.workflow import (
     VerifyStatus,
     Workflow,
     WorkflowConfig,
     WorkflowVerifyOutcome,
-    export_verify_artifacts,
 )
 
 
@@ -284,7 +285,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     store = InMemoryArtifactStore(
         {"finding_001": sarif}, default_change_id="123"
     )
-    with self.assertNoLogs("codemender-workflow", level="WARNING"):
+    with self.assertNoLogs("repohost.workflow", level="WARNING"):
       host, launcher, outcome = self.run_verify_case(
           status="VERIFIED", store=store, wrap_host=True
       )
@@ -328,7 +329,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
             body=default_render_summary([finding], {"finding_001": "Fixed"}),
         ),
     ]
-    with self.assertLogs("codemender-workflow", level="WARNING") as cm:
+    with self.assertLogs("repohost.workflow", level="WARNING") as cm:
       _, _, outcome = self.run_verify_case(
           existing=existing, store=InMemoryArtifactStore()
       )
@@ -358,7 +359,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
             title="SQLi",
         )
     ]
-    with self.assertLogs("codemender-workflow", level="WARNING") as cm:
+    with self.assertLogs("repohost.workflow", level="WARNING") as cm:
       host, _, outcome = self.run_verify_case(existing=existing, store=store)
 
     self.assertTrue(outcome.ok)
@@ -386,7 +387,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     )
     wf = Workflow(host, launcher, self.config, artifact_store=store)
 
-    with self.assertLogs("codemender-workflow", level="ERROR"):
+    with self.assertLogs("repohost.workflow", level="ERROR"):
       with self.assertRaises(RuntimeError):
         wf.run_verify("c100", "finding_001")
 
@@ -434,7 +435,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
             title="Injection",
         )
     ]
-    with self.assertLogs("codemender-workflow", level="WARNING") as cm:
+    with self.assertLogs("repohost.workflow", level="WARNING") as cm:
       _, _, outcome = self.run_verify_case(existing=existing, store=None)
 
     self.assertTrue(outcome.ok)
@@ -466,7 +467,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
             is_bot_comment=False,
         ),
     ]
-    with self.assertLogs("codemender-workflow", level="WARNING"):
+    with self.assertLogs("repohost.workflow", level="WARNING"):
       host, launcher, outcome = self.run_verify_case(
           "fp_001", comment_id="c1", status="VERIFIED", existing=existing
       )
@@ -497,7 +498,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
             status="Fixed",
         ),
     ]
-    with self.assertLogs("codemender-workflow", level="WARNING"):
+    with self.assertLogs("repohost.workflow", level="WARNING"):
       self.run_verify_case(
           "fp_001", comment_id="c_patch", status="VERIFIED", existing=existing
       )
@@ -517,7 +518,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
         "| :--- | :--- | :--- | :--- | :--- |\n"
         "| fp_002 | CWE-89 | src/db/query.py:42-45 | SQL Injection | Fixed |\n"
     )
-    with self.assertLogs("codemender-workflow", level="WARNING"):
+    with self.assertLogs("repohost.workflow", level="WARNING"):
       self.run_verify_case(
           "fp_002", status="VERIFIED",
           existing=[make_comment("c_sum", kind="summary", body=sticky_body)],
@@ -562,7 +563,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
             ),
             make_comment("c_sum", kind="summary", body=sticky_body),
         ]
-        with self.assertLogs("codemender-workflow", level="WARNING"):
+        with self.assertLogs("repohost.workflow", level="WARNING"):
           self.run_verify_case(
               "aabbcc112233", status="VERIFIED", existing=existing
           )
@@ -587,7 +588,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     )
     wf = Workflow(host, launcher, self.config, artifact_store=None)
 
-    with self.assertLogs("codemender-workflow", level="WARNING") as cm:
+    with self.assertLogs("repohost.workflow", level="WARNING") as cm:
       outcome = wf.run_verify("c100", "finding_001")
 
     self.assertEqual(outcome.status, VerifyStatus.ERROR)
@@ -617,7 +618,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
             title="Cmd Inj",
         )
     ]
-    with self.assertLogs("codemender-workflow", level="WARNING") as cm:
+    with self.assertLogs("repohost.workflow", level="WARNING") as cm:
       _, launcher, outcome = self.run_verify_case(
           existing=existing, store=store
       )
@@ -637,7 +638,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
         {"finding_001": make_sarif([{"finding_id": "finding_001", "path": ""}])},
         default_change_id="123",
     )
-    with self.assertLogs("codemender-workflow", level="WARNING"):
+    with self.assertLogs("repohost.workflow", level="WARNING"):
       host, launcher, outcome = self.run_verify_case(store=store)
 
     self.assertEqual(outcome.status, VerifyStatus.ERROR)
@@ -1012,7 +1013,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     )
     wf = Workflow(host, launcher, self.config, artifact_store=self.make_store())
 
-    with self.assertLogs("codemender-workflow", level="WARNING") as cm:
+    with self.assertLogs("repohost.workflow", level="WARNING") as cm:
       outcome = wf.run_verify("c100", "finding_001")
 
     self.assertTrue(outcome.ok)
@@ -1085,7 +1086,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
         artifact_store=InMemoryArtifactStore(),
     )
 
-    with self.assertLogs("codemender-workflow", level="WARNING"):
+    with self.assertLogs("repohost.workflow", level="WARNING"):
       outcome = wf.run_verify("c100", fid, verify_reply_id="reply-1")
 
     self.assertTrue(outcome.ok)
@@ -1264,7 +1265,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
         make_comment("c_sum_1", kind="summary", body=first_summary),
         make_comment("c_sum_2", kind="summary", body=second_summary),
     ]
-    with self.assertLogs("codemender-workflow", level="WARNING"):
+    with self.assertLogs("repohost.workflow", level="WARNING"):
       host, _, outcome = self.run_verify_case(existing=existing, store=None)
 
     self.assertTrue(outcome.ok)
@@ -1300,7 +1301,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     wf = Workflow(
         host, launcher, self.config, artifact_store=self.make_store()
     )
-    with self.assertLogs("codemender-workflow", level="ERROR"):
+    with self.assertLogs("repohost.workflow", level="ERROR"):
       outcome = wf.run_verify("c100", "finding_001")
 
     self.assertFalse(outcome.ok)
@@ -1320,7 +1321,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     wf2 = Workflow(
         host2, launcher2, self.config, artifact_store=self.make_store()
     )
-    with self.assertLogs("codemender-workflow", level="ERROR"):
+    with self.assertLogs("repohost.workflow", level="ERROR"):
       outcome2 = wf2.run_verify("c100", "finding_001")
 
     self.assertFalse(outcome2.ok)
@@ -1339,7 +1340,7 @@ class TestWorkflowVerifyHydrationAndReplies(unittest.TestCase):
     wf3 = Workflow(
         host3, launcher3, self.config, artifact_store=self.make_store()
     )
-    with self.assertLogs("codemender-workflow", level="WARNING"):
+    with self.assertLogs("repohost.workflow", level="WARNING"):
       outcome3 = wf3.run_verify(
           "c100", "finding_001", verify_reply_id="reply-1"
       )
@@ -1409,7 +1410,7 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
     batch_workflow = self._batch_workflow(
         host=host, launcher=launcher, artifact_store=store, max_parallel=3
     )
-    with self.assertLogs("codemender-workflow", level="WARNING") as logs:
+    with self.assertLogs("repohost.workflow", level="WARNING") as logs:
       outcome = batch_workflow.run_verify_batch([
           self._thread("../bad", "10"),
           self._thread("f_no_root", ""),
@@ -1536,7 +1537,7 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
         self._thread("f_err_store", "103"),
         self._thread("f_store", "104"),
     ]
-    with self.assertLogs("codemender-workflow", level="WARNING"):
+    with self.assertLogs("repohost.workflow", level="WARNING"):
       batch = batch_workflow.run_verify_batch(threads)
 
     self.assertIsNone(batch.fatal_error)
@@ -1617,7 +1618,7 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
         ),
     )
 
-    with self.assertNoLogs("codemender-workflow", level="WARNING"):
+    with self.assertNoLogs("repohost.workflow", level="WARNING"):
       batch = batch_workflow.run_verify_batch([thread])
 
     self.assertIsNone(batch.fatal_error)
@@ -1649,7 +1650,7 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
         launcher=mixed_launcher,
         artifact_store=self._store_for("f_valid"),
     )
-    with self.assertLogs("codemender-workflow", level="WARNING"):
+    with self.assertLogs("repohost.workflow", level="WARNING"):
       mixed_batch = mixed_workflow.run_verify_batch([
           self._thread("f_missing", "501"),
           self._thread("f_valid", "502"),
@@ -1678,7 +1679,7 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
         launcher=empty_launcher,
         artifact_store=InMemoryArtifactStore(),
     )
-    with self.assertLogs("codemender-workflow", level="WARNING"):
+    with self.assertLogs("repohost.workflow", level="WARNING"):
       empty_batch = empty_workflow.run_verify_batch(
           [self._thread("f_only_missing", "601")]
       )
@@ -1712,7 +1713,7 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
         ],
     )
     batch_workflow = self._batch_workflow(launcher=launcher, artifact_store=store)
-    with self.assertLogs("codemender-workflow", level="WARNING") as logs:
+    with self.assertLogs("repohost.workflow", level="WARNING") as logs:
       batch = batch_workflow.run_verify_batch([
           self._thread("f_1", "201"),
           self._thread("f_2", "202"),
@@ -1782,7 +1783,7 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
     error_launcher = RecordingLauncher(
         cache=self.cache, verify_error=LauncherError("Cloud Run unavailable")
     )
-    with self.assertLogs("codemender-workflow", level="ERROR"):
+    with self.assertLogs("repohost.workflow", level="ERROR"):
       error_batch = self._batch_workflow(
           host=error_host, launcher=error_launcher, artifact_store=store
       ).run_verify_batch(
@@ -1841,7 +1842,7 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
     batch_workflow = self._batch_workflow(
         host=host, launcher=launcher, artifact_store=self._store_for("f_1", "f_2")
     )
-    with self.assertLogs("codemender-workflow", level="ERROR"):
+    with self.assertLogs("repohost.workflow", level="ERROR"):
       batch = batch_workflow.run_verify_batch(
           [self._thread("f_1", "201"), self._thread("f_2", "202")]
       )
@@ -1871,7 +1872,7 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
     abort_launcher = RecordingLauncher(
         cache=self.cache, verify_error=LauncherError("setup failed")
     )
-    with self.assertLogs("codemender-workflow", level="WARNING") as logs:
+    with self.assertLogs("repohost.workflow", level="WARNING") as logs:
       abort_batch = self._batch_workflow(
           host=abort_host,
           launcher=abort_launcher,
@@ -1898,22 +1899,21 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
     self.assertIn("setup failed", abort_reply)
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
-  def test_verify_cache_id_and_export_verify_artifacts(self) -> None:
-    self.assertEqual(
-        workflow_mod._verify_cache_id(  # pylint: disable=protected-access
-            "finding-001"
-        ),
-        "finding-001",
-    )
-    unsafe_id = "rule:bad/slash"
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def test_run_verify_batch_export_artifacts_exports_dispatched_and_ignores_stale(
+      self,
+  ) -> None:
+    self.assertEqual(verify_cache_id("finding-001"), "finding-001")
+    unsafe_id = "sha256:abc123.def456"
     expected_digest = hashlib.sha256(unsafe_id.encode("utf-8")).hexdigest()[:16]
     expected_hashed_id = f"verify_{expected_digest}"
-    hashed_id = workflow_mod._verify_cache_id(  # pylint: disable=protected-access
-        unsafe_id
-    )
+    hashed_id = verify_cache_id(unsafe_id)
     self.assertEqual(hashed_id, expected_hashed_id)
 
     self.cache.put_bytes("custom/verified.sarif", b'{"version": "2.1.0"}')
+    self.cache.put_bytes(
+        "tasks/verify-finding-001/output/runner.log", b"verify safe log\n"
+    )
     self.cache.put_receipt(
         "verify-finding-001",
         ExecutionReceipt(
@@ -1932,14 +1932,57 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
         f"tasks/verify-{hashed_id}/output/{hashed_id}.sarif",
         b'{"runs": []}',
     )
-    self.cache.put_bytes("tasks/verify-blank/output/blank.sarif", b"  \n")
-
-    output_dir = self.workspace / "out"
-    export_verify_artifacts(
-        self.cache,
-        ["finding-001", unsafe_id, "finding-001", "", "blank", "missing"],
-        output_dir,
+    self.cache.put_bytes(
+        f"tasks/verify-{hashed_id}/output/runner.log", b"verify hashed log\n"
     )
+    self.cache.put_receipt(
+        f"verify-{hashed_id}",
+        ExecutionReceipt(
+            status="SUCCESS",
+            exit_code=0,
+            command="verify",
+            task_id=f"verify-{hashed_id}",
+            started_at="2026-01-01T00:00:00Z",
+            completed_at="2026-01-01T00:00:01Z",
+            duration_seconds=1.0,
+            finding_count=1,
+        ),
+    )
+    # Seed stale outputs on the shared prefix that must NOT be exported.
+    self.cache.put_bytes(
+        "tasks/verify-f_missing/output/f_missing.sarif",
+        b'{"stale": "hydration-failed"}',
+    )
+    self.cache.put_bytes(
+        "tasks/verify-f_stale/output/f_stale.sarif",
+        b'{"stale": "unrequested"}',
+    )
+    self.cache.put_bytes(
+        "tasks/verify-f_stale/output/runner.log", b"stale log\n"
+    )
+
+    store = self._store_for("finding-001", unsafe_id)
+    launcher = RecordingLauncher(
+        cache=self.cache,
+        outcomes=[
+            make_verify_outcome("finding-001", "VERIFIED"),
+            make_verify_outcome(hashed_id, "OPEN"),
+        ],
+    )
+    batch_workflow = self._batch_workflow(
+        launcher=launcher, artifact_store=store
+    )
+    with self.assertLogs("repohost.workflow", level="WARNING"):
+      batch = batch_workflow.run_verify_batch([
+          self._thread("finding-001", "101"),
+          self._thread(unsafe_id, "102"),
+          self._thread("f_missing", "103"),
+      ])
+
+    self.assertIsNone(batch.fatal_error)
+    output_dir = self.workspace / "out"
+    batch_workflow.export_artifacts(output_dir)
+
     self.assertEqual(
         sorted(path.name for path in (output_dir / "verified").iterdir()),
         sorted(["finding-finding-001.sarif", f"finding-{hashed_id}.sarif"]),
@@ -1953,13 +1996,152 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
         b'{"runs": []}',
     )
 
+    summary = json.loads(
+        (
+            output_dir
+            / repohost_export.LOG_BUNDLE_DIR
+            / repohost_export.LOG_BUNDLE_SUMMARY_FILE
+        ).read_text("utf-8")
+    )
+    self.assertEqual(summary["mode"], "verify")
+    self.assertEqual(summary["status"], "ERROR")
+    self.assertIn("source file path", summary["error"] or "")
+    self.assertEqual(
+        [entry["task_id"] for entry in summary["tasks"]],
+        sorted(["verify-finding-001", f"verify-{hashed_id}"]),
+    )
+    self.assertEqual(
+        (
+            output_dir
+            / "cm-logs"
+            / "tasks"
+            / "verify-finding-001"
+            / "runner.log"
+        ).read_bytes(),
+        b"verify safe log\n",
+    )
+    self.assertFalse(
+        (output_dir / "cm-logs" / "tasks" / "verify-f_stale").exists()
+    )
+
     outside_dir = self.workspace / "outside"
     outside_dir.mkdir()
     symlink_output = self.workspace / "symlink-out"
     symlink_output.symlink_to(outside_dir)
-    with self.assertLogs("codemender-workflow", level="WARNING"):
-      export_verify_artifacts(self.cache, ["finding-001"], symlink_output)
+    with self.assertLogs("repohost.export", level="WARNING"):
+      batch_workflow.export_artifacts(symlink_output)
     self.assertEqual(list(outside_dir.iterdir()), [])
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def test_run_verify_batch_zero_dispatched_writes_empty_tasks_summary(
+      self,
+  ) -> None:
+    self.cache.put_bytes(
+        "tasks/verify-f_missing/output/f_missing.sarif",
+        b'{"stale": "prior"}',
+    )
+    empty_wf = self._batch_workflow(
+        launcher=RecordingLauncher(cache=self.cache),
+        artifact_store=InMemoryArtifactStore(),
+    )
+    with self.assertLogs("repohost.workflow", level="WARNING"):
+      empty_wf.run_verify_batch([self._thread("../bad", "101")])
+    invalid_out = self.workspace / "invalid-out"
+    empty_wf.export_artifacts(invalid_out)
+    invalid_summary = json.loads(
+        (invalid_out / "cm-logs" / "summary.json").read_text("utf-8")
+    )
+    self.assertEqual(invalid_summary["mode"], "verify")
+    self.assertEqual(invalid_summary["status"], "COMPLETED")
+    self.assertIsNone(invalid_summary["error"])
+    self.assertEqual(invalid_summary["tasks"], [])
+    self.assertEqual(invalid_summary["task_count"], 0)
+    self.assertEqual(invalid_summary["omitted_tasks"], 0)
+    self.assertFalse((invalid_out / "verified").exists())
+
+    hydrate_fail_wf = self._batch_workflow(
+        launcher=RecordingLauncher(cache=self.cache),
+        artifact_store=InMemoryArtifactStore(),
+    )
+    with self.assertLogs("repohost.workflow", level="WARNING"):
+      hydrate_fail_wf.run_verify_batch([self._thread("f_missing", "102")])
+    hydrate_out = self.workspace / "hydrate-out"
+    hydrate_fail_wf.export_artifacts(hydrate_out)
+    hydrate_summary = json.loads(
+        (hydrate_out / "cm-logs" / "summary.json").read_text("utf-8")
+    )
+    self.assertEqual(hydrate_summary["mode"], "verify")
+    self.assertEqual(hydrate_summary["status"], "ERROR")
+    self.assertIn("source file path", hydrate_summary["error"] or "")
+    self.assertEqual(hydrate_summary["tasks"], [])
+    self.assertEqual(hydrate_summary["task_count"], 0)
+    self.assertEqual(hydrate_summary["omitted_tasks"], 0)
+    self.assertFalse((hydrate_out / "verified").exists())
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def test_run_verify_batch_abort_and_cancel_record_export_status(
+      self,
+  ) -> None:
+    self.cache.put_bytes(
+        "tasks/verify-f_1/output/f_1.sarif", b'{"verified": 1}'
+    )
+    self.cache.put_bytes("tasks/verify-f_1/output/runner.log", b"log f_1\n")
+    self.cache.put_bytes("tasks/verify-f_2/output/runner.log", b"log f_2\n")
+    store = self._store_for("f_1", "f_2")
+
+    cancel_launcher = RecordingLauncher(cache=self.cache)
+
+    def _cancel_stream(**_kwargs: Any):
+      yield make_verify_outcome("f_1", "VERIFIED")
+      raise KeyboardInterrupt()
+
+    with patch.object(cancel_launcher, "verify", side_effect=_cancel_stream):
+      cancel_wf = self._batch_workflow(
+          launcher=cancel_launcher, artifact_store=store
+      )
+      cancel_wf.run_verify_batch(
+          [self._thread("f_1", "201"), self._thread("f_2", "202")]
+      )
+    cancel_out = self.workspace / "cancel-out"
+    cancel_wf.export_artifacts(cancel_out)
+    cancel_summary = json.loads(
+        (cancel_out / "cm-logs" / "summary.json").read_text("utf-8")
+    )
+    self.assertEqual(cancel_summary["mode"], "verify")
+    self.assertEqual(cancel_summary["status"], "CANCELLED")
+    self.assertIn("cancelled", (cancel_summary["error"] or "").lower())
+    self.assertEqual(
+        [entry["task_id"] for entry in cancel_summary["tasks"]],
+        ["verify-f_1", "verify-f_2"],
+    )
+    self.assertTrue((cancel_out / "verified" / "finding-f_1.sarif").is_file())
+    self.assertEqual(
+        (
+            cancel_out / "cm-logs" / "tasks" / "verify-f_2" / "runner.log"
+        ).read_bytes(),
+        b"log f_2\n",
+    )
+
+    err_launcher = RecordingLauncher(
+        cache=self.cache, verify_error=LauncherError("Cloud Run down")
+    )
+    err_wf = self._batch_workflow(launcher=err_launcher, artifact_store=store)
+    with self.assertLogs("repohost.workflow", level="ERROR"):
+      err_wf.run_verify_batch(
+          [self._thread("f_1", "301"), self._thread("f_2", "302")]
+      )
+    err_out = self.workspace / "err-out"
+    err_wf.export_artifacts(err_out)
+    err_summary = json.loads(
+        (err_out / "cm-logs" / "summary.json").read_text("utf-8")
+    )
+    self.assertEqual(err_summary["mode"], "verify")
+    self.assertEqual(err_summary["status"], "ERROR")
+    self.assertEqual(err_summary["error"], "Cloud Run down")
+    self.assertEqual(
+        [entry["task_id"] for entry in err_summary["tasks"]],
+        ["verify-f_1", "verify-f_2"],
+    )
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0004
   def test_run_verify_batch_retries_summary_after_hydration_comment_error(
@@ -2008,7 +2190,7 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
     batch_workflow = self._batch_workflow(
         host=host, launcher=launcher, artifact_store=self._store_for("f_valid")
     )
-    with self.assertLogs("codemender-workflow", level="WARNING") as logs:
+    with self.assertLogs("repohost.workflow", level="WARNING") as logs:
       batch = batch_workflow.run_verify_batch([
           self._thread("f_missing", "201", finding_body="No path"),
           self._thread("f_valid", "202", finding_body=""),
@@ -2046,7 +2228,7 @@ class TestWorkflowBatchVerify(WorkflowCaseBase):
             artifact_store=self._store_for("f_1", "f_2"),
         )
         with (
-            self.assertLogs("codemender-workflow", level="WARNING"),
+            self.assertLogs("repohost.workflow", level="WARNING"),
             patch.object(
                 self.cache, "put_finding", side_effect=staging_error
             ),

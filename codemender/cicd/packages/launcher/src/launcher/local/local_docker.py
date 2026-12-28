@@ -55,6 +55,7 @@ import urllib.parse
 import uuid
 
 from codemender.cm import validate_optional_team_id
+from codemender.log_format import DEFAULT_LOG_LEVEL
 from launcher import timeouts as _timeouts
 from launcher.base import (
     EXIT_OK,
@@ -72,7 +73,7 @@ from launcher.cache.archive import (
 )
 from launcher.validators import ValidationError
 
-logger = logging.getLogger("codemender-github-actions")
+logger = logging.getLogger(__name__)
 
 _STOP_TIMEOUT_SECONDS = 10
 _KILL_TIMEOUT_SECONDS = 10
@@ -104,7 +105,7 @@ class LocalDockerLauncher(Launcher):
   def __init__(
       self,
       image: str,
-      log_level: str = "info",
+      log_level: str = DEFAULT_LOG_LEVEL,
       timeout_seconds: Optional[int] = None,
       docker_binary: str = "docker",
       runtime: str = RUNTIME_GVISOR,
@@ -152,6 +153,7 @@ class LocalDockerLauncher(Launcher):
         cache=cache,
         config=config,
         explicit_timeout_seconds=timeout_seconds,
+        log_level=log_level,
     )
     if not image:
       raise ValueError("A cm-runner image is required.")
@@ -161,7 +163,6 @@ class LocalDockerLauncher(Launcher):
           f" {', '.join(SUPPORTED_RUNTIMES)}."
       )
     self.image = image
-    self.log_level = log_level
     self.docker_binary = docker_binary
     self.runtime = runtime
     self.workspace_dir = workspace_dir

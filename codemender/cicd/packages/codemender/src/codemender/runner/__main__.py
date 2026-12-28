@@ -36,6 +36,10 @@ from pathlib import Path
 import sys
 
 from codemender.cm import CmAdapter
+from codemender.log_format import DEFAULT_LOG_LEVEL
+from codemender.log_format import LOG_LEVELS
+from codemender.log_format import apply_log_level
+from codemender.log_format import configure_handler
 from codemender.runner import exit_codes
 from codemender.runner.commands import find_diff
 from codemender.runner.commands import fix
@@ -44,7 +48,6 @@ from codemender.runner.events import EventEmitter
 
 logger = logging.getLogger(__name__)
 
-_LOG_LEVELS = ("debug", "info", "warning", "error")
 _REPO_COMMANDS = ("init", "find-diff", "fix", "verify")
 
 
@@ -57,14 +60,14 @@ def configure_logging(level: str) -> None:
   single stray log line would corrupt the event stream.
 
   Args:
-    level: One of _LOG_LEVELS, case-insensitive.
+    level: One of `LOG_LEVELS`, case-insensitive.
   """
+  handler = configure_handler(logging.StreamHandler(sys.stderr))
   logging.basicConfig(
-      level=getattr(logging, level.upper(), logging.INFO),
-      format="%(asctime)s [%(levelname)s] %(message)s",
-      handlers=[logging.StreamHandler(sys.stderr)],
+      handlers=[handler],
       force=True,
   )
+  apply_log_level(level)
 
 
 def _global_flags() -> argparse.ArgumentParser:
@@ -90,9 +93,9 @@ def _global_flags() -> argparse.ArgumentParser:
   )
   common.add_argument(
       "--log-level",
-      choices=_LOG_LEVELS,
+      choices=LOG_LEVELS,
       default=argparse.SUPPRESS,
-      help="stderr log verbosity (default: info)",
+      help=f"stderr log verbosity (default: {DEFAULT_LOG_LEVEL})",
   )
   common.add_argument(
       "--no-init",
@@ -107,7 +110,7 @@ def _global_flags() -> argparse.ArgumentParser:
 # Applied after parsing, because the flags above use SUPPRESS.
 _DEFAULTS = {
     "cm_binary": None,
-    "log_level": "info",
+    "log_level": DEFAULT_LOG_LEVEL,
     "auto_init": True,
 }
 

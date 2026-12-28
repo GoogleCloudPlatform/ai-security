@@ -61,6 +61,13 @@ from typing import Self
 import attrs
 from codemender import sarif
 from codemender.cm import CmAdapter
+from codemender.log_format import (
+    apply_log_level,
+    configure_handler,
+    restore_log_levels,
+    snapshot_log_levels,
+    task_log_context,
+)
 from codemender.runner import __main__ as runner_cli
 from codemender.runner import exit_codes
 from launcher import cache
@@ -72,7 +79,6 @@ DEFAULT_WORK_DIR = Path("/tmp/work")
 EXIT_SIGINT = 130
 EXIT_SIGTERM = 143
 _GIT_SAFE_DIR_TIMEOUT_SECONDS = 10.0
-_LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
 _RUNNER_LOG = "runner.log"
 _ARTIFACT_ROLES = {
     _RUNNER_LOG: "log",
@@ -217,6 +223,7 @@ class Worker:
     """
     started_at, started_mono = _fmt_iso(time.time()), time.monotonic()
     with (
+        task_log_context(task_id),
         self._preemption_signal_handlers(),
         self._scratch_workspace() as workspace,
     ):
@@ -360,23 +367,25 @@ class Worker:
     self.adapter = adapter
     return adapter
 
+  # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0005
   @contextlib.contextmanager
   def _capture_runner_log(
       self, log_path: Path, log_level: str | None
   ) -> Iterator[None]:
     root_logger = logging.getLogger()
-    prev_level = root_logger.level
-    if log_level is not None:
-      root_logger.setLevel(getattr(logging, log_level.upper(), logging.INFO))
-    file_handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
-    file_handler.setFormatter(logging.Formatter(_LOG_FORMAT))
+    snapshot = snapshot_log_levels()
+    file_handler = configure_handler(
+        logging.FileHandler(log_path, mode="a", encoding="utf-8")
+    )
     root_logger.addHandler(file_handler)
     try:
+      if log_level is not None:
+        apply_log_level(log_level)
       yield
     finally:
       root_logger.removeHandler(file_handler)
       file_handler.close()
-      root_logger.setLevel(prev_level)
+      restore_log_levels(snapshot)
 
   def _upload_outputs(
       self, task_id: str, out_dir: Path

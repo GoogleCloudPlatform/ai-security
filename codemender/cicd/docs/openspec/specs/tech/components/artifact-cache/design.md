@@ -47,7 +47,7 @@ Rather than introducing a separate protocol wrapper above `ArtifactCache`, the s
    - Enforces the [CodeMender Runner System Design](../../systems/codemender-runner/design.md) **Two-Way Door lazy-import invariant**: local `file://` executions never import `gcsfs` or `google.cloud`.
 2. **Typed Client–Worker Communication Protocol (`vcs-cloudrun-comms` Domain Layer):**
    - Owns the wire schemas (`RunManifest`, `ExecutionReceipt`), `<cache_root>` URI & branch-sanitization helpers (`sanitize_branch_name`, `build_gcs_cache_uri`), and encapsulates the conflict-free relative directory layout (`shared/repo.bundle`, `findings/<finding_id>.sarif`, `tasks/<task_id>/input/manifest.json`, `tasks/<task_id>/output/{receipt.json, runner.log, ...}`).
-   - Exposes all typed domain methods required by `Worker` and `Launcher` (`get_manifest`, `put_manifest`, `get_repo_archive`, `put_repo_archive`, `get_finding`, `put_finding`, `get_task_output`, `put_task_output`, `get_receipt`, `put_receipt`) alongside the low-level primitives (`get_json`, `put_json`, `get_file`, `put_file`, `get_bytes`, `put_bytes`).
+   - Exposes all typed domain methods required by `Worker` and `Launcher` (`get_manifest`, `put_manifest`, `get_repo_archive`, `put_repo_archive`, `get_finding`, `put_finding`, `get_task_output`, `put_task_output`, `get_receipt`, `put_receipt`) alongside the low-level primitives (`get_json`, `put_json`, `get_file`, `put_file`, `get_bytes`, `get_tail_bytes`, `put_bytes`).
 
 ---
 
@@ -88,7 +88,7 @@ Raw `fsspec.AbstractFileSystem` is an un-chrooted, general-purpose filesystem AP
 ### Goals
 - **Provide All Functions Required by `Worker` ([Worker Component Specification](../worker/spec.md)) and `Launcher`:**
   - Typed protocol methods: `get_manifest`, `put_manifest`, `get_repo_archive`, `put_repo_archive`, `get_finding`, `put_finding`, `get_task_output`, `put_task_output`, `get_receipt`, `put_receipt`.
-  - Low-level storage primitives: `get_json`, `put_json`, `get_file`, `put_file`, `get_bytes`, `put_bytes`.
+  - Low-level storage primitives: `get_json`, `put_json`, `get_file`, `put_file`, `get_bytes`, `get_tail_bytes`, `put_bytes`.
   - `<cache_root>` URI & branch-sanitization helpers: `open_artifact_cache`, `sanitize_branch_name`, `build_gcs_cache_uri`.
 - **Guarantee Atomic Reading and Writing Across All Operations:** Ensure every file download (`get_file`), local write (`put_bytes`, `put_file`), GCS object write, in-memory byte/JSON read (`get_bytes`, `get_json`), and multi-artifact task commit follows strict atomicity invariants with automatic `.tmp.*` cleanup on failure.
 - **Own the Shared Wire Schemas (`launcher.cache.models`):** Define `RunManifest` and `ExecutionReceipt` with deterministic `to_dict()` / `from_dict()` validation so `Launcher` and `Worker` depend downward on `launcher.cache`.
@@ -102,6 +102,7 @@ Raw `fsspec.AbstractFileSystem` is an un-chrooted, general-purpose filesystem AP
   `packages/artifactstore`, per the [CodeMender Runner System Design](../../systems/codemender-runner/design.md)).
 - Cloud Storage FUSE mounts inside Cloud Run containers (rejected in the [Distributed Execution and Transit System Design](../../systems/distributed-execution-and-transit/design.md) and the [CodeMender Runner System Design](../../systems/codemender-runner/design.md) due to POSIX `stat` latency during compilation and Git operations).
 - Host-side Git bundle packaging or worker-side `git clone` scratch rehydration (governed by [Launcher REQ-0002](../launcher/spec.md#req-0002), [Worker REQ-0004](../worker/spec.md#req-0004), [Distributed Execution & Transit REQ-0003](../../systems/distributed-execution-and-transit/spec.md#req-0003), and [Security & Trust Zones REQ-0003](../../systems/security-and-trust-zones/spec.md#req-0003); `ArtifactCache` only transfers `shared/repo.bundle`).
+- Directory or prefix listing primitives (`list` or `glob`): omitted intentionally so callers read only explicit keys rather than scanning untrusted Zone 2 directories (see [RepoHost Design Decision 7](../repohost/design.md#decision-7)).
 
 ---
 
@@ -193,6 +194,7 @@ classDiagram
             +get_file(key: str, dest: Path) Path
             +put_file(key: str, src: Path) None
             +get_bytes(key: str) bytes
+            +get_tail_bytes(key: str, max_bytes: int) tuple
             +put_bytes(key: str, data: bytes) None
         }
 
@@ -270,6 +272,14 @@ Because `Launcher` (on the CI host) and `Worker` (`cm-worker` inside the contain
 | **5. Multi-Artifact Task Commit Ordering**<br/>(`Worker` Step 4: `put_task_output` $\rightarrow$ `put_receipt`) | If `receipt.json` were written before `runner.log`, `report.sarif`, or `<finding>.diff`, a reader polling or reading `receipt.json` could observe a completed receipt whose referenced `receipt.artifacts` keys do not exist yet. | **Write-Ahead Artifact Upload + Final Atomic Receipt Commit:** `Worker` uploads all output files (`put_task_output`) first and calls `put_receipt(task_id, receipt)` **last**. Because `put_receipt` delegates to `put_json` $\rightarrow$ `put_bytes` (atomic `os.replace` / atomic GCS object finalize), `tasks/<task_id>/output/receipt.json` serves as the atomic commit marker for the entire task. |
 | **6. In-Flight `.tmp.*` & Symlink Escape Isolation** | Symlinks inside `LocalArtifactCache.root_dir` could escape `<cache_root>`, whereas OS-level symlinks *above* `root_dir` (e.g., macOS `/tmp` $\rightarrow$ `/private/tmp` or `/var` $\rightarrow$ `/private/var`) must work normally. | `normalize_cache_key()` rejects any path segment starting with `.tmp.` (`InvalidCacheKeyError`). `LocalArtifactCache.__init__` canonicalizes `self.root_dir = parse_local_uri_or_path(root_dir).expanduser().resolve()` once at initialization (permitting OS symlinks in parent directories above `root_dir`), and `_resolve_full_path()` inspects each relative segment *inside* `self.root_dir` via `cur.is_symlink()` and verifies `resolved.is_relative_to(self.root_dir)`. |
 
+#### Bounded Tail Reads vs. Full Reads and Listing
+
+`get_tail_bytes(key, max_bytes)` is a separate primitive instead of a flag on `get_bytes` or a caller-side slice.
+
+- **Avoids OOM on runaway logs:** Failure-spill output and `cm-logs/` export only need the end of `runner.log`. Reading only the trailing `max_bytes` bytes (via seek or range read) prevents a runaway log from exhausting host memory, while returning `total_size` lets callers detect truncation without a separate probe.
+- **Keeps `get_bytes` atomic in one operation:** `get_bytes(key)` stays a single-operation full read for small payloads such as manifests and receipts, without an extra size check or partial-read branch.
+- **No `list` primitive:** `ArtifactCache` does not add prefix listing. Callers address only explicit keys (such as task IDs recorded before dispatch), which avoids sweeping stale tasks or untrusted Zone 2 directories on shared prefixes.
+
 ---
 
 ### 3.4 Method Reference Tables
@@ -298,6 +308,7 @@ Because `Launcher` (on the CI host) and `Worker` (`cm-worker` inside the contain
 | **`get_file(key: str, dest: Path) -> Path`** | Validates `key` and checks that `dest` is not an existing directory (`ArtifactCacheError`). Creates `dest.parent`, downloads `full_path` via `self._fs.get_file(full_path, tmp_dest.as_posix())` to a sibling temp file `<dest.parent>/.tmp.<uuid>.<dest.name>`, verifies `tmp_dest.is_file()`, and atomically renames `tmp_dest` to `dest` via `os.replace()`. Cleans up `tmp_dest` on failure and raises `ArtifactNotFoundError` if `key` is missing or is a directory. Returns `Path(dest)`. |
 | **`put_file(key: str, src: Path) -> None`** | Validates `key` and checks `not src_path.is_symlink() and src_path.is_file()` (raising `ArtifactNotFoundError` if `src` is missing, a symlink, or a directory). On `LocalArtifactCache`, copies `src` via `self._fs.put_file()` into a sibling temp file `<target.parent>/.tmp.<uuid>.<target.name>` and atomically renames via `os.replace()`. On `GcsArtifactCache` (and `ArtifactCache` base), streams `src` via `self._fs.put_file(src.as_posix(), full_path)` (atomic on GCS object completion; in `MemoryFileSystem` tests, if `put_file` fails mid-operation, any partial write is rolled back or avoided so prior target content is preserved). |
 | **`get_bytes(key: str) -> bytes`** | Validates `key` and performs a single atomic `bytes(self._fs.cat_file(full_path))` call without a pre-flight `isfile()` TOCTOU race. Raises `ArtifactNotFoundError` if `key` does not exist or refers to a directory/prefix. |
+| **`get_tail_bytes(key: str, max_bytes: int) -> tuple[bytes, int]`** | Validates `key` and requires `max_bytes` to be a non-negative integer (rejecting booleans and negatives with `ValueError`). Reads at most the trailing `max_bytes` bytes without buffering an entire oversized object in memory, returning `(tail_bytes, total_size)` (`(b"", total_size)` when `max_bytes == 0`, `(b"", 0)` for empty files). Raises `ArtifactNotFoundError` for missing keys or directories and translates other backend errors via `ArtifactCacheError`. |
 | **`put_bytes(key: str, data: bytes) -> None`** | Validates `key` and writes `bytes(data)`. On `LocalArtifactCache`, writes to `<target.parent>/.tmp.<uuid>.<target.name>` via `self._fs.pipe_file()` and atomically commits via `os.replace()`. On `GcsArtifactCache`, calls `self._fs.pipe_file(full_path, bytes(data))`. |
 | **`open_artifact_cache(uri: str \| Path) -> ArtifactCache`** | Accepts `pathlib.Path` or `file://` URIs (returning `LocalArtifactCache`) and `gs://<bucket>[/<prefix>]` URIs (lazily importing `GcsArtifactCache`). Raises `InvalidCacheKeyError` on empty or scheme-less string URIs or unsupported URI schemes, and `CacheConfigurationError` if `gcsfs` is not installed for `gs://`. |
 | **`sanitize_branch_name(branch: str) -> str`** | Sanitizes a Git branch ref (stripping leading `refs/heads/` if present) into a deterministic single path segment `f"{slug[:40]}-{sha256(raw_branch.encode('utf-8')).hexdigest()[:8]}"` where characters outside `[a-zA-Z0-9_.-]` are replaced with `-` and leading/trailing `-` or `.` are stripped ([Distributed Execution and Transit REQ-0002](../../systems/distributed-execution-and-transit/spec.md#req-0002)). Raises `InvalidCacheKeyError` if `branch` is empty. |
@@ -494,7 +505,7 @@ class RunManifest(_JsonWireModel):
   base_ref: str | None = None         # Required non-empty str when command == "find-diff"
   finding_key: str | None = None      # Required "findings/<id>.sarif" key when command in {"fix", "verify"}
   diff_workers: int | None = None     # Optional int in 1..16 (inclusive) per Find-Diff REQ-0002 (boolean values rejected)
-  log_level: str | None = None        # Optional log level (e.g., "DEBUG", "INFO", "WARNING", "ERROR")
+  log_level: str | None = None        # Optional canonical lowercase log level: "debug", "info", "warning", or "error" (omitted when None)
   extra_args: tuple[str, ...] = ()    # Optional tuple of non-empty string CLI flags/arguments
 ```
 
@@ -504,6 +515,7 @@ class RunManifest(_JsonWireModel):
   3. `base_ref`: Must be a non-empty `str` when `command == "find-diff"`, and `str | None` otherwise.
   4. `finding_key`: Must be provided when `command in {"fix", "verify"}` and, whenever set, match `"findings/<id>.sarif"` where `<id>` is a single safe segment.
   5. `diff_workers`: When not `None`, must be an `int` (not `bool`) satisfying `1 <= diff_workers <= 16` ([Find-Diff REQ-0002](../find-diff/spec.md#req-0002)).
+  6. `log_level`: When not `None`, must be one of `{"debug", "info", "warning", "error"}` (canonical lowercase). Omitted from serialized JSON when `None`; no new wire fields are added.
 
 ### 5.2 `ExecutionReceipt` (`tasks/<task_id>/output/receipt.json`)
 
@@ -540,7 +552,7 @@ class ExecutionReceipt(_JsonWireModel):
 | Exception Class | Base Classes | Trigger Conditions & `Worker` / `Launcher` Exit-Code Mapping |
 | :--- | :--- | :--- |
 | **`InvalidCacheKeyError`** | `(ArtifactCacheError, ValueError)` | Invalid/empty key, `..`, leading `/`, colon / Windows drive prefix, `.tmp.` segment, symlink inside `root_dir`, multi-segment `task_id`/`finding_id`/`filename`, `put_manifest`/`put_receipt` argument mismatch against `manifest.task_id`/`receipt.task_id`, or unsupported URI scheme. Mapped to exit **`2`** on CLI/input validation. |
-| **`ArtifactNotFoundError`** | `(ArtifactCacheError, FileNotFoundError)` | Missing cache key, directory/prefix key passed to `get_bytes`/`get_file`, or missing/symlink/directory local `src` path passed to `put_file`. Mapped to exit **`2`** on missing worker inputs (`manifest.json`, `repo.bundle`, `finding.sarif`) or exit **`3`** on missing worker output `receipt.json`. |
+| **`ArtifactNotFoundError`** | `(ArtifactCacheError, FileNotFoundError)` | Missing cache key, directory/prefix key passed to `get_bytes`/`get_tail_bytes`/`get_file`, or missing/symlink/directory local `src` path passed to `put_file`. Mapped to exit **`2`** on missing worker inputs (`manifest.json`, `repo.bundle`, `finding.sarif`) or exit **`3`** on missing worker output `receipt.json`. |
 | **`ArtifactIntegrityError`** | `(ArtifactCacheError, ValueError)` | Invalid UTF-8, malformed/truncated JSON, non-`dict` JSON root, non-mapping or unserializable `put_json` input, wire schema validation failure in `get_manifest`/`get_receipt`, or on-disk `task_id` mismatch against the requested `task_id` path. Mapped to exit **`2`** on corrupt worker inputs or exit **`3`** on corrupt worker receipts. |
 | **`CacheConfigurationError`** | `(ArtifactCacheError)` | Missing `gcsfs` installation when opening `gs://` or missing/invalid cloud credentials (`DefaultCredentialsError`, `RefreshError`). Mapped to exit **`3`**. |
 | **`CachePermissionError`** | `(ArtifactCacheError, PermissionError)` | Cloud HTTP `401`/`403` or POSIX `EACCES`/`EPERM`. Mapped to exit **`3`**. |
@@ -590,7 +602,7 @@ All tests run hermetically under `make test` (`pytest`) and `terraform test` wit
    - Run the full suite against both `LocalArtifactCache(tmp_path)` and `GcsArtifactCache("gs://test-bucket/org/repo/prs/42/abc1234")` backed by `fsspec.filesystem("memory")`.
    - **Atomic Write Verification:** Verify `put_bytes` and `put_file` stage via `.tmp.<uuid>.<name>` + `os.replace()` on `LocalArtifactCache`, reject symlink source paths in `put_file`, and verify across both `LocalArtifactCache` and `GcsArtifactCache` that simulated mid-write `fsspec` exceptions leave any prior target file/object intact and clean up all `.tmp.*` files.
    - **Atomic Read Verification (`get_file`):** Verify `get_file`, `get_repo_archive`, `get_finding`, and `get_task_output` stage downloads to `<dest.parent>/.tmp.<uuid>.<dest.name>` + `os.replace()`, create missing parent directories, preserve existing destination files if a download fails mid-flight, and clean up `.tmp.*` files on error.
-   - **Single-Operation `get_bytes` & `get_json` Verification:** Verify `get_bytes` and `get_json` round-trip payloads cleanly, reject directory keys with `ArtifactNotFoundError`, and raise `ArtifactIntegrityError` on invalid UTF-8, truncated JSON, or non-`dict` JSON roots (e.g., JSON arrays or primitives).
+   - **Single-Operation `get_bytes`, `get_tail_bytes` & `get_json` Verification:** Verify `get_bytes` and `get_json` round-trip payloads cleanly, reject directory keys with `ArtifactNotFoundError`, and raise `ArtifactIntegrityError` on invalid UTF-8, truncated JSON, or non-`dict` JSON roots (e.g., JSON arrays or primitives). Verify `get_tail_bytes` returns `(tail_bytes, total_size)`, handles `max_bytes == 0` and empty files, rejects booleans and negative values with `ValueError`, and raises `ArtifactNotFoundError` for missing keys or directories.
 2. **Typed `vcs-cloudrun-comms` Protocol & Wire Schema Suite:**
    - Test `RunManifest` and `ExecutionReceipt` `from_dict` / `to_dict` round-trips, omitted `task_id` default in `get_manifest`, `ExecutionReceipt` bidirectional `status`/`exit_code` coupling, `error=None` preservation on exit code `3` (`status="FAILURE"`), non-empty `error` enforcement on other non-zero exit codes, `InvalidCacheKeyError` on caller `task_id` mismatch in `put_manifest` / `put_receipt`, and `ArtifactIntegrityError` on stored `task_id` mismatch or invalid schemas in `get_manifest` / `get_receipt`.
    - Test all 10 typed protocol methods (`get/put_manifest`, `get/put_repo_archive`, `get/put_finding` with bare ID, bare `"<id>.sarif"`, and `"findings/<id>.sarif"`, `get/put_task_output` with raw binary `\r\n` diff hunks, `get/put_receipt`).

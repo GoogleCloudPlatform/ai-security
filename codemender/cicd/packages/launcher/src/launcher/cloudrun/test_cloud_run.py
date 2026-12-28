@@ -1373,6 +1373,9 @@ class TestCloudRunLauncherTransitional(unittest.TestCase):
     mock_cache = MagicMock()
     mock_cache.uri = "gs://my-bucket/cache"
     mock_cache.exists.return_value = False
+    mock_cache.get_tail_bytes.side_effect = ArtifactNotFoundError(
+        "tasks/find/output/runner.log"
+    )
     manifest = RunManifest(command="find-diff", task_id="find", base_ref="main")
     mock_cache.get_manifest.return_value = manifest
     mock_cache.get_receipt.side_effect = ArtifactNotFoundError("tasks/find/output/receipt.json")
@@ -1464,6 +1467,128 @@ class TestCloudRunLauncherStop(unittest.TestCase):
     self.assertIsNotNone(launcher_ref)
     self.assertTrue(launcher_ref.stopped)
     mock_client.cancel.assert_called_once()
+
+
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0001
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0003
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0004
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0005
+class TestCloudRunLauncherLogLevel(unittest.TestCase):
+  """Tests for CloudRunLauncher log_level validation, propagation, and loggers."""
+
+  def test_logger_names_and_log_level_validation(self):
+    import launcher.cloudrun.cloud_run as cloud_run_module  # pylint: disable=g-import-not-at-top
+
+    self.assertEqual(cloud_run_module.logger.name, "launcher.cloudrun.cloud_run")
+    self.assertEqual(client_module.logger.name, "launcher.cloudrun.client")
+
+    mock_client = MagicMock()
+    self.assertEqual(CloudRunLauncher(client=mock_client).log_level, "info")
+    self.assertEqual(
+        CloudRunLauncher(client=mock_client, log_level="  DEBUG ").log_level,
+        "debug",
+    )
+    with self.assertRaises(ValidationError):
+      CloudRunLauncher(client=mock_client, log_level="critical")
+    with self.assertRaises(ValidationError):
+      CloudRunLauncher(client=mock_client, log_level="trace")
+
+  def test_log_level_propagates_to_manifests_for_find_fix_verify(self):
+    import json  # pylint: disable=g-import-not-at-top
+    from pathlib import Path  # pylint: disable=g-import-not-at-top
+    import tempfile  # pylint: disable=g-import-not-at-top
+    import uuid  # pylint: disable=g-import-not-at-top
+
+    import fsspec  # pylint: disable=g-import-not-at-top
+    from launcher.cache.base import ArtifactCache, normalize_cache_key  # pylint: disable=g-import-not-at-top
+    from launcher.cache.models import ExecutionReceipt as WireReceipt  # pylint: disable=g-import-not-at-top
+
+    class _MemoryGcsCache(ArtifactCache):
+
+      def __init__(self, root: str) -> None:
+        super().__init__(
+            fs=fsspec.filesystem("memory"),
+            root_path=root,
+            uri=f"gs://{root}",
+        )
+
+      def _resolve_full_path(self, key: str, *, op: str) -> str:
+        return self._join_root(normalize_cache_key(key, uri=self._uri, op=op))
+
+    cache = _MemoryGcsCache(f"test-bucket/cr-{uuid.uuid4().hex[:8]}")
+    mock_client = MagicMock()
+    mock_client.run_worker.return_value = 0
+    launcher = CloudRunLauncher(
+        client=mock_client, log_level=" ERROR ", cache=cache
+    )
+    self.assertEqual(launcher.log_level, "error")
+
+    sarif_bytes = json.dumps({
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {"name": "CodeMender"}},
+            "results": [{
+                "ruleId": "R1",
+                "properties": {"status": "VERIFIED"},
+            }],
+        }],
+    }).encode("utf-8")
+    with tempfile.TemporaryDirectory() as td:
+      repo_dir = Path(td) / "repo"
+      repo_dir.mkdir()
+      (repo_dir / "a.py").write_text("x = 1\n", encoding="utf-8")
+      subprocess.run(
+          ["git", "init", "-b", "main"],
+          cwd=repo_dir,
+          check=True,
+          capture_output=True,
+      )
+      subprocess.run(
+          ["git", "config", "user.email", "t@example.com"],
+          cwd=repo_dir,
+          check=True,
+      )
+      subprocess.run(
+          ["git", "config", "user.name", "T"], cwd=repo_dir, check=True
+      )
+      subprocess.run(["git", "add", "a.py"], cwd=repo_dir, check=True)
+      subprocess.run(
+          ["git", "commit", "-m", "init"],
+          cwd=repo_dir,
+          check=True,
+          capture_output=True,
+      )
+
+      for task_id, cmd in (
+          ("find", "find-diff"),
+          ("fix-finding-001", "fix"),
+          ("verify-finding-001", "verify"),
+      ):
+        cache.put_receipt(
+            task_id,
+            WireReceipt(
+                status="SUCCESS",
+                exit_code=0,
+                command=cmd,
+                task_id=task_id,
+                started_at="2026-10-30T00:00:00Z",
+                completed_at="2026-10-30T00:00:01Z",
+            ),
+        )
+      cache.put_bytes("tasks/find/output/report.sarif", sarif_bytes)
+      cache.put_bytes(
+          "tasks/fix-finding-001/output/finding-001.diff", b"+ok\n"
+      )
+      cache.put_bytes(
+          "tasks/verify-finding-001/output/finding-001.sarif", sarif_bytes
+      )
+
+      launcher.find(repo_dir, base_ref="main")
+      list(launcher.fix(finding_ids=["finding-001"]))
+      list(launcher.verify(repo_dir, finding_ids=["finding-001"]))
+
+    for task_id in ("find", "fix-finding-001", "verify-finding-001"):
+      self.assertEqual(cache.get_manifest(task_id).log_level, "error")
 
 
 if __name__ == "__main__":

@@ -31,7 +31,7 @@ from codemender.vcs.git import (
 )
 from repohost.github.client import is_bot_comment
 
-logger = logging.getLogger("codemender-orchestrator")
+logger = logging.getLogger(__name__)
 
 _SAFE_GIT_CONFIG_ARGS = (
     "-c",

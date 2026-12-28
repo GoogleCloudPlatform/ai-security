@@ -1352,6 +1352,108 @@ class TestLocalDockerLauncher(unittest.TestCase):
       self.assertIsNotNone(launcher_err)
       self.assertTrue(launcher_err.stopped)
 
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0001
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0003
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0004
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0005
+  def test_logger_name_and_log_level_validation_and_manifest_propagation(self):
+    import json  # pylint: disable=g-import-not-at-top
+    from pathlib import Path  # pylint: disable=g-import-not-at-top
+    import launcher.local.local_docker as local_docker_module  # pylint: disable=g-import-not-at-top
+
+    self.assertEqual(
+        local_docker_module.logger.name, "launcher.local.local_docker"
+    )
+    with self.assertRaises(ValidationError):
+      LocalDockerLauncher(image="img:sha", log_level="critical")
+    with self.assertRaises(ValidationError):
+      LocalDockerLauncher(image="img:sha", log_level="trace")
+
+    real_run = subprocess.run
+    docker_calls: list[list[str]] = []
+
+    def _run_side_effect(argv, *args, **kwargs):
+      if argv and argv[0] == "docker":
+        docker_calls.append(list(argv))
+        return MagicMock(returncode=0, stdout=b"", stderr=b"")
+      return real_run(argv, *args, **kwargs)
+
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      repo_dir = root / "repo"
+      repo_dir.mkdir()
+      (repo_dir / "a.py").write_text("x = 1\n", encoding="utf-8")
+      real_run(
+          ["git", "init", "-b", "main"],
+          cwd=repo_dir,
+          check=True,
+          capture_output=True,
+      )
+      real_run(
+          ["git", "config", "user.email", "t@example.com"],
+          cwd=repo_dir,
+          check=True,
+      )
+      real_run(["git", "config", "user.name", "T"], cwd=repo_dir, check=True)
+      real_run(["git", "add", "a.py"], cwd=repo_dir, check=True)
+      real_run(
+          ["git", "commit", "-m", "init"],
+          cwd=repo_dir,
+          check=True,
+          capture_output=True,
+      )
+
+      cache = LocalArtifactCache(root / "cache")
+      sarif_bytes = json.dumps({
+          "version": "2.1.0",
+          "runs": [{
+              "tool": {"driver": {"name": "CodeMender"}},
+              "results": [{
+                  "ruleId": "R1",
+                  "properties": {"status": "VERIFIED"},
+              }],
+          }],
+      }).encode("utf-8")
+      for task_id, cmd in (
+          ("find", "find-diff"),
+          ("fix-finding-001", "fix"),
+          ("verify-finding-001", "verify"),
+      ):
+        cache.put_receipt(
+            task_id,
+            ExecutionReceipt(
+                status="SUCCESS",
+                exit_code=0,
+                command=cmd,
+                task_id=task_id,
+                started_at="2026-10-30T00:00:00Z",
+                completed_at="2026-10-30T00:00:01Z",
+            ),
+        )
+      cache.put_bytes("tasks/find/output/report.sarif", sarif_bytes)
+      cache.put_bytes(
+          "tasks/fix-finding-001/output/finding-001.diff", b"+ok\n"
+      )
+      cache.put_bytes(
+          "tasks/verify-finding-001/output/finding-001.sarif", sarif_bytes
+      )
+
+      launcher = LocalDockerLauncher(
+          image="img:sha", log_level="  DEBUG ", cache=cache
+      )
+      self.assertEqual(launcher.log_level, "debug")
+      with patch(
+          "launcher.local.local_docker.subprocess.run",
+          side_effect=_run_side_effect,
+      ):
+        launcher.find(repo_dir, base_ref="main")
+        list(launcher.fix(finding_ids=["finding-001"]))
+        list(launcher.verify(repo_dir, finding_ids=["finding-001"]))
+
+      self.assertEqual(len(docker_calls), 3)
+      for task_id in ("find", "fix-finding-001", "verify-finding-001"):
+        self.assertEqual(cache.get_manifest(task_id).log_level, "debug")
+
 
 class TestCloudRunLauncher(unittest.TestCase):
 

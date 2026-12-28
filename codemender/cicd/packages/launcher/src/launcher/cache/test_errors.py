@@ -141,6 +141,16 @@ def test_exception_hierarchy_and_context_formatting() -> None:
             ArtifactNotFoundError,
         ),
         (
+            IsADirectoryError(errno.EISDIR, "Is a directory", "/c/tasks/find"),
+            "get_tail_bytes",
+            ArtifactNotFoundError,
+        ),
+        (
+            FileNotFoundError(errno.ENOENT, "No such file", "/c/tasks/find"),
+            "get_tail_bytes",
+            ArtifactNotFoundError,
+        ),
+        (
             NotADirectoryError(errno.ENOTDIR, "Not a directory", "/c/a/b"),
             "exists",
             ArtifactNotFoundError,

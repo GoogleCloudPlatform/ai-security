@@ -249,7 +249,7 @@ class TestWorkingTreeHelpers(unittest.TestCase):
   def test_not_a_repository(self):
     plain = tempfile.mkdtemp(prefix="cm_runner_plain_")
     self.addCleanup(shutil.rmtree, plain, True)
-    with self.assertLogs("codemender-orchestrator", level="ERROR"):
+    with self.assertLogs("codemender.vcs.git", level="ERROR"):
       self.assertIsNone(list_uncommitted_paths(plain))
       self.assertIsNone(diff_working_tree(plain))
 

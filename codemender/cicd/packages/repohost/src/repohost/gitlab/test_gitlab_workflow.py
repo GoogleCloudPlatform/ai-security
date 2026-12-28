@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0001
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0002
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0003
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0004
@@ -19,6 +20,8 @@
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0007
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0008
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+# Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
 """Behavioral tests for cm-gitlab workflow orchestration and Cloud Run CLI."""
 
 from __future__ import annotations
@@ -41,6 +44,7 @@ from codemender.cm import Finding
 from launcher import base as launcher_base
 from launcher import cache as launcher_cache
 from launcher.cloudrun import client as cloudrun_client
+from repohost import export as repohost_export
 from repohost import formatting
 from repohost import models
 from repohost import test_workflow_helpers as helpers
@@ -119,9 +123,12 @@ def _stage_worker_outputs(
     report_markdown: bytes = b"# Raw Report\n",
     write_sarif: bool = True,
     fail_receipt: bool = False,
+    runner_log: bytes | None = None,
 ) -> int:
   """Stages worker output artifacts and receipt into `cache`, returning exit."""
   cache.put_bytes("tasks/find/output/report.md", report_markdown)
+  if runner_log is not None:
+    cache.put_bytes("tasks/find/output/runner.log", runner_log)
   if write_sarif:
     raw_sarif = (
         sarif_bytes
@@ -154,6 +161,7 @@ class _StubWorkerLauncher(launcher_base.Launcher):
       report_markdown: bytes = b"# Raw Report\n",
       write_sarif: bool = True,
       fail_receipt: bool = False,
+      runner_log: bytes | None = None,
       dispatch_error: BaseException | None = None,
       on_dispatch: Callable[[], None] | None = None,
       fix_outcomes: Sequence[launcher_base.FixOutcome] | None = None,
@@ -165,6 +173,7 @@ class _StubWorkerLauncher(launcher_base.Launcher):
     self._report_markdown = report_markdown
     self._write_sarif = write_sarif
     self._fail_receipt = fail_receipt
+    self._runner_log = runner_log
     self._dispatch_error = dispatch_error
     self._on_dispatch = on_dispatch
     self._fix_outcomes = (
@@ -189,6 +198,7 @@ class _StubWorkerLauncher(launcher_base.Launcher):
         report_markdown=self._report_markdown,
         write_sarif=self._write_sarif,
         fail_receipt=self._fail_receipt,
+        runner_log=self._runner_log,
     )
 
   def fix(
@@ -233,6 +243,33 @@ class _GcsUriLocalCache(launcher_cache.LocalArtifactCache):
   @property
   def uri(self) -> str:
     return self._gs_uri
+
+
+def _load_log_bundle(
+    test_case: unittest.TestCase,
+    repo_dir: Path,
+    *,
+    expected_mode: str = "scan",
+    expected_status: str,
+    expected_task_ids: Sequence[str],
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+  """Reads `cm-logs/summary.json` and verifies core REQ-0012 metadata."""
+  summary_path = (
+      repo_dir
+      / repohost_export.LOG_BUNDLE_DIR
+      / repohost_export.LOG_BUNDLE_SUMMARY_FILE
+  )
+  test_case.assertTrue(summary_path.is_file())
+  summary = json.loads(summary_path.read_text("utf-8"))
+  test_case.assertEqual(summary["schema_version"], 1)
+  test_case.assertEqual(summary["mode"], expected_mode)
+  test_case.assertEqual(summary["status"], expected_status)
+  test_case.assertFalse(summary["truncated"])
+  test_case.assertEqual(
+      [task["task_id"] for task in summary["tasks"]],
+      list(expected_task_ids),
+  )
+  return summary, {task["task_id"]: task for task in summary["tasks"]}
 
 
 class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
@@ -298,8 +335,7 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
     exit_code = gitlab_workflow.run_find(
         _make_config(),
         host=host,
-        launcher=_StubWorkerLauncher(scan_cache),
-        scan_cache=scan_cache,
+        launcher=_StubWorkerLauncher(scan_cache, runner_log=b"find ok\n"),
         workspace_dir=repo_dir,
     )
 
@@ -317,7 +353,19 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
     self.assertIn(formatting.STICKY_SUMMARY_MARKER, posted_bodies[0])
     self.assertIn("runs", (repo_dir / "report.sarif").read_text("utf-8"))
     self.assertEqual((repo_dir / "report.md").read_bytes(), b"# Raw Report\n")
-    self.assertFalse((repo_dir / "cm-logs").exists())
+    _, tasks = _load_log_bundle(
+        self, repo_dir, expected_status="CLEAN", expected_task_ids=("find",)
+    )
+    self.assertEqual(tasks["find"]["receipt"]["status"], "exported")
+    self.assertEqual(tasks["find"]["log"]["status"], "exported")
+    self.assertEqual(
+        (repo_dir / "cm-logs" / "tasks" / "find" / "receipt.json").read_bytes(),
+        scan_cache.get_bytes("tasks/find/output/receipt.json"),
+    )
+    self.assertEqual(
+        (repo_dir / "cm-logs" / "tasks" / "find" / "runner.log").read_bytes(),
+        b"find ok\n",
+    )
 
   def test_actionable_scan_runs_fixes_and_gates_exit_code(self) -> None:
     root = self._temp_root()
@@ -343,7 +391,6 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
               _make_config(**env_overrides),
               host=host,
               launcher=launcher,
-              scan_cache=scan_cache,
               workspace_dir=repo_dir,
           )
         if fail_flag == "true":
@@ -362,7 +409,27 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
             (repo_dir / "findings" / "finding-001.sarif").is_file()
         )
         self.assertTrue((repo_dir / "fixes" / "finding-001.diff").is_file())
-        self.assertFalse((repo_dir / "cm-logs").exists())
+        _, tasks = _load_log_bundle(
+            self,
+            repo_dir,
+            expected_status="ACTIONABLE",
+            expected_task_ids=("find", "fix-finding-001"),
+        )
+        self.assertEqual(tasks["find"]["receipt"]["status"], "exported")
+        self.assertEqual(
+            (
+                repo_dir / "cm-logs" / "tasks" / "find" / "receipt.json"
+            ).read_bytes(),
+            scan_cache.get_bytes("tasks/find/output/receipt.json"),
+        )
+        self.assertEqual(tasks["fix-finding-001"]["finding_id"], "finding-001")
+        self.assertEqual(
+            tasks["fix-finding-001"]["fingerprint"], "fp0011223344"
+        )
+        self.assertEqual(
+            tasks["fix-finding-001"]["receipt"]["status"], "missing"
+        )
+        self.assertEqual(tasks["fix-finding-001"]["log"]["status"], "missing")
 
   def test_fix_disabled_skips_launcher_fix(self) -> None:
     repo_directory, base_sha, head_sha, scan_cache = self._make_repo_and_cache(
@@ -378,7 +445,6 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         ),
         host=host,
         launcher=launcher,
-        scan_cache=scan_cache,
         workspace_dir=repo_directory,
     )
 
@@ -415,7 +481,6 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         ),
         host=host,
         launcher=launcher,
-        scan_cache=scan_cache,
         workspace_dir=repo_directory,
     )
 
@@ -427,7 +492,19 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         (repo_directory / "findings" / "finding-001.sarif").is_file()
     )
     self.assertTrue((repo_directory / "fixes" / "finding-001.diff").is_file())
-    self.assertFalse((repo_directory / "cm-logs").exists())
+    _, tasks = _load_log_bundle(
+        self,
+        repo_directory,
+        expected_status="ACTIONABLE",
+        expected_task_ids=("find", "fix-finding-001"),
+    )
+    self.assertEqual(tasks["find"]["receipt"]["status"], "exported")
+    self.assertEqual(
+        (
+            repo_directory / "cm-logs" / "tasks" / "find" / "receipt.json"
+        ).read_bytes(),
+        scan_cache.get_bytes("tasks/find/output/receipt.json"),
+    )
 
   def test_exports_findings_and_non_blank_fix_diffs(self) -> None:
     repo, base_sha, head_sha, scan_cache = self._make_repo_and_cache(
@@ -452,7 +529,6 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         ),
         host=_make_host(base_sha=base_sha, head_sha=head_sha),
         launcher=launcher,
-        scan_cache=scan_cache,
         workspace_dir=repo,
     )
 
@@ -465,7 +541,17 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         {path.name: path.read_bytes() for path in (repo / "fixes").iterdir()},
         {"finding-001.diff": fix_diff},
     )
-    self.assertFalse((repo / "cm-logs").exists())
+    _, tasks = _load_log_bundle(
+        self,
+        repo,
+        expected_status="ACTIONABLE",
+        expected_task_ids=("find", "fix-finding-001", "fix-finding-002"),
+    )
+    self.assertEqual(tasks["find"]["receipt"]["status"], "exported")
+    self.assertEqual(
+        (repo / "cm-logs" / "tasks" / "find" / "receipt.json").read_bytes(),
+        scan_cache.get_bytes("tasks/find/output/receipt.json"),
+    )
 
   def test_rejects_unsafe_finding_ids_during_artifact_export(self) -> None:
     repo, base_sha, head_sha, scan_cache = self._make_repo_and_cache(
@@ -490,12 +576,11 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         dispatch_error=RuntimeError("boom"),
     )
 
-    with self.assertLogs(workflow.logger, level="WARNING") as logs:
+    with self.assertLogs("repohost", level="WARNING") as logs:
       exit_code = gitlab_workflow.run_find(
           _make_config(),
           host=_make_host(base_sha=base_sha, head_sha=head_sha),
           launcher=launcher,
-          scan_cache=scan_cache,
           workspace_dir=repo,
       )
 
@@ -527,12 +612,11 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         },
         session=fake_session,
     )
-    with self.assertLogs("codemender-workflow", level="WARNING") as logs:
+    with self.assertLogs("repohost.workflow", level="WARNING") as logs:
       exit_code = gitlab_workflow.run_find(
           _make_config(CODEMENDER_GITLAB_TOKEN=""),
           host=no_token_host,
           launcher=_StubWorkerLauncher(scan_cache),
-          scan_cache=scan_cache,
           workspace_dir=repo_dir,
       )
     self.assertEqual(exit_code, 0)
@@ -546,7 +630,11 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
     empty_runs = {"version": "2.1.0", "runs": []}
     cases = (
         ("dispatch_error", {"dispatch_error": RuntimeError("boom")}, "boom"),
-        ("failed_receipt", {"fail_receipt": True}, "worker failed"),
+        (
+            "failed_receipt",
+            {"fail_receipt": True, "runner_log": b"worker failed log\n"},
+            "worker failed",
+        ),
         (
             "missing_sarif",
             {"write_sarif": False},
@@ -567,7 +655,6 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
               _make_config(),
               host=host,
               launcher=_StubWorkerLauncher(scan_cache, **launcher_kwargs),
-              scan_cache=scan_cache,
               workspace_dir=repo_dir,
           )
         self.assertEqual(exit_code, 1)
@@ -575,9 +662,58 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         self.assertIn(expected_error, joined_logs)
         self.assertIn("CI job log", joined_logs)
         self.assertIsNone(host.current_summary)
-        self.assertFalse((repo_dir / "cm-logs").exists())
+        _, tasks = _load_log_bundle(
+            self, repo_dir, expected_status="ERROR", expected_task_ids=("find",)
+        )
+        receipt_path = repo_dir / "cm-logs" / "tasks" / "find" / "receipt.json"
+        self.assertEqual(tasks["find"]["receipt"]["status"], "exported")
+        self.assertEqual(
+            receipt_path.read_bytes(),
+            scan_cache.get_bytes("tasks/find/output/receipt.json"),
+        )
+        if label == "dispatch_error":
+          self.assertEqual(tasks["find"]["status"], "FAILURE")
+          self.assertIn("Dispatch failure: boom", tasks["find"]["error"] or "")
+          self.assertEqual(tasks["find"]["log"]["status"], "missing")
+        elif label == "failed_receipt":
+          self.assertEqual(tasks["find"]["status"], "FAILURE")
+          self.assertEqual(tasks["find"]["log"]["status"], "exported")
+          self.assertEqual(
+              (
+                  repo_dir / "cm-logs" / "tasks" / "find" / "runner.log"
+              ).read_bytes(),
+              b"worker failed log\n",
+          )
+        else:
+          self.assertEqual(tasks["find"]["status"], "SUCCESS")
         if label != "dispatch_error":
           self.assertTrue((repo_dir / "report.md").is_file())
+
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0012
+  def test_pre_dispatch_failure_exports_empty_log_bundle_tasks(self) -> None:
+    repo_dir, base_sha, head_sha, scan_cache = self._make_repo_and_cache(
+        self._temp_root(), "_pre_dispatch"
+    )
+    host = _make_host(base_sha=base_sha, head_sha=head_sha)
+    with (
+        mock.patch.object(
+            host,
+            "get_change_context",
+            side_effect=models.RepoHostError("context lookup failed"),
+        ),
+        self.assertRaisesRegex(models.RepoHostError, "context lookup failed"),
+    ):
+      gitlab_workflow.run_find(
+          _make_config(),
+          host=host,
+          launcher=_StubWorkerLauncher(scan_cache),
+          workspace_dir=repo_dir,
+      )
+    summary, _ = _load_log_bundle(
+        self, repo_dir, expected_status="ERROR", expected_task_ids=()
+    )
+    self.assertEqual(summary["error"], "context lookup failed")
+    self.assertFalse((repo_dir / "cm-logs" / "tasks").exists())
 
   def test_artifact_export_guards_block_symlinks_and_resolve_workspace(
       self,
@@ -589,6 +725,8 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
     outside_findings.mkdir()
     outside_fixes = root / "outside_fixes"
     outside_fixes.mkdir()
+    outside_logs = root / "outside_logs"
+    outside_logs.mkdir()
     repo, base_sha, head_sha, scan_cache = self._make_repo_and_cache(
         root, "_symlinks"
     )
@@ -597,8 +735,9 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
       (repo / "report.sarif").symlink_to(outside_sarif)
       (repo / "findings").symlink_to(outside_findings)
       (repo / "fixes").symlink_to(outside_fixes)
+      (repo / "cm-logs").symlink_to(outside_logs)
 
-    with self.assertLogs(workflow.logger, level="WARNING") as workflow_logs:
+    with self.assertLogs("repohost", level="WARNING") as workflow_logs:
       exit_code = gitlab_workflow.run_find(
           _make_config(
               CODEMENDER_FIX_ENABLED="true",
@@ -610,7 +749,6 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
               sarif_payload=_FINDING_SARIF,
               on_dispatch=_plant_symlinks,
           ),
-          scan_cache=scan_cache,
           workspace_dir=repo,
       )
 
@@ -618,10 +756,12 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
     self.assertEqual(outside_sarif.read_text("utf-8"), '{"runs":[{}]}')
     self.assertEqual(list(outside_findings.iterdir()), [])
     self.assertEqual(list(outside_fixes.iterdir()), [])
+    self.assertEqual(list(outside_logs.iterdir()), [])
     joined_export_warnings = "\n".join(workflow_logs.output)
     self.assertIn("report.sarif", joined_export_warnings)
     self.assertIn("findings/finding-001.sarif", joined_export_warnings)
     self.assertIn("fixes/finding-001.diff", joined_export_warnings)
+    self.assertIn("cm-logs", joined_export_warnings)
 
     # Top-level workspace symlinks (such as /var -> /private/var) are resolved
     # before export so valid checkouts still write reports, findings, and diffs.
@@ -639,7 +779,6 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         launcher=_StubWorkerLauncher(
             alias_cache, sarif_payload=_FINDING_SARIF
         ),
-        scan_cache=alias_cache,
         workspace_dir=workspace_alias,
     )
     self.assertEqual(alias_exit_code, 0)
@@ -649,6 +788,12 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         (alias_repo / "findings" / "finding-001.sarif").is_file()
     )
     self.assertTrue((alias_repo / "fixes" / "finding-001.diff").is_file())
+    _load_log_bundle(
+        self,
+        alias_repo,
+        expected_status="ACTIONABLE",
+        expected_task_ids=("find", "fix-finding-001"),
+    )
 
 
 class _VerifyStubLauncher(_StubWorkerLauncher):
@@ -790,6 +935,17 @@ class TestGitLabVerifyWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
             "f_dismissed": b'{"verified": "d"}',
         },
     )
+    # Seed stale outputs on the shared prefix to ensure verify export stays
+    # scoped to tasks actually dispatched in this invocation.
+    scan_cache.put_bytes(
+        "tasks/verify-f_stale/output/f_stale.sarif", b'{"stale": true}'
+    )
+    scan_cache.put_bytes(
+        "tasks/verify-f_stale/output/runner.log", b"stale verify log\n"
+    )
+    scan_cache.put_bytes(
+        "tasks/verify-f_verified/output/runner.log", b"verified log\n"
+    )
     workspace_alias = root / "repo-alias"
     workspace_alias.symlink_to(workspace_dir)
     job_url = "https://gitlab.example.com/group/project/-/jobs/55"
@@ -797,7 +953,6 @@ class TestGitLabVerifyWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         _make_config(CODEMENDER_MAX_WORKERS="3"),
         host=wrapped_host,
         launcher=launcher,
-        scan_cache=scan_cache,
         artifact_store=artifact_store,
         threads=[
             self._thread("f_verified", "101"),
@@ -826,6 +981,27 @@ class TestGitLabVerifyWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
     self.assertEqual(
         (workspace_dir / "verified" / "finding-f_dismissed.sarif").read_bytes(),
         b'{"verified": "d"}',
+    )
+    _, tasks = _load_log_bundle(
+        self,
+        workspace_dir,
+        expected_mode="verify",
+        expected_status="COMPLETED",
+        expected_task_ids=("verify-f_dismissed", "verify-f_verified"),
+    )
+    self.assertEqual(tasks["verify-f_verified"]["log"]["status"], "exported")
+    self.assertEqual(
+        (
+            workspace_dir
+            / "cm-logs"
+            / "tasks"
+            / "verify-f_verified"
+            / "runner.log"
+        ).read_bytes(),
+        b"verified log\n",
+    )
+    self.assertFalse(
+        (workspace_dir / "cm-logs" / "tasks" / "verify-f_stale").exists()
     )
 
   @staticmethod
@@ -940,7 +1116,7 @@ class TestGitLabVerifyWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         ],
     )
     with (
-        self.assertLogs("codemender-workflow", level="WARNING"),
+        self.assertLogs("repohost.workflow", level="WARNING"),
         self.assertLogs(
             "repohost.gitlab.gitlab_workflow", level="WARNING"
         ) as workflow_logs,
@@ -949,7 +1125,6 @@ class TestGitLabVerifyWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
           _make_config(),
           host=host,
           launcher=launcher_first,
-          scan_cache=scan_cache,
           artifact_store=artifact_store,
           threads=threads_first,
           workspace_dir=workspace_dir,
@@ -1021,7 +1196,6 @@ class TestGitLabVerifyWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         _make_config(),
         host=host,
         launcher=launcher,
-        scan_cache=scan_cache,
         artifact_store=artifact_store,
         threads=threads,
         workspace_dir=workspace_dir,
@@ -1042,7 +1216,7 @@ class TestGitLabVerifyWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
     )
     launcher = _VerifyStubLauncher(scan_cache, verify_outcomes=[])
     with (
-        self.assertLogs("codemender-workflow", level="WARNING"),
+        self.assertLogs("repohost.workflow", level="WARNING"),
         self.assertLogs(
             "repohost.gitlab.gitlab_workflow", level="WARNING"
         ) as workflow_logs,
@@ -1051,7 +1225,6 @@ class TestGitLabVerifyWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
           _make_config(),
           host=host,
           launcher=launcher,
-          scan_cache=scan_cache,
           artifact_store=artifact_store,
           threads=[self._thread("f_missing", "101")],
           workspace_dir=workspace_dir,
@@ -1079,7 +1252,6 @@ class TestGitLabVerifyWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         _make_config(),
         host=host,
         launcher=launcher,
-        scan_cache=scan_cache,
         artifact_store=artifact_store,
         threads=[self._thread("f_open", "102")],
         workspace_dir=workspace_dir,
@@ -1154,7 +1326,6 @@ class TestGitLabVerifyWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         _make_config(),
         host=case.host,
         launcher=case.launcher,
-        scan_cache=case.scan_cache,
         artifact_store=case.artifact_store,
         threads=[self._thread("f_1", "101"), self._thread("f_2", "102")],
         workspace_dir=case.workspace_dir,
@@ -1187,7 +1358,6 @@ class TestGitLabVerifyWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
           _make_config(),
           host=case.host,
           launcher=case.launcher,
-          scan_cache=case.scan_cache,
           artifact_store=case.artifact_store,
           threads=[self._thread("f_1", "101"), self._thread("f_2", "102")],
           workspace_dir=case.workspace_dir,
@@ -1217,7 +1387,6 @@ class TestGitLabVerifyWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
           _make_config(),
           host=case.host,
           launcher=case.launcher,
-          scan_cache=case.scan_cache,
           artifact_store=case.artifact_store,
           threads=[self._thread("f_1", "101"), self._thread("f_2", "102")],
           workspace_dir=case.workspace_dir,
@@ -1350,7 +1519,7 @@ class TestCmGitLabCliWiring(gitlab_helpers.IsolatedEnvironTestCase):
     del env["CODEMENDER_GITLAB_TOKEN"]
 
     def _complete_scan(_timeout: int | None, cache: _GcsUriLocalCache) -> Any:
-      _stage_worker_outputs(cache)
+      _stage_worker_outputs(cache, runner_log=b"cloudrun find log\n")
       return types.SimpleNamespace(succeeded_count=1)
 
     state = self._patch_cloudrun_sdk(root, on_result=_complete_scan)
@@ -1393,7 +1562,63 @@ class TestCmGitLabCliWiring(gitlab_helpers.IsolatedEnvironTestCase):
     self.assertTrue((cache_dir / "shared" / "scan-meta.json").is_file())
     self.assertTrue((repo_dir / "report.sarif").is_file())
     self.assertTrue((repo_dir / "report.md").is_file())
-    self.assertFalse((repo_dir / "cm-logs").exists())
+    _, tasks = _load_log_bundle(
+        self, repo_dir, expected_status="CLEAN", expected_task_ids=("find",)
+    )
+    self.assertEqual(tasks["find"]["receipt"]["status"], "exported")
+    self.assertEqual(tasks["find"]["log"]["status"], "exported")
+    self.assertEqual(
+        (repo_dir / "cm-logs" / "tasks" / "find" / "receipt.json").read_bytes(),
+        (cache_dir / "tasks" / "find" / "output" / "receipt.json").read_bytes(),
+    )
+    self.assertEqual(
+        (repo_dir / "cm-logs" / "tasks" / "find" / "runner.log").read_bytes(),
+        b"cloudrun find log\n",
+    )
+
+  # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0001
+  # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
+  def test_find_cli_clamps_critical_log_level_to_error_in_manifest(
+      self,
+  ) -> None:
+    root, repo_dir, _, head_sha, env = self._make_cli_fixture(
+        CODEMENDER_LOG_LEVEL="critical"
+    )
+    del env["CODEMENDER_GITLAB_TOKEN"]
+
+    def _fail_scan(_timeout: int | None, cache: _GcsUriLocalCache) -> Any:
+      _stage_worker_outputs(cache, fail_receipt=True)
+      return types.SimpleNamespace(succeeded_count=0)
+
+    self._patch_cloudrun_sdk(root, on_result=_fail_scan)
+    with mock.patch.object(
+        workflow,
+        "create_cloudrun_launcher",
+        wraps=workflow.create_cloudrun_launcher,
+    ) as mock_create_launcher:
+      exit_code, stdout, stderr = gitlab_helpers.run_cli(["find"], env)
+
+    self.assertEqual((exit_code, stdout), (1, ""))
+    mock_create_launcher.assert_called_once()
+    self.assertEqual(
+        mock_create_launcher.call_args.kwargs["log_level"], "error"
+    )
+    cache_dir = root / "gcs" / "gitlab" / "4242" / "prs" / "19" / head_sha
+    manifest = json.loads(
+        (cache_dir / "tasks" / "find" / "input" / "manifest.json").read_text(
+            "utf-8"
+        )
+    )
+    self.assertEqual(manifest["log_level"], "error")
+    self.assertRegex(
+        stderr,
+        r"(?m)^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z "
+        r"\[ERROR\] repohost\.gitlab\.gitlab_workflow .*worker failed",
+    )
+    self.assertNotIn("Dispatching Cloud Run Job execution", stderr)
+    _load_log_bundle(
+        self, repo_dir, expected_status="ERROR", expected_task_ids=("find",)
+    )
 
   def test_retry_on_same_mr_and_commit_reuses_cached_repo_bundle(self) -> None:
     root, repo_dir, _, head_sha, env = self._make_cli_fixture()
@@ -1447,7 +1672,17 @@ class TestCmGitLabCliWiring(gitlab_helpers.IsolatedEnvironTestCase):
         (repo_dir / "report.md").read_bytes(), b"# Report Run 2\n"
     )
     self.assertTrue((repo_dir / "findings" / "finding-001.sarif").is_file())
-    self.assertFalse((repo_dir / "cm-logs").exists())
+    _, tasks = _load_log_bundle(
+        self,
+        repo_dir,
+        expected_status="ACTIONABLE",
+        expected_task_ids=("find",),
+    )
+    self.assertEqual(tasks["find"]["receipt"]["status"], "exported")
+    self.assertEqual(
+        (repo_dir / "cm-logs" / "tasks" / "find" / "receipt.json").read_bytes(),
+        (cache_dir / "tasks" / "find" / "output" / "receipt.json").read_bytes(),
+    )
 
   def test_find_cli_cancels_cloudrun_on_worker_timeout(self) -> None:
     root, _, _, _, env = self._make_cli_fixture()
@@ -1819,6 +2054,9 @@ class TestCmGitLabCliWiring(gitlab_helpers.IsolatedEnvironTestCase):
         }
         sarif_key = "tasks/verify-f_e2e/output/f_e2e.sarif"
         cache.put_bytes(sarif_key, json.dumps(sarif_doc).encode("utf-8"))
+        cache.put_bytes(
+            "tasks/verify-f_e2e/output/runner.log", b"cloudrun verify log\n"
+        )
         receipt = launcher_cache.ExecutionReceipt(
             status="SUCCESS",
             exit_code=0,
@@ -1880,6 +2118,21 @@ class TestCmGitLabCliWiring(gitlab_helpers.IsolatedEnvironTestCase):
 
     self.assertTrue(
         (repo_dir / "verified" / "finding-f_e2e.sarif").is_file()
+    )
+    _, tasks = _load_log_bundle(
+        self,
+        repo_dir,
+        expected_mode="verify",
+        expected_status="COMPLETED",
+        expected_task_ids=("verify-f_e2e",),
+    )
+    self.assertEqual(tasks["verify-f_e2e"]["receipt"]["status"], "exported")
+    self.assertEqual(tasks["verify-f_e2e"]["log"]["status"], "exported")
+    self.assertEqual(
+        (
+            repo_dir / "cm-logs" / "tasks" / "verify-f_e2e" / "runner.log"
+        ).read_bytes(),
+        b"cloudrun verify log\n",
     )
     self.assertEqual(len(posted_replies), 1)
     reply_discussion_id, reply_body = posted_replies[0]

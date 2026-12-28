@@ -49,7 +49,7 @@ from repohost.formatting import (
 )
 import requests
 
-logger = logging.getLogger("codemender-github-actions")
+logger = logging.getLogger(__name__)
 
 GITHUB_API_URL = "https://api.github.com"
 

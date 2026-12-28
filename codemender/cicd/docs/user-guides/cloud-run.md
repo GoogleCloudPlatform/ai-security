@@ -162,3 +162,5 @@ two steps:
 - CodeMender telemetry includes an anonymous ID (`cm-runner`) indicating that
   the request came from a CI/CD pipeline. To opt out, see
   [Telemetry](../../README.md#telemetry).
+- For symptom-based triage, log locations, and Cloud Logging and GCS inspection
+  commands, see the [Troubleshooting Guide](troubleshooting.md).
