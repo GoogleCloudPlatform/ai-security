@@ -27,6 +27,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
+import dataclasses
+import io
 import json
 import os
 from pathlib import Path
@@ -37,6 +39,8 @@ from typing import Any
 import unittest
 from unittest import mock
 
+from artifactstore import testing as artifactstore_testing
+from codemender.cm import Finding
 from launcher import base as launcher_base
 from launcher import cache as launcher_cache
 from launcher.cloudrun import client as cloudrun_client
@@ -90,7 +94,25 @@ def _make_json_response(
   response = requests.Response()
   response.status_code = status_code
   response._content = json.dumps(payload).encode("utf-8")
+  response._content_consumed = True
+  response.raw = io.BytesIO(response._content)
   return response
+
+
+def _make_gitlab_note(
+    note_id: int,
+    body: str,
+    *,
+    author_id: int = 701,
+    username: str = "cm-bot",
+) -> dict[str, Any]:
+  """Builds a GitLab MR note dict for fake session tests."""
+  return {
+      "id": note_id,
+      "system": False,
+      "author": {"id": author_id, "username": username},
+      "body": body,
+  }
 
 
 def _stage_worker_outputs(
@@ -227,6 +249,7 @@ def _load_log_bundle(
     test_case: unittest.TestCase,
     repo_dir: Path,
     *,
+    expected_mode: str = "scan",
     expected_status: str,
     expected_task_ids: Sequence[str],
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
@@ -239,7 +262,7 @@ def _load_log_bundle(
   test_case.assertTrue(summary_path.is_file())
   summary = json.loads(summary_path.read_text("utf-8"))
   test_case.assertEqual(summary["schema_version"], 1)
-  test_case.assertEqual(summary["mode"], "scan")
+  test_case.assertEqual(summary["mode"], expected_mode)
   test_case.assertEqual(summary["status"], expected_status)
   test_case.assertFalse(summary["truncated"])
   test_case.assertEqual(
@@ -346,10 +369,12 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
 
   def test_actionable_scan_runs_fixes_and_gates_exit_code(self) -> None:
     root = self._temp_root()
-    for fail_flag, expected_code in (("true", 1), ("false", 0)):
-      with self.subTest(fail_on_findings=fail_flag):
+    cases = ((None, 0), ("false", 0), ("true", 1))
+    for fail_flag, expected_code in cases:
+      label = "unset" if fail_flag is None else fail_flag
+      with self.subTest(fail_on_findings=label):
         repo_dir, base_sha, head_sha, scan_cache = self._make_repo_and_cache(
-            root, f"_{fail_flag}"
+            root, f"_{label}"
         )
         host = _make_host(base_sha=base_sha, head_sha=head_sha)
         launcher = _StubWorkerLauncher(scan_cache, sarif_payload=_FINDING_SARIF)
@@ -358,12 +383,12 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
             if fail_flag == "true"
             else self.assertNoLogs(gitlab_workflow.logger, level="ERROR")
         )
+        env_overrides = {"CODEMENDER_FIX_ENABLED": "true"}
+        if fail_flag is not None:
+          env_overrides["CODEMENDER_FAIL_ON_FINDINGS"] = fail_flag
         with log_context as captured_logs:
           exit_code = gitlab_workflow.run_find(
-              _make_config(
-                  CODEMENDER_FAIL_ON_FINDINGS=fail_flag,
-                  CODEMENDER_FIX_ENABLED="true",
-              ),
+              _make_config(**env_overrides),
               host=host,
               launcher=launcher,
               workspace_dir=repo_dir,
@@ -768,6 +793,612 @@ class TestGitLabFindWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
         alias_repo,
         expected_status="ACTIONABLE",
         expected_task_ids=("find", "fix-finding-001"),
+    )
+
+
+class _VerifyStubLauncher(_StubWorkerLauncher):
+  """Launcher stub supporting `verify()` outcomes and cached SARIF outputs."""
+
+  def __init__(
+      self,
+      cache: launcher_cache.LocalArtifactCache,
+      *,
+      verify_outcomes: Sequence[launcher_base.VerifyOutcome] = (),
+      verify_error: BaseException | None = None,
+      verified_sarifs: Mapping[str, bytes] | None = None,
+  ) -> None:
+    super().__init__(cache=cache)
+    self._verify_outcomes = list(verify_outcomes)
+    self._verify_error = verify_error
+    self._verified_sarifs = dict(verified_sarifs or {})
+    self.verify_calls: list[tuple[tuple[str, ...], int]] = []
+    self.stop_called = False
+
+  def stop(self) -> None:
+    self.stop_called = True
+    super().stop()
+
+  def verify(
+      self,
+      repo_dir: Path | str,
+      finding_ids: Sequence[str] | None = None,
+      shard: tuple[int, int] | None = None,
+      max_workers: int = 4,
+      timeout_seconds: int | None = None,
+  ) -> Iterator[launcher_base.VerifyOutcome]:
+    del repo_dir, shard, timeout_seconds
+    assert self.cache is not None
+    requested_ids = tuple(finding_ids or ())
+    self.verify_calls.append((requested_ids, max_workers))
+    for cache_id, sarif_bytes in self._verified_sarifs.items():
+      task_id = f"verify-{cache_id}"
+      out_key = f"tasks/{task_id}/output/{cache_id}.sarif"
+      self.cache.put_bytes(out_key, sarif_bytes)
+      self.cache.put_receipt(
+          task_id,
+          helpers.make_receipt(
+              status="SUCCESS",
+              exit_code=0,
+              command="verify",
+              task_id=task_id,
+          ),
+      )
+
+    def _stream() -> Iterator[launcher_base.VerifyOutcome]:
+      yield from self._verify_outcomes
+      if self._verify_error is not None:
+        raise self._verify_error
+
+    return _stream()
+
+
+class TestGitLabVerifyWorkflow(gitlab_helpers.IsolatedEnvironTestCase):
+  """Behavioral tests for `gitlab_workflow.run_verify` and reply rendering."""
+
+  def _temp_root(self) -> Path:
+    return Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+  @staticmethod
+  def _thread(
+      finding_id: str,
+      root_comment_id: str,
+  ) -> models.Comment:
+    return models.Comment(
+        comment_id=root_comment_id,
+        finding_id=finding_id,
+        body=f"<!-- codemender-finding:{finding_id} -->\nPatch",
+    )
+
+  def test_build_verify_reply_renderer_hint_and_job_url_handling(
+      self,
+  ) -> None:
+    job_url = "https://gitlab.example.com/group/project/-/jobs/42"
+    # pylint: disable=protected-access
+    renderer = gitlab_workflow._build_verify_reply_renderer(job_url)
+    # pylint: enable=protected-access
+    for status, reason, expects_retry_hint in (
+        (formatting.VerifyReplyStatus.FAILED, "Worker OOM", True),
+        (formatting.VerifyReplyStatus.CANCELLED, None, True),
+        (formatting.VerifyReplyStatus.VERIFIED, None, False),
+        (formatting.VerifyReplyStatus.DISMISSED, None, False),
+        (formatting.VerifyReplyStatus.OPEN, None, False),
+    ):
+      with self.subTest(status=status):
+        rendered_body = renderer("f1", status, reason)
+        self.assertIn(f"\n\n[Pipeline job logs]({job_url})", rendered_body)
+        if expects_retry_hint:
+          self.assertIn(
+              "Reply with `@codemender verify` and re-run the"
+              " codemender-verify job to retry.",
+              rendered_body,
+          )
+        else:
+          self.assertNotIn("re-run the codemender-verify job", rendered_body)
+
+    for bad_url in ("", "   ", "/group/jobs/42", "javascript:alert(1)"):
+      with self.subTest(bad_url=bad_url):
+        # pylint: disable=protected-access
+        clean_renderer = gitlab_workflow._build_verify_reply_renderer(bad_url)
+        # pylint: enable=protected-access
+        body = clean_renderer("f1", formatting.VerifyReplyStatus.VERIFIED)
+        self.assertNotIn("Pipeline job logs", body)
+        self.assertNotIn("\n\n", body)
+        if bad_url.strip():
+          self.assertNotIn(bad_url.strip(), body)
+
+  def test_run_verify_happy_path_and_symlinked_workspace_export(
+      self,
+  ) -> None:
+    root = self._temp_root()
+    workspace_dir = root / "repo"
+    workspace_dir.mkdir()
+    scan_cache = launcher_cache.LocalArtifactCache(root / "cache")
+    host = _make_host()
+    wrapped_host = mock.MagicMock(wraps=host)
+    artifact_store = artifactstore_testing.InMemoryArtifactStore(
+        {
+            "f_verified": helpers.single_finding_sarif("f_verified", "a.py"),
+            "f_dismissed": helpers.single_finding_sarif("f_dismissed", "b.py"),
+        },
+        default_change_id="19",
+    )
+    launcher = _VerifyStubLauncher(
+        scan_cache,
+        verify_outcomes=[
+            helpers.make_verify_outcome("f_verified", "VERIFIED"),
+            helpers.make_verify_outcome(
+                "f_dismissed", "DISMISSED", dismiss_reason="Validated input"
+            ),
+        ],
+        verified_sarifs={
+            "f_verified": b'{"verified": "v"}',
+            "f_dismissed": b'{"verified": "d"}',
+        },
+    )
+    # Seed stale outputs on the shared prefix to ensure verify export stays
+    # scoped to tasks actually dispatched in this invocation.
+    scan_cache.put_bytes(
+        "tasks/verify-f_stale/output/f_stale.sarif", b'{"stale": true}'
+    )
+    scan_cache.put_bytes(
+        "tasks/verify-f_stale/output/runner.log", b"stale verify log\n"
+    )
+    scan_cache.put_bytes(
+        "tasks/verify-f_verified/output/runner.log", b"verified log\n"
+    )
+    workspace_alias = root / "repo-alias"
+    workspace_alias.symlink_to(workspace_dir)
+    job_url = "https://gitlab.example.com/group/project/-/jobs/55"
+    exit_code = gitlab_workflow.run_verify(
+        _make_config(CODEMENDER_MAX_WORKERS="3"),
+        host=wrapped_host,
+        launcher=launcher,
+        artifact_store=artifact_store,
+        threads=[
+            self._thread("f_verified", "101"),
+            self._thread("f_dismissed", "102"),
+        ],
+        workspace_dir=workspace_alias,
+        job_url=job_url,
+    )
+
+    self.assertEqual(exit_code, 0)
+    self.assertEqual(
+        launcher.verify_calls, [(("f_verified", "f_dismissed"), 3)]
+    )
+    wrapped_host.set_security_gate.assert_not_called()
+    self.assertEqual(len(host.replies), 2)
+    for _, reply_body in host.replies:
+      self.assertIn(f"[Pipeline job logs]({job_url})", reply_body)
+    self.assertEqual(
+        sorted(path.name for path in (workspace_dir / "verified").iterdir()),
+        ["finding-f_dismissed.sarif", "finding-f_verified.sarif"],
+    )
+    self.assertEqual(
+        (workspace_dir / "verified" / "finding-f_verified.sarif").read_bytes(),
+        b'{"verified": "v"}',
+    )
+    self.assertEqual(
+        (workspace_dir / "verified" / "finding-f_dismissed.sarif").read_bytes(),
+        b'{"verified": "d"}',
+    )
+    _, tasks = _load_log_bundle(
+        self,
+        workspace_dir,
+        expected_mode="verify",
+        expected_status="COMPLETED",
+        expected_task_ids=("verify-f_dismissed", "verify-f_verified"),
+    )
+    self.assertEqual(tasks["verify-f_verified"]["log"]["status"], "exported")
+    self.assertEqual(
+        (
+            workspace_dir
+            / "cm-logs"
+            / "tasks"
+            / "verify-f_verified"
+            / "runner.log"
+        ).read_bytes(),
+        b"verified log\n",
+    )
+    self.assertFalse(
+        (workspace_dir / "cm-logs" / "tasks" / "verify-f_stale").exists()
+    )
+
+  @staticmethod
+  def _build_retry_session(
+      discussions: list[dict[str, Any]],
+  ) -> mock.MagicMock:
+    next_note_id = 3001
+    fake_session = mock.MagicMock(spec=requests.Session)
+
+    def _route_get(url: str, **kwargs: Any) -> requests.Response:
+      del kwargs
+      if url.endswith("/user"):
+        return _make_json_response({"id": 701, "username": "cm-bot"})
+      if url.endswith("/discussions?per_page=100"):
+        return _make_json_response(discussions)
+      raise AssertionError(f"Unexpected GET {url}")
+
+    def _route_post(url: str, **kwargs: Any) -> requests.Response:
+      nonlocal next_note_id
+      body = kwargs["json"]["body"]
+      note = _make_gitlab_note(next_note_id, body)
+      next_note_id += 1
+      for discussion in discussions:
+        discussion_id = discussion["id"]
+        if f"/discussions/{discussion_id}/notes" in url:
+          discussion["notes"].append(note)
+          return _make_json_response(note, status_code=201)
+      raise AssertionError(f"Unexpected POST {url}")
+
+    fake_session.get.side_effect = _route_get
+    fake_session.post.side_effect = _route_post
+    return fake_session
+
+  @staticmethod
+  def _retry_env() -> dict[str, str]:
+    return {
+        "CI_API_V4_URL": "https://gitlab.example.com/api/v4",
+        "CI_PROJECT_ID": "4242",
+        "CI_PROJECT_PATH": "group/project",
+        "CI_MERGE_REQUEST_PROJECT_ID": "4242",
+        "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "4242",
+        "CI_MERGE_REQUEST_IID": "19",
+        "CI_MERGE_REQUEST_DIFF_BASE_SHA": helpers.VALID_BASE_SHA,
+        "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA": helpers.VALID_HEAD_SHA,
+        "CODEMENDER_GITLAB_TOKEN": gitlab_helpers.SAMPLE_GITLAB_TOKEN,
+    }
+
+  # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
+  def test_failures_exit_one_and_stop_auto_retry(self) -> None:
+    root = self._temp_root()
+    workspace_dir = root / "repo"
+    workspace_dir.mkdir()
+    scan_cache = launcher_cache.LocalArtifactCache(root / "cache")
+    discussions: list[dict[str, Any]] = [
+        {
+            "id": "a" * 40,
+            "notes": [
+                _make_gitlab_note(
+                    1001, "<!-- codemender-finding:f_done -->\nPatch A"
+                ),
+                _make_gitlab_note(
+                    1002, "@codemender verify", author_id=801, username="alice"
+                ),
+            ],
+        },
+        {
+            "id": "b" * 40,
+            "notes": [
+                _make_gitlab_note(
+                    2001, "<!-- codemender-finding:f_retry -->\nPatch B"
+                ),
+                _make_gitlab_note(
+                    2002, "@codemender verify", author_id=801, username="alice"
+                ),
+            ],
+        },
+        {
+            "id": "c" * 40,
+            "notes": [
+                _make_gitlab_note(
+                    2501,
+                    "<!-- codemender-finding:f_missing_path -->\nPatch C",
+                ),
+                _make_gitlab_note(
+                    2502, "@codemender verify", author_id=801, username="alice"
+                ),
+            ],
+        },
+    ]
+    host = gitlab_repo_host.GitLabRepoHost(
+        env=self._retry_env(), session=self._build_retry_session(discussions)
+    )
+    artifact_store = artifactstore_testing.InMemoryArtifactStore(
+        {
+            "f_done": helpers.single_finding_sarif("f_done", "a.py"),
+            "f_retry": helpers.single_finding_sarif("f_retry", "b.py"),
+        },
+        default_change_id="19",
+    )
+
+    threads_first = host.list_verify_threads()
+    launcher_first = _VerifyStubLauncher(
+        scan_cache,
+        verify_outcomes=[
+            helpers.make_verify_outcome("f_done", "DISMISSED"),
+            helpers.make_verify_outcome(
+                "f_retry",
+                "ERROR",
+                receipt_status="FAILURE",
+                error="sandbox timed out",
+            ),
+        ],
+    )
+    with (
+        self.assertLogs("repohost.workflow", level="WARNING"),
+        self.assertLogs(
+            "repohost.gitlab.gitlab_workflow", level="WARNING"
+        ) as workflow_logs,
+    ):
+      exit_code_first = gitlab_workflow.run_verify(
+          _make_config(),
+          host=host,
+          launcher=launcher_first,
+          artifact_store=artifact_store,
+          threads=threads_first,
+          workspace_dir=workspace_dir,
+      )
+    self.assertEqual(exit_code_first, 1)
+    self.assertIn("failed for 2 finding(s)", "\n".join(workflow_logs.output))
+    self.assertEqual(
+        launcher_first.verify_calls, [(("f_done", "f_retry"), 4)]
+    )
+    retry_reply = discussions[1]["notes"][-1]["body"]
+    self.assertIn(
+        "<!-- codemender-verify:failed finding:f_retry -->", retry_reply
+    )
+    self.assertIn("Reply with `@codemender verify`", retry_reply)
+    missing_reply = discussions[2]["notes"][-1]["body"]
+    self.assertIn(
+        "<!-- codemender-verify:failed finding:f_missing_path -->",
+        missing_reply,
+    )
+    self.assertIn("source file path", missing_reply)
+
+    # Re-running with no new @codemender verify skips both failed threads.
+    self.assertEqual(host.list_verify_threads(), [])
+
+  # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
+  def test_fresh_verify_command_retries_failed_thread_to_verified(
+      self,
+  ) -> None:
+    root = self._temp_root()
+    workspace_dir = root / "repo"
+    workspace_dir.mkdir()
+    scan_cache = launcher_cache.LocalArtifactCache(root / "cache")
+    discussions: list[dict[str, Any]] = [
+        {
+            "id": "b" * 40,
+            "notes": [
+                _make_gitlab_note(
+                    2001, "<!-- codemender-finding:f_retry -->\nPatch B"
+                ),
+                _make_gitlab_note(
+                    2002, "@codemender verify", author_id=801, username="alice"
+                ),
+                _make_gitlab_note(
+                    3001,
+                    "<!-- codemender-verify:failed finding:f_retry -->\n"
+                    "Failed earlier",
+                ),
+                _make_gitlab_note(
+                    4001, "@codemender verify", author_id=801, username="alice"
+                ),
+            ],
+        },
+    ]
+    host = gitlab_repo_host.GitLabRepoHost(
+        env=self._retry_env(), session=self._build_retry_session(discussions)
+    )
+    artifact_store = artifactstore_testing.InMemoryArtifactStore(
+        {"f_retry": helpers.single_finding_sarif("f_retry", "b.py")},
+        default_change_id="19",
+    )
+
+    threads = host.list_verify_threads()
+    self.assertEqual([thread.finding_id for thread in threads], ["f_retry"])
+    launcher = _VerifyStubLauncher(
+        scan_cache,
+        verify_outcomes=[helpers.make_verify_outcome("f_retry", "VERIFIED")],
+    )
+    exit_code = gitlab_workflow.run_verify(
+        _make_config(),
+        host=host,
+        launcher=launcher,
+        artifact_store=artifact_store,
+        threads=threads,
+        workspace_dir=workspace_dir,
+    )
+    self.assertEqual(exit_code, 0)
+    self.assertEqual(launcher.verify_calls, [(("f_retry",), 4)])
+    self.assertIn("status:VERIFIED", discussions[0]["notes"][-1]["body"])
+
+  # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
+  def test_hydration_only_failure_exits_one(self) -> None:
+    root = self._temp_root()
+    workspace_dir = root / "repo"
+    workspace_dir.mkdir(parents=True)
+    scan_cache = launcher_cache.LocalArtifactCache(root / "cache")
+    host = _make_host()
+    artifact_store = artifactstore_testing.InMemoryArtifactStore(
+        {}, default_change_id="19"
+    )
+    launcher = _VerifyStubLauncher(scan_cache, verify_outcomes=[])
+    with (
+        self.assertLogs("repohost.workflow", level="WARNING"),
+        self.assertLogs(
+            "repohost.gitlab.gitlab_workflow", level="WARNING"
+        ) as workflow_logs,
+    ):
+      exit_code = gitlab_workflow.run_verify(
+          _make_config(),
+          host=host,
+          launcher=launcher,
+          artifact_store=artifact_store,
+          threads=[self._thread("f_missing", "101")],
+          workspace_dir=workspace_dir,
+      )
+    self.assertEqual(exit_code, 1)
+    self.assertEqual(launcher.verify_calls, [])
+    self.assertIn("failed for 1 finding(s)", "\n".join(workflow_logs.output))
+
+  # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
+  def test_open_verdict_exits_zero(self) -> None:
+    root = self._temp_root()
+    workspace_dir = root / "repo"
+    workspace_dir.mkdir(parents=True)
+    scan_cache = launcher_cache.LocalArtifactCache(root / "cache")
+    host = _make_host()
+    artifact_store = artifactstore_testing.InMemoryArtifactStore(
+        {"f_open": helpers.single_finding_sarif("f_open", "a.py")},
+        default_change_id="19",
+    )
+    launcher = _VerifyStubLauncher(
+        scan_cache,
+        verify_outcomes=[helpers.make_verify_outcome("f_open", "OPEN")],
+    )
+    exit_code = gitlab_workflow.run_verify(
+        _make_config(),
+        host=host,
+        launcher=launcher,
+        artifact_store=artifact_store,
+        threads=[self._thread("f_open", "102")],
+        workspace_dir=workspace_dir,
+    )
+    self.assertEqual(exit_code, 0)
+
+  @dataclasses.dataclass(frozen=True)
+  class _BatchAbortCase:
+    """Bundled fixtures for batch verification abort and failure tests."""
+
+    workspace_dir: Path
+    raw_host: repohost_testing.InMemoryRepoHost
+    host: mock.MagicMock
+    scan_cache: launcher_cache.LocalArtifactCache
+    artifact_store: artifactstore_testing.InMemoryArtifactStore
+    launcher: _VerifyStubLauncher
+
+  def _setup_batch_abort_case(
+      self,
+      name: str,
+      *,
+      verify_error: BaseException | None = None,
+      fail_reply: bool = False,
+  ) -> _BatchAbortCase:
+    case_root = self._temp_root() / name
+    workspace_dir = case_root / "repo"
+    workspace_dir.mkdir(parents=True)
+    scan_cache = launcher_cache.LocalArtifactCache(case_root / "cache")
+    raw_host = _make_host()
+    host = mock.MagicMock(wraps=raw_host)
+    if fail_reply:
+      host.reply_to_comment.side_effect = models.RepoHostError(
+          "503 unavailable"
+      )
+    artifact_store = artifactstore_testing.InMemoryArtifactStore(
+        {
+            "f_1": helpers.single_finding_sarif("f_1", "a.py"),
+            "f_2": helpers.single_finding_sarif("f_2", "b.py"),
+        },
+        default_change_id="19",
+    )
+    outcomes = (
+        [helpers.make_verify_outcome("f_1", "VERIFIED")]
+        if not fail_reply
+        else [
+            helpers.make_verify_outcome("f_1", "VERIFIED"),
+            helpers.make_verify_outcome("f_2", "OPEN"),
+        ]
+    )
+    launcher = _VerifyStubLauncher(
+        scan_cache,
+        verify_outcomes=outcomes,
+        verify_error=verify_error,
+        verified_sarifs={"f_1": b'{"verified": 1}'},
+    )
+    return self._BatchAbortCase(
+        workspace_dir=workspace_dir,
+        raw_host=raw_host,
+        host=host,
+        scan_cache=scan_cache,
+        artifact_store=artifact_store,
+        launcher=launcher,
+    )
+
+  def test_run_verify_fatal_error_notifies_unfinished_and_exits_one(
+      self,
+  ) -> None:
+    case = self._setup_batch_abort_case(
+        "fatal_error", verify_error=RuntimeError("Cloud Run down")
+    )
+    exit_code = gitlab_workflow.run_verify(
+        _make_config(),
+        host=case.host,
+        launcher=case.launcher,
+        artifact_store=case.artifact_store,
+        threads=[self._thread("f_1", "101"), self._thread("f_2", "102")],
+        workspace_dir=case.workspace_dir,
+    )
+    self.assertEqual(exit_code, 1)
+    self.assertTrue(case.launcher.stop_called)
+    self.assertTrue(
+        (case.workspace_dir / "verified" / "finding-f_1.sarif").is_file()
+    )
+    self.assertEqual(
+        [comment_id for comment_id, _ in case.raw_host.replies], ["101", "102"]
+    )
+    _, second_reply_body = case.raw_host.replies[1]
+    self.assertIn(
+        "<!-- codemender-verify:failed finding:f_2 -->",
+        second_reply_body,
+    )
+    self.assertIn("Cloud Run down", second_reply_body)
+
+  def test_run_verify_cancelled_notifies_unfinished_and_exits_one(
+      self,
+  ) -> None:
+    case = self._setup_batch_abort_case(
+        "cancelled", verify_error=KeyboardInterrupt()
+    )
+    with self.assertLogs(
+        "repohost.gitlab.gitlab_workflow", level="ERROR"
+    ) as logged:
+      exit_code = gitlab_workflow.run_verify(
+          _make_config(),
+          host=case.host,
+          launcher=case.launcher,
+          artifact_store=case.artifact_store,
+          threads=[self._thread("f_1", "101"), self._thread("f_2", "102")],
+          workspace_dir=case.workspace_dir,
+      )
+    self.assertEqual(exit_code, 1)
+    self.assertTrue(case.launcher.stop_called)
+    self.assertIn("cancelled before completion", "\n".join(logged.output))
+    self.assertTrue(
+        (case.workspace_dir / "verified" / "finding-f_1.sarif").is_file()
+    )
+    self.assertEqual(
+        [comment_id for comment_id, _ in case.raw_host.replies], ["101", "102"]
+    )
+    _, second_reply_body = case.raw_host.replies[1]
+    self.assertIn(
+        "<!-- codemender-verify:failed finding:f_2 -->",
+        second_reply_body,
+    )
+    self.assertIn("cancelled", second_reply_body)
+
+  def test_run_verify_unposted_reply_logs_error_and_exits_one(self) -> None:
+    case = self._setup_batch_abort_case("unposted_reply", fail_reply=True)
+    with self.assertLogs(
+        "repohost.gitlab.gitlab_workflow", level="ERROR"
+    ) as logged:
+      exit_code = gitlab_workflow.run_verify(
+          _make_config(),
+          host=case.host,
+          launcher=case.launcher,
+          artifact_store=case.artifact_store,
+          threads=[self._thread("f_1", "101"), self._thread("f_2", "102")],
+          workspace_dir=case.workspace_dir,
+      )
+    self.assertEqual(exit_code, 1)
+    self.assertFalse(case.launcher.stop_called)
+    self.assertEqual(case.raw_host.replies, ())
+    self.assertIn(
+        "failed to post 2 verification reply", "\n".join(logged.output)
+    )
+    self.assertTrue(
+        (case.workspace_dir / "verified" / "finding-f_1.sarif").is_file()
     )
 
 
@@ -1222,6 +1853,306 @@ class TestCmGitLabCliWiring(gitlab_helpers.IsolatedEnvironTestCase):
     self.assertEqual(exit_code, 1)
     mock_client_cancel.assert_called_once()
     self.assertIn("interrupted or cancelled. Check", stderr)
+
+  @staticmethod
+  def _verify_e2e_fixtures() -> tuple[str, dict[str, Any]]:
+    initial_summary = formatting.default_render_summary(
+        [
+            Finding(
+                finding_id="f_e2e",
+                file_path="app.py",
+                index=1,
+                rule_id="CWE-78",
+                severity="HIGH",
+                message="Command injection",
+            ),
+            Finding(
+                finding_id="f_unrequested",
+                file_path="db.py",
+                index=2,
+                rule_id="CWE-89",
+                severity="MEDIUM",
+                message="SQL injection",
+            ),
+        ],
+        {
+            "f_e2e": formatting.CELL_PATCH,
+            "f_unrequested": formatting.CELL_PATCH,
+        },
+    )
+    multi_finding_sarif = helpers.make_sarif([
+        {
+            "finding_id": "f_e2e",
+            "fingerprint": "f_e2e",
+            "path": "app.py",
+            "line": 12,
+            "rule_id": "CWE-78",
+            "level": "error",
+            "message": "Artifact-store command injection",
+        },
+        {
+            "finding_id": "f_unrequested",
+            "fingerprint": "f_unrequested",
+            "path": "db.py",
+            "line": 4,
+            "rule_id": "CWE-89",
+            "level": "warning",
+            "message": "Unrequested SQL injection",
+        },
+    ])
+    return initial_summary, multi_finding_sarif
+
+  def test_verify_cli_hydrates_from_artifact_store_end_to_end(self) -> None:
+    initial_summary, multi_finding_sarif = self._verify_e2e_fixtures()
+    self._run_verify_e2e_case(
+        "artifact_store",
+        initial_summary=initial_summary,
+        multi_finding_sarif=multi_finding_sarif,
+    )
+
+  def test_verify_cli_falls_back_to_bot_notes_end_to_end(self) -> None:
+    initial_summary, multi_finding_sarif = self._verify_e2e_fixtures()
+    self._run_verify_e2e_case(
+        "fallback_bot_notes",
+        initial_summary=initial_summary,
+        multi_finding_sarif=multi_finding_sarif,
+    )
+
+  def test_verify_cli_exits_zero_before_cloudrun_when_mr_head_moved(
+      self,
+  ) -> None:
+    _, _, _, head_sha, env = self._make_cli_fixture(CI_PIPELINE_ID="9901")
+    newer_head = "9" * 40
+
+    def _route_get(url: str, **kwargs: Any) -> requests.Response:
+      del kwargs
+      if url.endswith("/merge_requests/19"):
+        return _make_json_response(
+            {"sha": newer_head, "diff_refs": {"head_sha": newer_head}}
+        )
+      raise AssertionError(f"Unexpected GET {url}")
+
+    with (
+        mock.patch.object(requests.Session, "get", side_effect=_route_get),
+        mock.patch.object(runner, "setup_wif_credentials") as mock_wif,
+    ):
+      exit_code, stdout, stderr = gitlab_helpers.run_cli(["verify"], env)
+
+    self.assertEqual((exit_code, stdout), (0, ""))
+    self.assertIn(head_sha, stderr)
+    self.assertIn(newer_head, stderr)
+    self.assertIn("latest pipeline", stderr)
+    mock_wif.assert_not_called()
+
+  def _run_verify_e2e_case(
+      self,
+      hydration_mode: str,
+      *,
+      initial_summary: str,
+      multi_finding_sarif: dict[str, Any],
+  ) -> None:
+    root, repo_dir, _, head_sha, env = self._make_cli_fixture(
+        CI_PIPELINE_ID="9901",
+        CI_JOB_URL=(
+            "https://gitlab.example.com/group/subgroup/project/-/jobs/88"
+        ),
+    )
+    summary_note = _make_gitlab_note(100, initial_summary)
+    discussions = [
+        {"id": "0" * 40, "notes": [summary_note]},
+        {
+            "id": "a" * 40,
+            "notes": [
+                _make_gitlab_note(
+                    200,
+                    "<!-- codemender-finding:f_e2e -->\n"
+                    "**CodeMender fix for finding 1:**"
+                    " 🔴 High · `CWE-78` · `Cmd`",
+                ),
+                _make_gitlab_note(
+                    201,
+                    "@codemender verify",
+                    author_id=801,
+                    username="alice",
+                ),
+            ],
+        },
+        {
+            "id": "b" * 40,
+            "notes": [
+                _make_gitlab_note(
+                    250,
+                    "<!-- codemender-finding:f_unrequested -->\n"
+                    "**CodeMender fix for finding 2:**"
+                    " 🟠 Medium · `CWE-89` · `SQLi`",
+                ),
+            ],
+        },
+    ]
+    posted_replies: list[tuple[str, str]] = []
+    updated_summaries: list[str] = []
+    artifact_request_headers: list[dict[str, Any]] = []
+
+    def _route_get(url: str, **kwargs: Any) -> requests.Response:
+      if url.endswith("/user"):
+        return _make_json_response({"id": 701, "username": "cm-bot"})
+      if url.endswith("/merge_requests/19"):
+        return _make_json_response(
+            {"sha": head_sha, "diff_refs": {"head_sha": head_sha}}
+        )
+      if "/discussions" in url:
+        return _make_json_response(discussions)
+      if "/notes" in url:
+        return _make_json_response([summary_note])
+      if "/pipelines/9901/jobs" in url:
+        if hydration_mode == "artifact_store":
+          return _make_json_response([
+              {"id": 501, "name": "codemender-scan", "status": "success"}
+          ])
+        return _make_json_response({"message": "Not found"}, status_code=404)
+      if url.endswith("/jobs/501/artifacts/report.sarif"):
+        artifact_request_headers.append(dict(kwargs.get("headers") or {}))
+        return _make_json_response(multi_finding_sarif)
+      raise AssertionError(f"Unexpected GET {url}")
+
+    def _route_post(url: str, **kwargs: Any) -> requests.Response:
+      if f"/discussions/{'a' * 40}/notes" in url:
+        body = kwargs["json"]["body"]
+        posted_replies.append(("a" * 40, body))
+        return _make_json_response(
+            {"id": 300, "body": body}, status_code=201
+        )
+      raise AssertionError(f"Unexpected POST {url}")
+
+    def _route_put(url: str, **kwargs: Any) -> requests.Response:
+      if url.endswith("/notes/100"):
+        body = kwargs["json"]["body"]
+        updated_summaries.append(body)
+        return _make_json_response({"id": 100, "body": body})
+      raise AssertionError(f"Unexpected PUT {url}")
+
+    with (
+        mock.patch.object(requests.Session, "get", side_effect=_route_get),
+        mock.patch.object(
+            requests.Session, "post", side_effect=_route_post
+        ),
+        mock.patch.object(requests.Session, "put", side_effect=_route_put),
+    ):
+      observed_staged: dict[str, Any] = {}
+
+      def _complete_verify(
+          _timeout: int | None, cache: _GcsUriLocalCache
+      ) -> Any:
+        staged_doc = json.loads(
+            cache.get_bytes("findings/f_e2e.sarif").decode("utf-8")
+        )
+        observed_staged["doc"] = staged_doc
+        sarif_doc = helpers.single_finding_sarif("f_e2e", "app.py")
+        sarif_doc["runs"][0]["results"][0]["properties"] = {
+            "status": "DISMISSED",
+            "dismiss_reason": "Input is sanitized before shell call.",
+        }
+        sarif_key = "tasks/verify-f_e2e/output/f_e2e.sarif"
+        cache.put_bytes(sarif_key, json.dumps(sarif_doc).encode("utf-8"))
+        cache.put_bytes(
+            "tasks/verify-f_e2e/output/runner.log", b"cloudrun verify log\n"
+        )
+        receipt = launcher_cache.ExecutionReceipt(
+            status="SUCCESS",
+            exit_code=0,
+            command="verify",
+            task_id="verify-f_e2e",
+            started_at="2026-11-18T12:00:00Z",
+            completed_at="2026-11-18T12:00:01Z",
+            duration_seconds=1.0,
+            finding_count=1,
+            artifacts={"sarif": sarif_key},
+        )
+        cache.put_receipt("verify-f_e2e", receipt)
+        return types.SimpleNamespace(succeeded_count=1)
+
+      state = self._patch_cloudrun_sdk(root, on_result=_complete_verify)
+      exit_code, stdout, stderr = gitlab_helpers.run_cli(["verify"], env)
+
+    self.assertEqual((exit_code, stdout), (0, ""))
+    self.assertEqual(
+        gitlab_helpers.run_git(repo_dir, "rev-parse", "HEAD"), head_sha
+    )
+    self.assertTrue(state["observed_adc_exists"])
+    self.assertFalse(Path(state["observed_adc_path"]).exists())
+    expected_prefix = (
+        f"gs://cm-transit-bucket-01/gitlab/4242/prs/19/{head_sha}"
+    )
+    container_override = (
+        state["run_job_request"].overrides.container_overrides[0]
+    )
+    self.assertEqual(
+        list(container_override.args),
+        ["--cache-uri", expected_prefix, "--task-id", "verify-f_e2e"],
+    )
+    override_text = json.dumps({
+        "args": list(container_override.args),
+        "env": [(var.name, var.value) for var in container_override.env],
+    })
+    self.assertNotIn(gitlab_helpers.SAMPLE_GITLAB_TOKEN, override_text)
+    self.assertNotIn(gitlab_helpers.SAMPLE_JOB_TOKEN, override_text)
+    self.assertNotIn(gitlab_helpers.SAMPLE_OIDC_TOKEN, override_text)
+
+    staged_results = observed_staged["doc"]["runs"][0]["results"]
+    self.assertEqual(len(staged_results), 1)
+    self.assertEqual(staged_results[0]["ruleId"], "CWE-78")
+    if hydration_mode == "artifact_store":
+      self.assertEqual(
+          staged_results[0]["message"]["text"],
+          "Artifact-store command injection",
+      )
+      self.assertEqual(len(artifact_request_headers), 1)
+      self.assertEqual(
+          artifact_request_headers[0].get("JOB-TOKEN"),
+          gitlab_helpers.SAMPLE_JOB_TOKEN,
+      )
+      self.assertNotIn("PRIVATE-TOKEN", artifact_request_headers[0])
+      self.assertNotIn("falling back to trusted bot comments", stderr)
+    else:
+      self.assertIn("falling back to trusted bot comments", stderr)
+
+    self.assertTrue(
+        (repo_dir / "verified" / "finding-f_e2e.sarif").is_file()
+    )
+    _, tasks = _load_log_bundle(
+        self,
+        repo_dir,
+        expected_mode="verify",
+        expected_status="COMPLETED",
+        expected_task_ids=("verify-f_e2e",),
+    )
+    self.assertEqual(tasks["verify-f_e2e"]["receipt"]["status"], "exported")
+    self.assertEqual(tasks["verify-f_e2e"]["log"]["status"], "exported")
+    self.assertEqual(
+        (
+            repo_dir / "cm-logs" / "tasks" / "verify-f_e2e" / "runner.log"
+        ).read_bytes(),
+        b"cloudrun verify log\n",
+    )
+    self.assertEqual(len(posted_replies), 1)
+    reply_discussion_id, reply_body = posted_replies[0]
+    self.assertEqual(reply_discussion_id, "a" * 40)
+    self.assertIn("status:DISMISSED", reply_body)
+    self.assertIn("Input is sanitized before shell call.", reply_body)
+    self.assertIn(
+        "[Pipeline job logs](https://gitlab.example.com/group/subgroup/"
+        "project/-/jobs/88)",
+        reply_body,
+    )
+    self.assertEqual(len(updated_summaries), 1)
+    self.assertEqual(
+        helpers.summary_cell(updated_summaries[0], "f_e2e"),
+        formatting.CELL_DISMISSED,
+    )
+    self.assertEqual(
+        helpers.summary_cell(updated_summaries[0], "f_unrequested"),
+        formatting.CELL_PATCH,
+    )
 
 
 if __name__ == "__main__":

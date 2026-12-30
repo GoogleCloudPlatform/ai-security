@@ -30,12 +30,10 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 import contextlib
-import dataclasses
 import logging
 import os
 from pathlib import Path
 import sys
-from typing import Self
 
 # Disable GCE metadata probing before any Google Cloud SDK can be imported.
 os.environ["NO_GCE_CHECK"] = "true"
@@ -49,64 +47,26 @@ from repohost.gitlab import checkout as gitlab_checkout  # noqa: E402
 from repohost.gitlab import gitlab_workflow  # noqa: E402
 from repohost.gitlab import repo_host as gitlab_repo_host  # noqa: E402
 from repohost.gitlab import runner  # noqa: E402
+from repohost.gitlab import store as gitlab_store  # noqa: E402
 
 logger = logging.getLogger("repohost.gitlab")
 
 
-@dataclasses.dataclass(frozen=True)
-class GitLabCliCommand:
-  """Parsed CLI subcommand and options for `cm-gitlab`."""
-
-  subcommand: str
-  findings: str | None = None
-
-  @classmethod
-  def from_cli(cls, args: Sequence[str] | None = None) -> Self:
-    """Parses CLI flags and validates `--findings` when explicitly passed."""
-    parsed = cls._build_parser().parse_args(args)
-    raw_findings: str | None = getattr(parsed, "findings", None)
-    # Leave `findings` as None when `--findings` was omitted so `main()` keeps
-    # whatever `CODEMENDER_VERIFY_FINDING` configured in the environment.
-    findings = (
-        runner.validate_verify_finding(raw_findings, field_name="--findings")
-        if raw_findings is not None
-        else None
-    )
-    return cls(subcommand=str(parsed.subcommand), findings=findings)
-
-  @staticmethod
-  def _build_parser() -> argparse.ArgumentParser:
-    """Constructs the `cm-gitlab` CLI parser (`find` and `verify`)."""
-    parser = argparse.ArgumentParser(
-        prog="cm-gitlab",
-        description="CodeMender GitLab CI Cloud Run orchestrator.",
-    )
-    subparsers = parser.add_subparsers(dest="subcommand", required=True)
-    subparsers.add_parser(
-        "find", help="Scan merge request diff and stage SARIF/fixes."
-    )
-    verify_parser = subparsers.add_parser(
-        "verify", help="Verify findings from the latest merge request scan."
-    )
-    verify_parser.add_argument(
-        "--findings",
-        default=None,
-        metavar="SELECTOR",
-        help="Finding selector ('all' or comma-separated finding IDs).",
-    )
-    return parser
-
-
-def _load_config(
-    cli_command: GitLabCliCommand,
-    env: Mapping[str, str],
-) -> runner.GitLabRunnerConfig:
-  """Loads `GitLabRunnerConfig` from `env` and applies CLI flag overrides."""
-  config = runner.GitLabRunnerConfig.from_env(env)
-  # Explicit `--findings` on the command line overrides the CI variable.
-  if cli_command.findings is not None:
-    config = dataclasses.replace(config, verify_finding=cli_command.findings)
-  return config
+def _parse_subcommand(args: Sequence[str] | None = None) -> str:
+  """Parses the `cm-gitlab` CLI subcommand (`find` or `verify`)."""
+  parser = argparse.ArgumentParser(
+      prog="cm-gitlab",
+      description="CodeMender GitLab CI Cloud Run orchestrator.",
+  )
+  subparsers = parser.add_subparsers(dest="subcommand", required=True)
+  subparsers.add_parser(
+      "find", help="Scan merge request diff and stage SARIF/fixes."
+  )
+  subparsers.add_parser(
+      "verify", help="Verify findings from the latest merge request scan."
+  )
+  parsed = parser.parse_args(args)
+  return str(parsed.subcommand)
 
 
 # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0008
@@ -171,7 +131,7 @@ def _run_find_command(
     config: runner.GitLabRunnerConfig,
     env: Mapping[str, str],
 ) -> int:
-  """Wires real GitLab/Cloud Run collaborators and executes `find`."""
+  """Sets up WIF auth, MR checkout, and Cloud Run clients, then runs `find`."""
   workspace_dir = runner.resolve_workspace_dir(None, env)
 
   # Trap signals and stage WIF credentials outside the checkout so Google Cloud
@@ -196,15 +156,90 @@ def _run_find_command(
     )
 
 
-def _run_verify_command(config: runner.GitLabRunnerConfig) -> int:
-  """Checks verify prerequisites and dispatches `cm-gitlab verify`."""
-  # `verify` reads and replies to MR threads, so fail before any remote work.
-  if not config.gitlab_token:
-    raise runner.GitLabConfigError(
-        "CODEMENDER_GITLAB_TOKEN is required for 'cm-gitlab verify' to read "
-        "'@codemender verify' threads and post results on the merge request."
+# Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
+def _discover_verify_work(
+    config: runner.GitLabRunnerConfig,
+    env: Mapping[str, str],
+) -> (
+    tuple[
+        gitlab_repo_host.GitLabRepoHost,
+        models.ChangeContext,
+        list[models.Comment],
+    ]
+    | None
+):
+  """Finds eligible verify threads after checking fork and live-head status."""
+  host = gitlab_repo_host.GitLabRepoHost(token=config.gitlab_token, env=env)
+  change_context = host.get_change_context()
+  if change_context.is_fork:
+    logger.info(
+        "Skipping verification for merge request !%s: fork merge requests"
+        " are not supported (or project IDs could not be verified).",
+        change_context.change_id,
     )
-  return gitlab_workflow.run_verify(config)
+    return None
+
+  live_head_sha = host.get_live_head_sha()
+  if live_head_sha.lower() != change_context.head_sha.lower():
+    logger.info(
+        "Skipping verification for merge request !%s: pipeline commit %s"
+        " is behind current merge request head %s. Re-run codemender-verify"
+        " from the latest pipeline.",
+        change_context.change_id,
+        change_context.head_sha,
+        live_head_sha,
+    )
+    return None
+
+  eligible_threads = host.list_verify_threads()
+  if not eligible_threads:
+    logger.info(
+        "No eligible verification threads found on merge request !%s.",
+        change_context.change_id,
+    )
+    return None
+
+  return host, change_context, eligible_threads
+
+
+# Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
+def _run_verify_command(
+    config: runner.GitLabRunnerConfig,
+    env: Mapping[str, str],
+) -> int:
+  """Discovers eligible verify threads, stages WIF, and runs verification."""
+  discovered = _discover_verify_work(config, env)
+  if discovered is None:
+    return 0
+  host, change_context, eligible_threads = discovered
+
+  workspace_dir = runner.resolve_workspace_dir(None, env)
+  job_url = env.get("CI_JOB_URL", "").strip()
+
+  with (
+      workflow.stop_on_signal(),
+      runner.setup_wif_credentials(
+          config, workspace_dir=workspace_dir, env=env
+      ),
+  ):
+    gitlab_checkout.prepare_gitlab_mr_checkout(
+        workspace_dir, change_context=change_context
+    )
+    launcher = _open_scan_resources(
+        config, change_context=change_context, env=env
+    )
+    artifact_store = gitlab_store.GitLabArtifactStore(
+        gitlab_token=config.gitlab_token, env=env
+    )
+    return gitlab_workflow.run_verify(
+        config,
+        host=host,
+        launcher=launcher,
+        artifact_store=artifact_store,
+        threads=eligible_threads,
+        workspace_dir=workspace_dir,
+        job_url=job_url,
+    )
 
 
 def main(
@@ -230,15 +265,32 @@ def main(
   ):
     active_env: Mapping[str, str] = os.environ if env is None else env
     try:
-      cli_command = GitLabCliCommand.from_cli(argv)
-      config = _load_config(cli_command, active_env)
+      subcommand = _parse_subcommand(argv)
+
+      # Exit cleanly on fork MRs before validating upstream cloud secrets,
+      # which are intentionally absent in fork pipelines.
+      if (
+          subcommand == "verify"
+          and gitlab_repo_host.is_fork_from_env(active_env) is True
+      ):
+        merge_request_iid = active_env.get("CI_MERGE_REQUEST_IID", "").strip()
+        logger.info(
+            "Skipping verification for merge request !%s: fork merge requests"
+            " are not supported.",
+            merge_request_iid or "unknown",
+        )
+        return 0
+
+      config = runner.GitLabRunnerConfig.from_env(
+          active_env, require_gitlab_token=(subcommand == "verify")
+      )
       log_format.apply_log_level(config.log_level)
-      if cli_command.subcommand == "find":
+      if subcommand == "find":
         return _run_find_command(config, active_env)
-      if cli_command.subcommand == "verify":
-        return _run_verify_command(config)
+      if subcommand == "verify":
+        return _run_verify_command(config, active_env)
       raise runner.GitLabConfigError(
-          f"Unsupported cm-gitlab subcommand: {cli_command.subcommand!r}"
+          f"Unsupported cm-gitlab subcommand: {subcommand!r}"
       )
     except SystemExit as exc:
       # `argparse` raises SystemExit(0) on `--help` and non-zero on bad flags.

@@ -39,6 +39,10 @@ MAX_PAGINATION_PAGES = 100
 def _origin_tuple(url: str) -> tuple[str, str, int]:
   """Extracts normalized (scheme, hostname, effective_port) for a URL."""
   parsed = urllib.parse.urlsplit(url)
+  # Reject backslash or userinfo authorities because urllib3/requests
+  # normalizes `\` as a path separator, creating a parser differential.
+  if "\\" in parsed.netloc or "@" in parsed.netloc:
+    return ("", "", -1)
   scheme = (parsed.scheme or "").lower()
   hostname = (parsed.hostname or "").lower()
   try:
@@ -48,6 +52,14 @@ def _origin_tuple(url: str) -> tuple[str, str, int]:
   if port is None:
     port = 443 if scheme == "https" else (80 if scheme == "http" else -1)
   return (scheme, hostname, port)
+
+
+def same_origin(first_url: str, second_url: str) -> bool:
+  """Returns True when both are HTTP(S) URLs sharing scheme, host, and port."""
+  first_scheme, first_host, first_port = _origin_tuple(first_url)
+  if first_scheme not in ("http", "https") or not first_host or first_port <= 0:
+    return False
+  return (first_scheme, first_host, first_port) == _origin_tuple(second_url)
 
 
 def _extract_next_url(response: requests.Response) -> str | None:
@@ -106,22 +118,26 @@ def check_response(
   safe_context = scrub(context, tokens)
   if is_rate_limit(response):
     raise RepoHostRateLimitError(
-        f"{host_name} API rate limit exceeded for {safe_context}: {safe_text}"
+        f"{host_name} API rate limit exceeded for {safe_context}: {safe_text}",
+        status_code=response.status_code,
     )
   if response.status_code in (401, 403):
     raise RepoHostAuthError(
         f"{host_name} API authentication failed ({response.status_code}) for "
-        f"{safe_context}: {safe_text}"
+        f"{safe_context}: {safe_text}",
+        status_code=response.status_code,
     )
   if response.status_code >= 400:
     raise RepoHostError(
         f"{host_name} API error {response.status_code} for {safe_context}: "
-        f"{safe_text}"
+        f"{safe_text}",
+        status_code=response.status_code,
     )
   if 300 <= response.status_code < 400:
     raise RepoHostError(
         f"{host_name} API unexpected redirect ({response.status_code}) for "
-        f"{safe_context}: {safe_text}"
+        f"{safe_context}: {safe_text}",
+        status_code=response.status_code,
     )
 
 
@@ -180,13 +196,20 @@ def get_pages(
     tokens: Sequence[str] = (),
     host_name: str,
     max_pages: int = MAX_PAGINATION_PAGES,
+    verify: str | bool | None = None,
 ) -> list[dict[str, Any]]:
   """Fetches all pages of a paginated GET endpoint with same-origin checks."""
   results: list[dict[str, Any]] = []
   current_url: str | None = url
-  expected_origin = _origin_tuple(api_url)
   http_session = session if session is not None else requests
   pages_fetched = 0
+  request_kwargs: dict[str, Any] = {
+      "headers": headers,
+      "timeout": 15,
+      "allow_redirects": False,
+  }
+  if verify is not None:
+    request_kwargs["verify"] = verify
 
   while current_url:
     if pages_fetched >= max_pages:
@@ -194,18 +217,13 @@ def get_pages(
           f"{host_name} API pagination exceeded maximum page limit "
           f"({max_pages}) for {scrub(context, tokens)}"
       )
-    if _origin_tuple(current_url) != expected_origin:
+    if not same_origin(api_url, current_url):
       raise RepoHostError(
           "Refusing to follow cross-origin pagination URL for "
           f"{scrub(context, tokens)}: {scrub(current_url, tokens)}"
       )
     try:
-      response = http_session.get(
-          current_url,
-          headers=headers,
-          timeout=15,
-          allow_redirects=False,
-      )
+      response = http_session.get(current_url, **request_kwargs)
     except requests.RequestException as error:
       raise RepoHostError(
           f"{host_name} API request failed for {scrub(context, tokens)}: "

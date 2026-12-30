@@ -432,6 +432,12 @@ class TestEndToEndSimulation(unittest.TestCase):
                           "partialFingerprints": {
                               "primaryLocationLineHash": _FP_SAMPLE
                           },
+                          "locations": [{
+                              "physicalLocation": {
+                                  "artifactLocation": {"uri": "app.py"},
+                                  "region": {"startLine": 12},
+                              }
+                          }],
                       }],
                   }],
               }

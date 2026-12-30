@@ -34,6 +34,7 @@ from repohost.rest import (
     get_pages,
     parse_json,
     parse_utc_timestamp,
+    same_origin,
 )
 
 
@@ -129,6 +130,7 @@ class TestRepoHostRest(unittest.TestCase):
           max_pages=2,
       )
     self.assertEqual(self.mock_session.get.call_count, 2)
+    self.assertIsNone(error_context.exception.status_code)
     self.assertIn("limit", str(error_context.exception).lower())
     self.assertNotIn("glpat-secret-token-123", str(error_context.exception))
 
@@ -141,6 +143,14 @@ class TestRepoHostRest(unittest.TestCase):
         "http://gitlab.example.com/api/v4/projects/12345/notes?page=2",
         "https://gitlab.example.com:8443/api/v4/projects/12345/notes?page=2",
         "https://gitlab.example.com:badport/api/v4/projects/12345/notes?page=2",
+        (
+            "https://evil.com\\@gitlab.example.com"
+            "/api/v4/projects/12345/notes?page=2"
+        ),
+        (
+            "https://user:pass@gitlab.example.com"
+            "/api/v4/projects/12345/notes?page=2"
+        ),
         "/api/v4/projects/12345/notes?page=2",
     ]
     for bad_url in cross_origin_urls:
@@ -161,6 +171,7 @@ class TestRepoHostRest(unittest.TestCase):
               host_name="GitLab",
           )
         error_message = str(error_context.exception)
+        self.assertIsNone(error_context.exception.status_code)
         self.assertIn("origin", error_message.lower())
         self.assertNotIn("glpat-secret-token-123", error_message)
         self.assertEqual(self.mock_session.get.call_count, 1)
@@ -264,6 +275,7 @@ class TestRepoHostRest(unittest.TestCase):
               host_name="GitLab",
           )
         self.assertIs(type(error_context.exception), expected_exception_type)
+        self.assertEqual(error_context.exception.status_code, response.status_code)
         error_message = str(error_context.exception)
         self.assertNotIn("glpat-secret-token-123", error_message)
         self.assertNotIn("ci-job-token-secret-999", error_message)
@@ -286,6 +298,7 @@ class TestRepoHostRest(unittest.TestCase):
           host_name="GitLab",
       )
     self.assertIs(error_context.exception.__cause__, connection_error)
+    self.assertIsNone(error_context.exception.status_code)
     error_message = str(error_context.exception)
     self.assertNotIn("glpat-secret-token-123", error_message)
     self.assertNotIn("ci-job-token-secret-999", error_message)
@@ -343,6 +356,66 @@ class TestRepoHostRest(unittest.TestCase):
     for invalid in (None, "", "   ", "not-a-timestamp", 12345, ["2026-01-01"]):
       with self.subTest(invalid=invalid):
         self.assertIsNone(parse_utc_timestamp(invalid))
+
+  def test_get_pages_propagates_http_status_code(self):
+    for status_code, expected_error in (
+        (403, RepoHostAuthError),
+        (404, RepoHostError),
+    ):
+      with self.subTest(status_code=status_code):
+        session = MagicMock()
+        session.get.return_value = _mock_response(
+            status_code=status_code, text="Failure"
+        )
+        with self.assertRaises(expected_error) as error_context:
+          get_pages(
+              session,
+              "https://gitlab.example.com/api/v4/projects/1/jobs",
+              "jobs",
+              api_url="https://gitlab.example.com/api/v4",
+              headers={},
+              host_name="GitLab",
+          )
+        self.assertIs(type(error_context.exception), expected_error)
+        self.assertEqual(error_context.exception.status_code, status_code)
+
+  def test_same_origin_matches_normalized_http_urls_and_fails_closed(self):
+    self.assertTrue(
+        same_origin(
+            "https://gitlab.example.com/api/v4",
+            "HTTPS://GitLab.Example.COM:443/other/path?x=1",
+        )
+    )
+    self.assertTrue(
+        same_origin(
+            "http://gitlab.example.com:80/a",
+            "http://gitlab.example.com/b",
+        )
+    )
+    for first_url, second_url in (
+        ("", ""),
+        ("/a", "/b"),
+        ("file:///a", "file:///b"),
+        ("https:///a", "https:///b"),
+        ("https://host:99999/a", "https://host:88888/b"),
+        ("https://gitlab.example.com/a", "http://gitlab.example.com/a"),
+        ("https://gitlab.example.com/a", "https://gitlab.example.com:8443/a"),
+        ("https://gitlab.example.com/a", "https://other.example.com/a"),
+        (
+            "https://gitlab.example.com/a",
+            "https://evil.com\\@gitlab.example.com/steal",
+        ),
+        (
+            "https://gitlab.example.com/a",
+            "https://user:pass@gitlab.example.com/a",
+        ),
+        (
+            "https://evil.com\\@gitlab.example.com/a",
+            "https://evil.com\\@gitlab.example.com/b",
+        ),
+    ):
+      with self.subTest(first_url=first_url, second_url=second_url):
+        self.assertFalse(same_origin(first_url, second_url))
 
 
 if __name__ == "__main__":

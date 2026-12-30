@@ -42,18 +42,15 @@ from launcher import validators
 from launcher.cache.errors import InvalidCacheKeyError
 from launcher.cache.gcs import parse_gcs_uri
 
-from repohost import formatting
 from repohost.models import RepoHostError
 
 logger = logging.getLogger(__name__)
 
 # --- Defaults and validation patterns ---
 DEFAULT_LOG_LEVEL = log_format.DEFAULT_LOG_LEVEL
-DEFAULT_FAIL_ON_FINDINGS = True
+DEFAULT_FAIL_ON_FINDINGS = False
 DEFAULT_FIX_ENABLED = True
 DEFAULT_MAX_WORKERS = 4
-# Empty string means "scan merge-request @codemender verify replies" by default.
-DEFAULT_VERIFY_FINDING = ""
 
 # Env vars set while WIF credentials are active and restored afterward.
 _WIF_MANAGED_ENV_VARS = (
@@ -171,6 +168,12 @@ def _validate_secret_token(
             "in your GitLab CI job YAML so GitLab mints an OIDC token for "
             "Google Cloud sign-in"
         )
+      elif name == "CODEMENDER_GITLAB_TOKEN":
+        errors.append(
+            "CODEMENDER_GITLAB_TOKEN is unset; configure a Reporter-role "
+            "GitLab access token with 'api' scope as a Masked, Unprotected "
+            "CI/CD variable named CODEMENDER_GITLAB_TOKEN"
+        )
       else:
         errors.append(f"{name} is required")
     return ""
@@ -178,32 +181,6 @@ def _validate_secret_token(
     errors.append(f"{name} must not contain whitespace or NUL bytes")
     return ""
   return raw
-
-
-def validate_verify_finding(
-    raw: str, *, field_name: str = "CODEMENDER_VERIFY_FINDING"
-) -> str:
-  """Validates `'all'` or comma-separated `SAFE_FINDING_ID_RE` selectors."""
-  if validators.non_empty_str_error(raw) is not None:
-    raise GitLabConfigError(
-        f"{field_name} must be 'all' or comma-separated finding IDs (such as "
-        "'finding-001')"
-    )
-  stripped = raw.strip()
-  if stripped == "all":
-    return "all"
-  tokens = [part.strip() for part in stripped.split(",")]
-  if any(not tok for tok in tokens) or "all" in tokens:
-    raise GitLabConfigError(
-        f"{field_name} must be either 'all' or comma-separated finding IDs "
-        "(such as 'finding-001'), with no empty entries"
-    )
-  if any(not formatting.SAFE_FINDING_ID_RE.match(tok) for tok in tokens):
-    raise GitLabConfigError(
-        f"{field_name} contains an invalid finding ID (expected 'all' or IDs "
-        "such as 'finding-001')"
-    )
-  return ",".join(tokens)
 
 
 def _parse_bool_var(
@@ -222,7 +199,7 @@ def _parse_bool_var(
 
 def _parse_optional_vars(
     env: Mapping[str, str], errors: list[str]
-) -> tuple[str, bool, bool, int, str]:
+) -> tuple[str, bool, bool, int]:
   """Parses optional `CODEMENDER_*` settings, filling in defaults when unset."""
   try:
     parsed_level = log_format.parse_log_level(
@@ -248,19 +225,7 @@ def _parse_optional_vars(
   if not w_ok:
     errors.append("CODEMENDER_MAX_WORKERS must be an integer >= 1")
 
-  raw_finding = env.get("CODEMENDER_VERIFY_FINDING", DEFAULT_VERIFY_FINDING)
-  if "\x00" in raw_finding:
-    errors.append("CODEMENDER_VERIFY_FINDING must not contain NUL bytes")
-    finding = DEFAULT_VERIFY_FINDING
-  elif not raw_finding.strip():
-    finding = ""
-  else:
-    try:
-      finding = validate_verify_finding(raw_finding)
-    except GitLabConfigError as exc:
-      errors.append(str(exc))
-      finding = DEFAULT_VERIFY_FINDING
-  return log_level, fail_on_findings, fix_enabled, max_workers, finding
+  return log_level, fail_on_findings, fix_enabled, max_workers
 
 
 @dataclasses.dataclass(frozen=True)
@@ -280,10 +245,14 @@ class GitLabRunnerConfig:
   fail_on_findings: bool = DEFAULT_FAIL_ON_FINDINGS
   fix_enabled: bool = DEFAULT_FIX_ENABLED
   max_workers: int = DEFAULT_MAX_WORKERS
-  verify_finding: str = DEFAULT_VERIFY_FINDING
 
   @classmethod
-  def from_env(cls, env: Mapping[str, str] | None = None) -> Self:
+  def from_env(
+      cls,
+      env: Mapping[str, str] | None = None,
+      *,
+      require_gitlab_token: bool = False,
+  ) -> Self:
     """Loads and validates `GitLabRunnerConfig` in a single read-only pass."""
     source = os.environ if env is None else env
     # Gather every config problem into `errors` so CI reports them all at once.
@@ -309,10 +278,10 @@ class GitLabRunnerConfig:
     gitlab_token = _validate_secret_token(
         source.get("CODEMENDER_GITLAB_TOKEN", ""),
         "CODEMENDER_GITLAB_TOKEN",
-        False,
+        require_gitlab_token,
         errors,
     )
-    log_level, fail_on_findings, fix_enabled, max_workers, verify_finding = (
+    log_level, fail_on_findings, fix_enabled, max_workers = (
         _parse_optional_vars(source, errors)
     )
     if errors:
@@ -331,7 +300,6 @@ class GitLabRunnerConfig:
         fail_on_findings=fail_on_findings,
         fix_enabled=fix_enabled,
         max_workers=max_workers,
-        verify_finding=verify_finding,
     )
 
   @staticmethod

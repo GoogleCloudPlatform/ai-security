@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
 import logging
@@ -32,8 +33,14 @@ from pathlib import Path
 from unittest import mock
 
 from codemender import log_format
+from launcher import base as launcher_base
+from launcher import cache as launcher_cache
+from repohost import models
 from repohost.gitlab import __main__ as gitlab_main
+from repohost.gitlab import checkout as gitlab_checkout
+from repohost.gitlab import repo_host as gitlab_repo_host
 from repohost.gitlab import runner
+from repohost.gitlab import store as gitlab_store
 from repohost.gitlab import test_gitlab_helpers as gitlab_helpers
 
 _SAMPLE_OIDC_TOKEN = gitlab_helpers.SAMPLE_OIDC_TOKEN
@@ -143,15 +150,9 @@ class TestGitLabRunnerConfigValidation(_IsolatedEnvironTestCase):
     cfg = runner.GitLabRunnerConfig.from_env(base)
     self.assertEqual(cfg.gitlab_token, "")
     self.assertEqual(cfg.log_level, "info")
-    self.assertTrue(cfg.fail_on_findings)
+    self.assertFalse(cfg.fail_on_findings)
     self.assertTrue(cfg.fix_enabled)
     self.assertEqual(cfg.max_workers, 4)
-    self.assertEqual(cfg.verify_finding, "")
-
-    empty_finding = runner.GitLabRunnerConfig.from_env(
-        _valid_env(CODEMENDER_VERIFY_FINDING="   ")
-    )
-    self.assertEqual(empty_finding.verify_finding, "")
 
     for blank in ("", "   "):
       with self.subTest(blank_log_level=blank):
@@ -167,27 +168,20 @@ class TestGitLabRunnerConfigValidation(_IsolatedEnvironTestCase):
         )
         self.assertEqual(crit_level.log_level, "error")
 
-    all_findings = runner.GitLabRunnerConfig.from_env(
-        _valid_env(CODEMENDER_VERIFY_FINDING="all")
-    )
-    self.assertEqual(all_findings.verify_finding, "all")
-
     custom = runner.GitLabRunnerConfig.from_env(
         _valid_env(
             CODEMENDER_LOG_LEVEL="WARNING",
-            CODEMENDER_FAIL_ON_FINDINGS="false",
+            CODEMENDER_FAIL_ON_FINDINGS="true",
             CODEMENDER_FIX_ENABLED="0",
             CODEMENDER_MAX_WORKERS="8",
-            CODEMENDER_VERIFY_FINDING="finding-001,rule.id:2",
         )
     )
     self.assertEqual(custom.log_level, "warning")
-    self.assertFalse(custom.fail_on_findings)
+    self.assertTrue(custom.fail_on_findings)
     self.assertFalse(custom.fix_enabled)
     self.assertEqual(custom.max_workers, 8)
-    self.assertEqual(custom.verify_finding, "finding-001,rule.id:2")
 
-  def test_invalid_optional_variables_and_cli_findings_exit_one(self) -> None:
+  def test_invalid_optional_variables_exit_one(self) -> None:
     env_cases = (
         ("CODEMENDER_GITLAB_TOKEN", "bad token"),
         ("CODEMENDER_LOG_LEVEL", "trace"),
@@ -197,25 +191,12 @@ class TestGitLabRunnerConfigValidation(_IsolatedEnvironTestCase):
         ("CODEMENDER_MAX_WORKERS", "0"),
         ("CODEMENDER_MAX_WORKERS", "-3"),
         ("CODEMENDER_MAX_WORKERS", "four"),
-        ("CODEMENDER_VERIFY_FINDING", "bad\x00id"),
-        ("CODEMENDER_VERIFY_FINDING", "finding-001,"),
-        ("CODEMENDER_VERIFY_FINDING", "../escape"),
-        ("CODEMENDER_VERIFY_FINDING", "bad--id"),
-        ("CODEMENDER_VERIFY_FINDING", "all,finding-001"),
     )
     for key, bad_value in env_cases:
       with self.subTest(key=key, bad_value=bad_value):
         code, _, stderr = _run_cli(["find"], _valid_env(**{key: bad_value}))
         self.assertEqual(code, 1)
         self.assertIn(key, stderr)
-
-    for bad_cli in ("", "../escape", "finding-001,,finding-002"):
-      with self.subTest(cli_findings=bad_cli):
-        code, _, stderr = _run_cli(
-            ["verify", "--findings", bad_cli], _valid_env()
-        )
-        self.assertEqual(code, 1)
-        self.assertIn("--findings", stderr)
 
 
 class TestSecretReprAndDispatch(_IsolatedEnvironTestCase):
@@ -242,9 +223,9 @@ class TestSecretReprAndDispatch(_IsolatedEnvironTestCase):
   # Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0004
   def test_unsupported_subcommand_defaults_to_error(self) -> None:
     with mock.patch.object(
-        gitlab_main.GitLabCliCommand,
-        "from_cli",
-        return_value=gitlab_main.GitLabCliCommand(subcommand="unknown"),
+        gitlab_main,
+        "_parse_subcommand",
+        return_value="unknown",
     ):
       code, stdout, stderr = _run_cli(["unknown"], _valid_env())
     self.assertEqual(code, 1)
@@ -452,61 +433,51 @@ class TestCmGitLabCliEntrypoint(_IsolatedEnvironTestCase):
     self.assertEqual(os.environ.get("NO_GCE_CHECK"), "true")
 
   def test_cli_command_parsing_and_unknown_flags_exit_one(self) -> None:
-    find_cmd = gitlab_main.GitLabCliCommand.from_cli(["find"])
-    self.assertEqual(find_cmd.subcommand, "find")
-    self.assertIsNone(find_cmd.findings)
+    for subcommand in ("find", "verify"):
+      with self.subTest(help_subcommand=subcommand):
+        code, stdout, stderr = _run_cli([subcommand, "--help"], {})
+        self.assertEqual((code, stdout), (0, ""))
+        self.assertIn(subcommand, stderr)
 
-    verify_cmd = gitlab_main.GitLabCliCommand.from_cli(
-        ["verify", "--findings", " finding-001 , rule.id:1 "]
-    )
-    self.assertEqual(verify_cmd.subcommand, "verify")
-    self.assertEqual(verify_cmd.findings, "finding-001,rule.id:1")
-
-    for bad_argv in (["unknown-cmd"], ["find", "--extra"]):
+    for bad_argv in (
+        ["unknown-cmd"],
+        ["find", "--extra"],
+        ["verify", "--findings", "all"],
+    ):
       with self.subTest(argv=bad_argv):
         code, stdout, _ = _run_cli(bad_argv, _valid_env())
         self.assertEqual(code, 1)
         self.assertEqual(stdout, "")
 
-  def test_verify_subcommand_checks_gitlab_token_and_reports_unavailable(
-      self,
-  ) -> None:
-    code, stdout, stderr = _run_cli(
-        ["verify", "--findings", "finding-001"], _valid_env()
-    )
-    self.assertEqual(code, 1)
-    self.assertEqual(stdout, "")
-    self.assertIn("not available in this release", stderr)
-
-    no_gl = _valid_env()
-    del no_gl["CODEMENDER_GITLAB_TOKEN"]
-    code, stdout, stderr = _run_cli(["verify"], no_gl)
-    self.assertEqual(code, 1)
-    self.assertEqual(stdout, "")
-    self.assertIn("CODEMENDER_GITLAB_TOKEN", stderr)
-
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
   def test_error_messages_stay_visible_and_actionable(self) -> None:
-    _, _, multi_err = _run_cli(["find"], {})
-    self.assertIn("\n  - ", multi_err)
-    self.assertIn("id_tokens", multi_err)
+    _, _, multi_error = _run_cli(["find"], {})
+    self.assertIn("\n  - ", multi_error)
+    self.assertIn("id_tokens", multi_error)
     self.assertRegex(
-        multi_err,
+        multi_error,
         r"(?m)^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z "
         r"\[ERROR\] repohost\.gitlab cm-gitlab configuration error:",
     )
 
-    crit_no_gl = _valid_env(CODEMENDER_LOG_LEVEL="critical")
+    critical_env = _valid_env(CODEMENDER_LOG_LEVEL="critical")
     self.assertEqual(
-        runner.GitLabRunnerConfig.from_env(crit_no_gl).log_level, "error"
+        runner.GitLabRunnerConfig.from_env(critical_env).log_level, "error"
     )
-    del crit_no_gl["CODEMENDER_GITLAB_TOKEN"]
-    code, _, crit_err = _run_cli(["verify"], crit_no_gl)
+    with (
+        mock.patch.object(runner, "setup_wif_credentials"),
+        mock.patch.object(
+            gitlab_main,
+            "_prepare_host_and_checkout",
+            side_effect=models.RepoHostError("post-config MR lookup failed"),
+        ),
+    ):
+      code, _, critical_stderr = _run_cli(["find"], critical_env)
     self.assertEqual(code, 1)
     self.assertRegex(
-        crit_err,
+        critical_stderr,
         r"(?m)^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z "
-        r"\[ERROR\] repohost\.gitlab .*CODEMENDER_GITLAB_TOKEN",
+        r"\[ERROR\] repohost\.gitlab cm-gitlab: post-config MR lookup failed$",
     )
 
   # Governing: docs/openspec/specs/tech/components/repohost/spec.md#req-0013
@@ -573,6 +544,271 @@ class TestCmGitLabCliEntrypoint(_IsolatedEnvironTestCase):
             r"\[INFO\] thirdparty\.noise thirdparty info visible$",
         )
         self.assertEqual(log_format.snapshot_log_levels(), sentinel_snapshot)
+
+
+# Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0005
+# Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0006
+# Governing: docs/openspec/specs/tech/components/gitlab/spec.md#req-0009
+class TestCmGitLabVerifyCommand(_IsolatedEnvironTestCase):
+  """Behavioral tests for `cm-gitlab verify` two-phase gating and setup."""
+
+  @staticmethod
+  def _eligible_thread(finding_id: str = "finding-001") -> models.Comment:
+    return models.Comment(
+        comment_id="1001",
+        finding_id=finding_id,
+        body=f"<!-- codemender-finding:{finding_id} -->\nPatch",
+    )
+
+  @staticmethod
+  def _fake_host(
+      *,
+      is_fork: bool = False,
+      live_head_sha: str | None = None,
+      threads: list[models.Comment] | None = None,
+  ) -> mock.MagicMock:
+    head_sha = "1" * 40
+    host = mock.MagicMock(spec=gitlab_repo_host.GitLabRepoHost)
+    host.get_change_context.return_value = models.ChangeContext(
+        repo_id="group/project",
+        change_id="19",
+        base_sha="0" * 40,
+        head_sha=head_sha,
+        base_ref="main",
+        head_ref="feat/demo",
+        is_fork=is_fork,
+    )
+    host.get_live_head_sha.return_value = live_head_sha or head_sha
+    host.list_verify_threads.return_value = (
+        [] if threads is None else list(threads)
+    )
+    return host
+
+  def test_verify_fork_env_exits_zero_before_secret_validation(self) -> None:
+    fork_env_without_secrets = {
+        "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "200",
+        "CI_MERGE_REQUEST_PROJECT_ID": "100",
+        "CI_PROJECT_ID": "200",
+        "CI_MERGE_REQUEST_IID": "19",
+    }
+    with (
+        mock.patch.object(
+            gitlab_repo_host, "GitLabRepoHost"
+        ) as mock_host_class,
+        mock.patch.object(runner, "setup_wif_credentials") as mock_wif,
+    ):
+      code, stdout, stderr = _run_cli(["verify"], fork_env_without_secrets)
+
+    self.assertEqual((code, stdout), (0, ""))
+    self.assertIn("fork merge requests are not supported", stderr)
+    mock_host_class.assert_not_called()
+    mock_wif.assert_not_called()
+
+  def test_verify_reports_missing_gitlab_token_with_other_config_errors(
+      self,
+  ) -> None:
+    env = _valid_env()
+    del env["CODEMENDER_GITLAB_TOKEN"]
+    del env["GCP_PROJECT_ID"]
+    with (
+        mock.patch.object(
+            gitlab_repo_host, "GitLabRepoHost"
+        ) as mock_host_class,
+        mock.patch.object(runner, "setup_wif_credentials") as mock_wif,
+    ):
+      code, stdout, stderr = _run_cli(["verify"], env)
+
+    self.assertEqual((code, stdout), (1, ""))
+    self.assertIn("GCP_PROJECT_ID", stderr)
+    self.assertIn("CODEMENDER_GITLAB_TOKEN", stderr)
+    self.assertIn("Reporter", stderr)
+    self.assertIn("api", stderr)
+    self.assertIn("Masked", stderr)
+    mock_host_class.assert_not_called()
+    mock_wif.assert_not_called()
+
+  def test_verify_phase1_gating_exits_before_wif(self) -> None:
+    fork_host = self._fake_host(
+        is_fork=True, threads=[self._eligible_thread()]
+    )
+    stale_host = self._fake_host(
+        live_head_sha="9" * 40, threads=[self._eligible_thread()]
+    )
+    empty_host = self._fake_host(threads=[])
+    error_host = self._fake_host()
+    error_host.list_verify_threads.side_effect = models.RepoHostAuthError(
+        "401 unauthorized"
+    )
+    phase1_cases: tuple[tuple[str, mock.MagicMock, int, str], ...] = (
+        ("fork", fork_host, 0, "fork merge requests are not supported"),
+        ("stale_head", stale_host, 0, "latest pipeline"),
+        ("zero_threads", empty_host, 0, "No eligible verification threads found"),
+        ("phase1_auth_error", error_host, 1, "401 unauthorized"),
+    )
+    for label, host, expected_code, expected_message in phase1_cases:
+      with (
+          self.subTest(phase1_case=label),
+          mock.patch.object(
+              gitlab_repo_host, "GitLabRepoHost", return_value=host
+          ),
+          mock.patch.object(runner, "setup_wif_credentials") as mock_wif,
+          mock.patch.object(
+              gitlab_main, "_open_scan_resources"
+          ) as mock_resources,
+      ):
+        code, stdout, stderr = _run_cli(["verify"], _valid_env())
+
+        self.assertEqual((code, stdout), (expected_code, ""))
+        self.assertIn(expected_message, stderr)
+        mock_wif.assert_not_called()
+        mock_resources.assert_not_called()
+        if label == "fork":
+          host.get_live_head_sha.assert_not_called()
+        if label in ("fork", "stale_head"):
+          host.list_verify_threads.assert_not_called()
+
+  @staticmethod
+  def _make_wif_capturer(observed_adc: list[Path]):
+    real_setup_wif = runner.setup_wif_credentials
+
+    @contextlib.contextmanager
+    def _capture_wif(*args, **kwargs):
+      with real_setup_wif(*args, **kwargs) as adc_path:
+        observed_adc.append(adc_path)
+        yield adc_path
+
+    return _capture_wif
+
+  def test_verify_wif_setup_failure_exits_one_without_replies(self) -> None:
+    with tempfile.TemporaryDirectory() as temp_dir:
+      env = _valid_env(CI_PROJECT_DIR=temp_dir)
+      host = self._fake_host(threads=[self._eligible_thread("finding-001")])
+      with (
+          mock.patch.object(
+              gitlab_repo_host, "GitLabRepoHost", return_value=host
+          ),
+          mock.patch.object(
+              runner,
+              "setup_wif_credentials",
+              side_effect=runner.GitLabConfigError("bad wif"),
+          ),
+      ):
+        code, _, stderr = _run_cli(["verify"], env)
+
+    self.assertEqual(code, 1)
+    self.assertIn("bad wif", stderr)
+    host.reply_to_comment.assert_not_called()
+
+  def test_verify_post_wif_setup_failures_clean_wif_without_replies(
+      self,
+  ) -> None:
+    job_url = "https://gitlab.example.com/group/project/-/jobs/77"
+    setup_cases: tuple[
+        tuple[str, object, str, BaseException, str], ...
+    ] = (
+        (
+            "checkout_error",
+            gitlab_checkout,
+            "prepare_gitlab_mr_checkout",
+            models.RepoHostError("bad checkout"),
+            "bad checkout",
+        ),
+        (
+            "cache_error",
+            gitlab_main,
+            "_open_scan_resources",
+            launcher_cache.ArtifactCacheError("bucket denied"),
+            "CODEMENDER_GCS_TRANSIT_BUCKET",
+        ),
+        (
+            "launcher_error",
+            gitlab_main,
+            "_open_scan_resources",
+            launcher_base.LauncherError("job missing"),
+            "CODEMENDER_CLOUD_RUN_JOB_NAME",
+        ),
+        (
+            "artifact_store_error",
+            gitlab_store,
+            "GitLabArtifactStore",
+            RuntimeError("store boom"),
+            "Unexpected error in cm-gitlab.",
+        ),
+        (
+            "keyboard_interrupt",
+            gitlab_checkout,
+            "prepare_gitlab_mr_checkout",
+            KeyboardInterrupt(),
+            "cancelled by signal",
+        ),
+    )
+    for (
+        label,
+        target_module,
+        attribute_name,
+        raised_error,
+        expected_stderr,
+    ) in setup_cases:
+      with (
+          self.subTest(setup_failure=label),
+          tempfile.TemporaryDirectory() as temp_dir,
+          contextlib.ExitStack() as stack,
+      ):
+        env = _valid_env(CI_PROJECT_DIR=temp_dir, CI_JOB_URL=job_url)
+        threads = [
+            self._eligible_thread("finding-001"),
+            models.Comment(
+                comment_id="1002",
+                finding_id="finding-002",
+                body="<!-- codemender-finding:finding-002 -->\nPatch",
+            ),
+        ]
+        host = self._fake_host(threads=threads)
+        observed_adc: list[Path] = []
+        stack.enter_context(
+            mock.patch.object(
+                gitlab_repo_host, "GitLabRepoHost", return_value=host
+            )
+        )
+        stack.enter_context(
+            mock.patch.object(
+                runner,
+                "setup_wif_credentials",
+                side_effect=self._make_wif_capturer(observed_adc),
+            )
+        )
+        if target_module is not gitlab_checkout:
+          stack.enter_context(
+              mock.patch.object(
+                  gitlab_checkout, "prepare_gitlab_mr_checkout"
+              )
+          )
+        if target_module is gitlab_store:
+          stack.enter_context(
+              mock.patch.object(
+                  gitlab_main,
+                  "_open_scan_resources",
+                  return_value=mock.MagicMock(),
+              )
+          )
+        stack.enter_context(
+            mock.patch.object(
+                target_module, attribute_name, side_effect=raised_error
+            )
+        )
+        code, _, stderr = _run_cli(["verify"], env)
+
+        self.assertEqual(code, 1)
+        self.assertIn(expected_stderr, stderr)
+        for secret in (
+            _SAMPLE_GITLAB_TOKEN,
+            _SAMPLE_OIDC_TOKEN,
+            _SAMPLE_JOB_TOKEN,
+        ):
+          self.assertNotIn(secret, stderr)
+        host.reply_to_comment.assert_not_called()
+        self.assertTrue(observed_adc)
+        self.assertFalse(observed_adc[0].exists())
 
 
 if __name__ == "__main__":
