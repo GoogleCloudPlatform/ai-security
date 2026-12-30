@@ -18,6 +18,7 @@
 # Governing: docs/openspec/specs/tech/components/telemetry/spec.md#req-0004
 """Opt-in, zero-code CI/CD telemetry models and sinks."""
 
+from telemetry.base import create_telemetry_sink
 from telemetry.base import NoOpTelemetrySink
 from telemetry.base import TelemetrySink
 from telemetry.models import CmStats

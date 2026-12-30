@@ -19,7 +19,42 @@ telemetry contract for `codemender-runner`:
   silently discards records.
 
 The base package requires only `attrs` and is independent of repository-host
-and sandbox packages. It includes no BigQuery SDK or writer.
+and sandbox packages. Install `codemender-telemetry[bigquery]` on the outer CI
+host to enable the optional writer. Installing the extra alone does not enable
+telemetry.
+
+## Writing to BigQuery
+
+Pass an explicit destination project and execution mode to the factory. The
+following example uses the outer host's application default credentials and a
+pre-provisioned `codemender_telemetry.task_runs` table:
+
+```python
+from telemetry import create_telemetry_sink
+
+sink = create_telemetry_sink(project_id="my-project", execution_mode="cloud_run")
+try:
+    sink.emit(record)  # A validated TelemetryRecord.
+finally:
+    sink.close()
+```
+
+Pass `dataset` and `table` as separate names, not a dotted path. The sink
+preserves case and spaces in table names. BigQuery checks service-specific
+naming rules on insert.
+
+In `local` mode, set `CODEMENDER_TELEMETRY_CREDENTIALS_PATH` to the outer host's
+separate Workload Identity Federation configuration file. Never mount it in
+the sandbox. Local mode does not fall back to application default credentials.
+
+A missing or blank project selects the silent No-Op sink. Invalid configuration,
+missing dependencies, or credential setup failures produce a warning and a
+No-Op sink. Write failures warn on `stderr` without failing CI.
+
+`timeout_seconds` (default 10) sets both the SDK's retry window and the
+request timeout. Each retry gets the full request timeout, so writing one
+record can take longer than 10 seconds. The BigQuery SDK handles retries and
+backoff, reusing the same row and event ID for best-effort deduplication.
 
 ## Development & Testing
 
@@ -29,6 +64,12 @@ make test-package
 
 # Run just the telemetry source tests:
 PYTHONPATH=packages/telemetry/src pytest packages/telemetry
+
+# Test the installed wheel in a clean environment without cloud credentials:
+python -m pip install './packages/telemetry[bigquery]' pytest
+test_dir=$(mktemp -d)
+cp packages/telemetry/src/telemetry/test_bigquery.py "$test_dir/"
+python -I -m pytest "$test_dir/test_bigquery.py"
 ```
 
 ## Architecture Decisions & System Specifications

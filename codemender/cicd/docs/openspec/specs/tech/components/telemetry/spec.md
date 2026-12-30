@@ -34,9 +34,9 @@ How the lifecycle works:
 2. **Runtime emission (CI workflow job):** When a destination table is
    configured, the trusted CI workflow job validates task metadata and untrusted
    usage data returned from the sandbox, strips anything outside the schema, and
-   streams one code-free row per task attempt to BigQuery within a bounded
-   fail-open timeout. Telemetry credentials stay in the CI workflow job and
-   never enter the sandbox
+   streams one code-free row per task attempt to BigQuery. Writes use
+   [request and retry timeouts](#req-0004) and do not fail CI. Telemetry
+   credentials stay in the CI workflow job and never enter the sandbox
    ([Security and Trust Zones](../../systems/security-and-trust-zones/spec.md#req-0001)),
    and the runner never creates or alters tables.
 3. **Schema upgrades:** Future releases add only `NULLABLE` columns to both the
@@ -82,15 +82,17 @@ present for other operations.
   BigQuery client packages installed; BigQuery packages are required only when
   BigQuery telemetry is enabled.
 - **Fail-open startup:** If BigQuery telemetry is enabled but the BigQuery
-  package is missing, the destination config is invalid, or credentials fail to
-  load, the component MUST log a warning to `stderr`, write nothing to
-  `stdout`, and fall back to a No-Op without failing the workflow.
+  package is missing, the destination is malformed (for example, a blank
+  dataset or a table name containing a dot), or credentials fail to load,
+  the component MUST warn on `stderr`, write nothing to `stdout`, and fall
+  back to a No-Op. Destination errors reported by BigQuery during an insert
+  follow [REQ-0004](#req-0004).
 
 #### Scenario: Missing BigQuery package or invalid config degrades to No-Op
 
-- **GIVEN** telemetry is enabled, but the BigQuery package is not installed or
-  the destination configuration is invalid
-- **WHEN** the telemetry sink is initialized or invoked
+- **GIVEN** telemetry is enabled, but the BigQuery package is missing or the
+  configured dataset is blank
+- **WHEN** the telemetry sink is initialized
 - **THEN** it MUST log a warning to `stderr`, write zero bytes to `stdout`, and
   fall back to a No-Op without raising an unhandled exception.
 
@@ -197,40 +199,44 @@ The component MUST expose a sink interface safe for concurrent record emission
 with an idempotent fail-open close, providing No-Op and BigQuery implementations
 in V1 and zero dependency on repository-host or sandbox packages.
 
-- **Fail-open with a timeout budget:** Emitting a record MUST NEVER raise an
-  unhandled exception or fail the CI job on any BigQuery or network error
-  (outage, rate limit, permission denial, missing table, row error, or timeout).
-  Every BigQuery write MUST enforce a configurable finite timeout budget. On
-  any permanent failure or timeout, the sink MUST abort, log one concise
-  warning to `stderr` (redacting credentials and auth headers while naming the
-  target table, `run_id`, `event_id`, and failure cause/status), write nothing
-  to `stdout`, and return cleanly.
+- **Request and retry timeouts:** The sink MUST accept a configurable, finite,
+  positive timeout governing requests and retries. Individual retries MAY each
+  take up to the configured request timeout, so total write duration can exceed
+  the configured value.
+- **Fail open:** BigQuery and network errors MUST NOT escape the sink or fail
+  CI. If a write fails permanently or no further retry is possible, the sink
+  MUST log one concise warning to `stderr`, write nothing to `stdout`, and
+  return cleanly. The warning MUST name the table, `run_id`, `event_id`, and
+  failure cause or status without exposing credentials or auth headers.
 - **CI retries:** Every task execution or CI retry MUST use a fresh `event_id`
   so each token-spending attempt writes its own row.
-- **Network retries:** Transient write errors (non-TLS connection resets,
-  timeouts, transient auth transport errors, HTTP `429`, `403`
-  `rateLimitExceeded`, and transient `5xx` `500`/`502`/`503`/`504`) MAY be
-  retried only within the remaining timeout budget and MUST reuse that
-  `event_id` as BigQuery's best-effort deduplication key. Deterministic errors
-  (TLS/SSL errors, auth refresh errors, HTTP `400`, `401`, non-rate-limit `403`
-  permission, billing, or `quotaExceeded` denials, `404`, and HTTP `200 OK`
-  row-level insert rejections) MUST NOT be retried and MUST fail open
-  immediately with the `stderr` warning above.
+- **Credential refresh:** Expired credentials receiving HTTP `401` MAY be
+  refreshed and the write replayed within the same emission attempt.
+- **Network retries:** Transient streaming write failures MAY be retried within
+  the configured retry window while reusing the same row and `event_id` for
+  best-effort deduplication. Row-level rejections in an HTTP `200` response
+  MUST NOT be retried.
 
-#### Scenario: Hung BigQuery write aborts within the timeout budget
+#### Scenario: Credential refresh recovers an expired token
 
-- **GIVEN** a BigQuery sink configured with a finite timeout budget and an
-  unresponsive endpoint
-- **WHEN** a record is emitted
-- **THEN** the sink MUST abort within the configured timeout budget, log a
-  redacted warning to `stderr`, write nothing to `stdout`, and return without
-  raising.
+- **GIVEN** a BigQuery insert receives HTTP `401` due to expired credentials
+- **WHEN** credentials are refreshed and the replayed request succeeds
+- **THEN** the sink MUST return cleanly without logging a warning or writing to
+  `stdout`.
+
+#### Scenario: Exhausted transient retries fail open
+
+- **GIVEN** a BigQuery insert repeatedly fails with transient HTTP `503`
+  responses until the retry window expires
+- **WHEN** retries are exhausted
+- **THEN** the sink MUST log one redacted warning to `stderr` naming the table,
+  `run_id`, `event_id`, and failure cause, write nothing to `stdout`, and
+  return without raising.
 
 #### Scenario: Network retry reuses `event_id` while a CI retry emits a new `event_id`
 
-- **GIVEN** a BigQuery write that hits one transient `503` (or `403`
-  `rateLimitExceeded`) before succeeding, followed by a separate CI retry of
-  the same task
+- **GIVEN** a BigQuery write that succeeds after a retryable failure, followed
+  by a separate CI retry of the same task
 - **WHEN** both attempts emit telemetry
 - **THEN** the network retry MUST reuse the first attempt's `event_id`, while
   the CI retry MUST emit a distinct `event_id`.

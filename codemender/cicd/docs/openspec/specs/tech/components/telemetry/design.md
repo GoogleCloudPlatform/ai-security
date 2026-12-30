@@ -47,9 +47,8 @@ customer-managed Terraform provisioning:
   BigQuery roles on the target table and dataset (zero project-wide BigQuery
   roles, zero `bigquery.jobs.create` query permissions, and zero BigQuery IAM in
   Zone 2), with configurable tables and datasets for multi-org isolation.
-- Preserve fail-open CI execution within a bounded per-write timeout budget,
-  while still capturing outcomes and usage on crashes, timeouts, and
-  cancellations.
+- Limit retries per write and let CI continue on telemetry failures. Capture
+  outcomes and usage even when tasks crash, time out, or are cancelled.
 - Support staggered upgrades across customer tables, CI workflows, and sandbox
   images through additive-only schema evolution and hermetic schema-drift tests.
 
@@ -121,33 +120,33 @@ integrations.
     `verify` fails fast without a missing finding, whereas telemetry must always
     fail open without breaking CI ([REQ-0004](spec.md#req-0004)).
 
-### Decision 2: Direct `tabledata.insertAll` Streaming Writes with Custom Retry Predicate
+### Decision 2: Direct `tabledata.insertAll` Writes with SDK-Managed Retries
 
 **Implements:** [REQ-0004](spec.md#req-0004), [REQ-0005](spec.md#req-0005), [REQ-0007](spec.md#req-0007)
 
 **Choice**: Implement `BigQueryTelemetrySink` over BigQuery's
 `tabledata.insertAll` REST streaming endpoint using `google-cloud-bigquery`:
 
-- Call the JSON row insert API directly with the configured
-  `project.dataset.table` string (skipping any client-side schema lookup).
+- Build a `TableReference` from the project, dataset and table once. Pass it
+  directly to the JSON row insert API without parsing a dotted string.
 - Send each event with `ignore_unknown_values=True`, `skip_invalid_rows=False`,
   and `row_ids=[event_id]`.
-- Enforce the per-write timeout budget strictly across retries by sizing each
-  HTTP attempt to the remaining budget (rather than stacking independent attempt
-  and retry deadlines):
-  - Retry only transient failures: non-TLS connection/timeout errors, transient
-    auth transport errors, HTTP `429`, HTTP `500`/`502`/`503`/`504`, and HTTP
-    `403` with reason `rateLimitExceeded`.
-  - Fail open immediately (with a `stderr` warning) on permanent failures:
-    TLS/SSL errors, auth refresh errors, all other `4xx` responses (including
-    `403` IAM, billing, or `quotaExceeded` denials), and HTTP `200 OK`
-    responses returning row-level `insertErrors`.
+- Call `insert_rows_json` once per record. Pass the same value to `timeout`
+  and `bigquery.DEFAULT_INSERT_ROWS_RETRY.with_timeout()`.
+  The SDK decides which errors to retry and schedules backoff. Google Auth
+  handles token refresh and replay.
+- Treat nonempty `insertErrors` as a terminal row rejection. On failure, warn
+  once without logging the rejected row or the SDK error message.
 
 **Rationale**:
 
-- Single round-trip latency: passing the table ID string avoids a separate
-  pre-flight `tables.get` RPC, keeping every write to one network hop
+- Passing the table reference directly avoids a separate `tables.get` request
   ([REQ-0005](spec.md#req-0005)).
+- The SDK's transport timeout limits how long a connection or read can stall.
+  A response that keeps delivering bytes can outlast the retry window.
+  Let the call finish and use its result. A thread timeout would leave the
+  write running, and a separate process would add startup and cleanup costs
+  to optional telemetry.
 - High concurrency, scalability, and ephemeral CI fit:
   - Lock-free concurrency: append-only writes from many organizations run in
     parallel without table locks and are exempt from BigQuery's 100 req/sec
@@ -162,19 +161,18 @@ integrations.
   upgraded CI workflows send new optional columns to older customer tables
   without requiring a prior Terraform apply ([REQ-0007](spec.md#req-0007)).
 - Deduplicating HTTP retries without hiding CI re-runs:
-  - Network retry of the same write: passing `row_ids=[event_id]` (BigQuery's
-    `insertId`) tells BigQuery to drop duplicate writes for ~1 minute if a timed-out
-    HTTP call is retried, avoiding double-counted tokens for one run.
+  - After a timeout, BigQuery may already have accepted the row. Reusing
+    `row_ids=[event_id]` on retries lets BigQuery deduplicate on a best-effort
+    basis.
   - Full CI job re-run: re-running a CI job executes CodeMender again and spends
     new tokens, so it generates a new `event_id` and writes a second row.
   - Quota headroom: sending `insertId` lowers BigQuery's streaming rate ceiling
     compared to omitting it, but ~3 rows/sec average leaves orders of magnitude
     of headroom.
-- Separating throttling from permanent failures: BigQuery surfaces streaming
-  rate limits as HTTP `403 rateLimitExceeded` and row rejections inside HTTP
-  `200 OK` `insertErrors`, so inspecting both the error reason and the returned
-  error list retries transient throttling without wasting timeout budget on
-  permanent denials or silently dropping rejected rows.
+- The SDK understands BigQuery error reasons such as `rateLimitExceeded`.
+  Using its streaming policy avoids maintaining a separate list of HTTP
+  status codes. A successful response can still contain row errors, which
+  the sink checks separately.
 
 **Alternatives considered**:
 
@@ -190,7 +188,7 @@ integrations.
   manage extra GCP services for V1. Keeping direct BigQuery writes behind
   `TelemetrySink` leaves Pub/Sub as a clean additive V2 sink option.
 
-### Decision 3: Deterministic Defaults for Naming, Retention, and Timeout Budget
+### Decision 3: Defaults for Naming, Retention, and Timeouts
 
 **Implements:** [REQ-0004](spec.md#req-0004), [REQ-0005](spec.md#req-0005)
 
@@ -202,17 +200,15 @@ defaults:
 | Dataset name | `codemender_telemetry` | Avoids collisions with generic datasets in shared GCP projects; configurable for multi-deployment isolation. |
 | Table name | `task_runs` | Matches the one-row-per-task grain and leaves room for V2 sibling tables. |
 | Partition retention TTL | `365` days | Covers a full annual review cycle while bounding storage (~182 GB/year at 500 MB/day). |
-| Per-write timeout budget | `10.0` seconds | Fits WIF token refresh plus one transient retry comfortably while capping worst-case CI delay. |
+| Request timeout and retry window | `10.0` seconds | One setting configures both SDK timeouts independently. |
 
 **Rationale**: Operators who want zero naming decisions get predictable
 defaults, while multi-deployment projects can override dataset or table names to
-separate staging and production or share one central table. A 10-second write
-budget tolerates cold TLS setup and one transient retry without turning a
-BigQuery outage into a noticeable CI slowdown across parallel `fix` tasks.
+separate staging and production or share one central table.
 
 **Alternatives considered**:
 
-- *5-second per-write timeout budget*: Too tight when a cold WIF token exchange
+- *5-second retry window*: Too tight when a cold WIF token exchange
   and a single transient `503` retry occur in the same call, increasing
   avoidable drops.
 - *90-day default retention TTL*: Cuts annual YoY ROI and token-spend trend
@@ -446,12 +442,10 @@ flowchart TB
   BigQuery Time Travel for API deletion recovery, and supporting separate tables
   (row isolation) or separate datasets (row and metadata isolation) per
   organization.
-- **Bounded sequential CI delay during a full BigQuery outage** -> Because
-  `Workflow` emits synchronously on the orchestrator thread as each task
-  finishes, a total BigQuery outage adds up to the `10.0s` per-write timeout
-  budget per task. Mitigated by keeping the timeout budget configurable and
-  failing open immediately on permanent `4xx` errors so non-outage misconfigs
-  add negligible latency.
+- **CI delay during a BigQuery outage:** `Workflow` writes synchronously as
+  each task finishes, so delays can add up across tasks. A retry near the end
+  of the default 10-second window still gets a 10-second request timeout.
+  Neither timeout caps the total delay for a write or the workflow.
 
 ## Deployment & Rollback
 
