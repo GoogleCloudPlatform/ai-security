@@ -749,9 +749,16 @@ class TestUpstreamBuildImageWorkflow(unittest.TestCase):
       )
       fake_git.chmod(0o755)
 
-      # Compute expected source_sha via sha256sum
+      # Compute expected source_sha via sha256sum (includes effective INSTALL_* flags)
       expected_source_sha = subprocess.run(
-          ["bash", "-c", f"printf '%s\\n' \"{tree_output}\" | sha256sum | awk '{{print $1}}'"],
+          [
+              "bash",
+              "-c",
+              (
+                  f"printf '%s\\nINSTALL_NODE=true\\nINSTALL_JAVA=true\\nINSTALL_GO=true\\n' \"{tree_output}\""
+                  " | sha256sum | awk '{print $1}'"
+              ),
+          ],
           capture_output=True,
           text=True,
           check=True,
@@ -804,6 +811,52 @@ class TestUpstreamBuildImageWorkflow(unittest.TestCase):
           self.assertIn(f"commit_sha={upstream_sha}", out_text)
           self.assertIn(f"source_sha={expected_source_sha}", out_text)
           self.assertIn(f"should_build={expected_build}", out_text)
+          self.assertIn("install_node=true", out_text)
+          self.assertIn("install_java=true", out_text)
+          self.assertIn("install_go=true", out_text)
+
+      # Changing INSTALL_NODE to false changes source_sha and triggers rebuild on schedule.
+      gh_out_toggle = tmp_path / "out_toggle.txt"
+      gh_out_toggle.write_text("", encoding="utf-8")
+      res_toggle = subprocess.run(
+          ["bash", "-c", script],
+          env={
+              "PATH": f"{fake_bin}:/usr/bin:/bin",
+              "UPSTREAM_REPO": "GoogleCloudPlatform/ai-security",
+              "UPSTREAM_REF": "main",
+              "EVENT_NAME": "schedule",
+              "TARGET_IMAGE": "ghcr.io/example-org/example-repo/codemender-runner:latest",
+              "MOCK_MODE": "match_single",
+              "INSTALL_NODE": "false",
+              "GITHUB_OUTPUT": str(gh_out_toggle),
+          },
+          capture_output=True,
+          text=True,
+          check=False,
+      )
+      self.assertEqual(res_toggle.returncode, 0, msg=res_toggle.stderr)
+      toggle_out = gh_out_toggle.read_text(encoding="utf-8")
+      self.assertNotIn(f"source_sha={expected_source_sha}", toggle_out)
+      self.assertIn("should_build=true", toggle_out)
+      self.assertIn("install_node=false", toggle_out)
+
+  def test_build_workflows_guard_toolchain_dispatch_inputs(self):
+    repo_root = self._BUILD_WORKFLOW.parents[4]
+    workflows = (
+        repo_root / ".github" / "workflows" / "codemender-cicd-build-image.yml",
+        self._BUILD_WORKFLOW.parent / "codemender-cicd-build-image.yml",
+        self._BUILD_WORKFLOW,
+    )
+    for wf in workflows:
+      with self.subTest(workflow=str(wf)):
+        text = wf.read_text(encoding="utf-8")
+        for inp in ("install_node", "install_java", "install_go"):
+          self.assertIn(f"{inp}:", text)
+          self.assertIn(
+              f"github.event_name == 'workflow_dispatch' && format('{{0}}', inputs.{inp})",
+              text,
+          )
+          self.assertNotIn(f"inputs.{inp} == false", text)
 
   def test_push_runner_image_never_collides_with_org_level_package(self):
     script = _extract_workflow_step_run_block(

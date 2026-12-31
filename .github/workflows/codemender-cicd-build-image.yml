@@ -44,6 +44,21 @@ on:
         required: false
         default: ''
         type: string
+      install_node:
+        description: 'Install Node.js/npm/Corepack toolchain in runner image'
+        required: false
+        default: true
+        type: boolean
+      install_java:
+        description: 'Install OpenJDK 17/Maven/Gradle toolchain in runner image'
+        required: false
+        default: true
+        type: boolean
+      install_go:
+        description: 'Install Go toolchain in runner image'
+        required: false
+        default: true
+        type: boolean
 
 jobs:
   build-and-verify:
@@ -70,10 +85,17 @@ jobs:
           build-args: |
             CM_VERSION=${{ inputs.cm_version || '' }}
             CM_URL=${{ inputs.cm_custom_url || '' }}
+            INSTALL_NODE=${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.install_node) || 'true' }}
+            INSTALL_JAVA=${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.install_java) || 'true' }}
+            INSTALL_GO=${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.install_go) || 'true' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Verify Image Contract
+        env:
+          INSTALL_NODE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.install_node) || 'true' }}
+          INSTALL_JAVA: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.install_java) || 'true' }}
+          INSTALL_GO: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.install_go) || 'true' }}
         run: |
           ENTRYPOINT=$(docker inspect --format='{{json .Config.Entrypoint}}' codemender-runner:test)
           CMD=$(docker inspect --format='{{json .Config.Cmd}}' codemender-runner:test)
@@ -83,6 +105,16 @@ jobs:
           test "$CMD" = 'null' || test "$CMD" = '[]'
           docker run --rm --entrypoint /opt/codemender/venv/bin/python codemender-runner:test -c "import codemender, codemender.runner, codemender.sarif, codemender.vcs, launcher, launcher.worker, launcher.cache, launcher.cache.gcs, launcher.cloudrun.client, gcsfs, google.cloud.storage"
           docker run --rm --entrypoint /opt/codemender/venv/bin/python codemender-runner:test -c "import importlib.util; assert importlib.util.find_spec('repohost') is None; assert importlib.util.find_spec('artifactstore') is None"
+          if [[ "${INSTALL_NODE}" == "true" ]]; then
+            docker run --rm --entrypoint node codemender-runner:test --version
+            docker run --rm --entrypoint npm codemender-runner:test --version
+          fi
+          if [[ "${INSTALL_JAVA}" == "true" ]]; then
+            docker run --rm --entrypoint java codemender-runner:test -version
+          fi
+          if [[ "${INSTALL_GO}" == "true" ]]; then
+            docker run --rm --entrypoint go codemender-runner:test version
+          fi
 
       - name: Verify Version Command
         run: |

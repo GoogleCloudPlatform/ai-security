@@ -22,6 +22,9 @@ substitutions:
   _IMAGE_TAG: ''
   _JOB_NAME: ''
   _CM_VERSION: ''
+  _INSTALL_NODE: 'true'
+  _INSTALL_JAVA: 'true'
+  _INSTALL_GO: 'true'
 
 steps:
   # Step 1: Validate optional _CM_VERSION, build unified runner image, and push tags to Artifact Registry
@@ -30,6 +33,9 @@ steps:
     entrypoint: 'bash'
     env:
       - 'CM_VERSION_OVERRIDE=${_CM_VERSION}'
+      - 'INSTALL_NODE=${_INSTALL_NODE}'
+      - 'INSTALL_JAVA=${_INSTALL_JAVA}'
+      - 'INSTALL_GO=${_INSTALL_GO}'
     args:
       - '-c'
       - |
@@ -43,6 +49,15 @@ steps:
               ;;
           esac
         fi
+        for flag_name in INSTALL_NODE INSTALL_JAVA INSTALL_GO; do
+          case "$${!flag_name}" in
+            true|false) ;;
+            *)
+              echo "Error: _$${flag_name} must be 'true' or 'false' (got '$${!flag_name}')." >&2
+              exit 1
+              ;;
+          esac
+        done
         TAG="${_IMAGE_TAG}"
         if [ -z "$$TAG" ]; then
           TAG="${SHORT_SHA}"
@@ -57,6 +72,9 @@ steps:
         docker build \
           -f "$$DOCKERFILE" \
           --build-arg "CM_VERSION=$$CM_VERSION_OVERRIDE" \
+          --build-arg "INSTALL_NODE=$$INSTALL_NODE" \
+          --build-arg "INSTALL_JAVA=$$INSTALL_JAVA" \
+          --build-arg "INSTALL_GO=$$INSTALL_GO" \
           -t "$$IMAGE_REPO:$$TAG" \
           -t "$$IMAGE_REPO:latest" \
           "$$BUILD_CONTEXT"
