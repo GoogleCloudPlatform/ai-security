@@ -52,7 +52,6 @@ VALID_WORKER_COMMANDS = frozenset(WorkerCommand)
 VALID_RECEIPT_STATUSES = frozenset(ReceiptStatus)
 
 
-
 def _convert_extra_args(value: Any) -> tuple[str, ...]:
   if value is None:
     return ()
@@ -238,6 +237,9 @@ class ExecutionReceipt(_JsonWireModel):
   error: str | None = attrs.field(
       default=None, validator=validators.validate_optional_non_empty_str
   )
+  error_code: str | None = attrs.field(
+      default=None, validator=validators.validate_optional_non_empty_str
+  )
 
   def __attrs_post_init__(self) -> None:
     if self.exit_code == 0 and self.status != "SUCCESS":
@@ -252,16 +254,56 @@ class ExecutionReceipt(_JsonWireModel):
       raise ValidationError(
           "ExecutionReceipt.error must be None when status == 'SUCCESS'."
       )
+    if self.status == "SUCCESS" and self.error_code is not None:
+      raise ValidationError(
+          "ExecutionReceipt.error_code must be None when status == 'SUCCESS'."
+      )
     if self.exit_code not in (0, 3) and self.error is None:
       raise ValidationError(
           "ExecutionReceipt.error must be a non-empty string when exit_code is"
           f" {self.exit_code} (not 0 or 3)."
       )
 
+  @classmethod
+  def from_dict(cls, data: Mapping[str, Any]) -> Self:
+    """Deserializes an `ExecutionReceipt`, ignoring unknown mapping keys.
+
+    Args:
+      data: Receipt mapping decoded from JSON or constructed in Python.
+
+    Returns:
+      Validated `ExecutionReceipt` populated from recognized keys.
+
+    Raises:
+      ValidationError: If `data` is not a mapping or a known field is missing
+        or invalid.
+    """
+    if not isinstance(data, Mapping):
+      raise ValidationError(
+          f"{cls.__name__} data must be a mapping, got {type(data).__name__}."
+      )
+    known_fields = {field.name for field in attrs.fields(cls) if field.init}
+    filtered = {key: val for key, val in data.items() if key in known_fields}
+    return super().from_dict(filtered)
+
   @property
   def ok(self) -> bool:
-    """Returns True if the worker task succeeded with exit code 0 and status SUCCESS."""
+    """Returns True if the task exited 0 with status SUCCESS."""
     return self.exit_code == 0 and self.status == "SUCCESS"
+
+  @property
+  def is_clean_exit_3(self) -> bool:
+    """Returns whether the command exited 3 without a reported worker error."""
+    return (
+        self.exit_code == 3 and self.error is None and self.error_code is None
+    )
+
+  def to_dict(self) -> dict[str, Any]:
+    """Serializes this receipt, omitting unset optional `error_code`."""
+    raw = attrs.asdict(self)
+    if raw["error_code"] is None:
+      del raw["error_code"]
+    return raw
 
 
 def _convert_finding_ids(value: Any) -> tuple[str, ...]:

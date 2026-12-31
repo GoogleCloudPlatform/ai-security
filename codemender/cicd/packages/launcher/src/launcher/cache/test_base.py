@@ -304,6 +304,32 @@ def test_end_to_end_typed_protocol_flow(
   assert out_diff.read_bytes() == diff_bytes
 
 
+def test_get_receipt_ignores_unknown_keys_and_preserves_error_code(
+    cache: ArtifactCache,
+) -> None:
+  cache.put_json(
+      "tasks/fix-1/output/receipt.json",
+      {
+          "status": "FAILURE",
+          "exit_code": 3,
+          "command": "fix",
+          "task_id": "fix-1",
+          "started_at": "2026-10-22T10:00:00Z",
+          "completed_at": "2026-10-22T10:00:05Z",
+          "duration_seconds": 5.0,
+          "finding_count": 0,
+          "artifacts": {},
+          "error": None,
+          "cm_version": "",
+          "cm_stats": "not-a-mapping",
+          "error_code": "LAYER1_TIMEOUT",
+          "future_v2_field": {"nested": True},
+      },
+  )
+  receipt = cache.get_receipt("fix-1")
+  assert receipt.error_code == "LAYER1_TIMEOUT"
+
+
 def test_typed_protocol_mismatch_and_integrity_errors(
     cache: ArtifactCache, tmp_path: Path
 ) -> None:
