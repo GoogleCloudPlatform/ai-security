@@ -110,6 +110,20 @@ def _convert_artifacts(value: Any) -> dict[str, str]:
   return validated
 
 
+def _convert_optional_cm_version(value: Any) -> str | None:
+  """Fail-open converter for untrusted sandbox `cm_version`."""
+  if not isinstance(value, str) or not value.strip():
+    return None
+  return value
+
+
+def _convert_optional_cm_stats(value: Any) -> dict[str, Any] | None:
+  """Fail-open converter for untrusted sandbox `cm_stats`."""
+  if not isinstance(value, Mapping):
+    return None
+  return dict(value)
+
+
 class _JsonWireModel:
   """Shared JSON/dict serialization mixin for frozen `attrs` wire models."""
 
@@ -240,6 +254,12 @@ class ExecutionReceipt(_JsonWireModel):
   error_code: str | None = attrs.field(
       default=None, validator=validators.validate_optional_non_empty_str
   )
+  cm_version: str | None = attrs.field(
+      default=None, converter=_convert_optional_cm_version
+  )
+  cm_stats: dict[str, Any] | None = attrs.field(
+      default=None, converter=_convert_optional_cm_stats, hash=False
+  )
 
   def __attrs_post_init__(self) -> None:
     if self.exit_code == 0 and self.status != "SUCCESS":
@@ -299,10 +319,11 @@ class ExecutionReceipt(_JsonWireModel):
     )
 
   def to_dict(self) -> dict[str, Any]:
-    """Serializes this receipt, omitting unset optional `error_code`."""
-    raw = attrs.asdict(self)
-    if raw["error_code"] is None:
-      del raw["error_code"]
+    """Omits unset optional telemetry fields."""
+    raw = super().to_dict()
+    for key in ("error_code", "cm_version", "cm_stats"):
+      if raw[key] is None:
+        del raw[key]
     return raw
 
 

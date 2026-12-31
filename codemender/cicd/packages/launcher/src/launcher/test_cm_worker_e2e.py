@@ -119,6 +119,11 @@ def record_invocation():
     }})
     save_state(state)
 
+if cmd == "stats":
+    record_invocation()
+    print(json.dumps({{"model": "example", "input_tokens": 17}}))
+    sys.exit(0)
+
 if cmd == "find":
     record_invocation()
     # Log git status in the repo worktree
@@ -372,7 +377,7 @@ class TestCmWorkerE2E(unittest.TestCase):
             task_id="find",
             base_ref="main",
             diff_workers=4,
-            extra_args=(),
+            extra_args=("--collect-usage",),
         ),
     )
 
@@ -391,6 +396,10 @@ class TestCmWorkerE2E(unittest.TestCase):
     self.assertEqual(find_receipt.status, "SUCCESS")
     self.assertEqual(find_receipt.exit_code, 0)
     self.assertEqual(find_receipt.finding_count, 1)
+    self.assertEqual(find_receipt.cm_version, "0.16.0")
+    self.assertEqual(
+        find_receipt.cm_stats, {"model": "example", "input_tokens": 17}
+    )
     self.assertIn("sarif", find_receipt.artifacts)
     self.assertIn("log", find_receipt.artifacts)
     self.assertIn("report", find_receipt.artifacts)
@@ -452,6 +461,8 @@ class TestCmWorkerE2E(unittest.TestCase):
     fix_receipt = self.cache.get_receipt("fix-finding-001")
     self.assertEqual(fix_receipt.status, "SUCCESS")
     self.assertEqual(fix_receipt.exit_code, 0)
+    self.assertIsNone(fix_receipt.cm_version)
+    self.assertIsNone(fix_receipt.cm_stats)
     self.assertIn("patch", fix_receipt.artifacts)
     self.assertIn("log", fix_receipt.artifacts)
 
@@ -487,6 +498,8 @@ class TestCmWorkerE2E(unittest.TestCase):
     verify_receipt = self.cache.get_receipt("verify-finding-001")
     self.assertEqual(verify_receipt.status, "SUCCESS")
     self.assertEqual(verify_receipt.exit_code, 0)
+    self.assertIsNone(verify_receipt.cm_version)
+    self.assertIsNone(verify_receipt.cm_stats)
     self.assertIn("sarif", verify_receipt.artifacts)
     self.assertIn("log", verify_receipt.artifacts)
 
@@ -522,6 +535,11 @@ class TestCmWorkerE2E(unittest.TestCase):
     # task workspace.
     state = json.loads(self.state_file.read_text(encoding="utf-8"))
     invocations = state.get("invocations", [])
+    # Only the find task opted in. Fix and verify must not run stats.
+    stats_args = [
+        call["args"] for call in invocations if call["cmd"] == "stats"
+    ]
+    self.assertEqual(stats_args, [["stats", "--json"]])
     cmds_seen = {entry["cmd"] for entry in invocations}
     self.assertTrue({"find", "report", "fix", "verify"}.issubset(cmds_seen))
     for entry in invocations:

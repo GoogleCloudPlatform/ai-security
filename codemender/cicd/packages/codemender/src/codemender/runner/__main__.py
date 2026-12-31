@@ -274,7 +274,7 @@ def dispatch(
     diff_workers: int | None = None,
     auto_init: bool = True,
     emitter: EventEmitter | None = None,
-) -> int:
+) -> exit_codes.DispatchResult:
   """Executes a `cm-runner` repository subcommand with stdout isolation.
 
   Args:
@@ -292,10 +292,10 @@ def dispatch(
       in-memory stream for `find-diff`, `fix`, and `verify` (`None` for `init`).
 
   Returns:
-    A process exit code from `codemender.runner.exit_codes`.
+    The CLI exit code and a machine-readable failure category for receipts.
   """
   if command not in _REPO_COMMANDS:
-    return exit_codes.USAGE
+    return exit_codes.USAGE_ERROR
 
   repo_path = Path(repo).expanduser().resolve()
   out_path = Path(out).expanduser().resolve() if out is not None else None
@@ -303,23 +303,29 @@ def dispatch(
       emitter if emitter is not None else EventEmitter(stream=io.StringIO())
   )
   with contextlib.redirect_stdout(sys.stderr):
-    if command != "init" and auto_init:
+    if command == "init" or auto_init:
       # Imported lazily so `cm-runner version` does not pull in `yaml`.
       # pylint: disable-next=import-outside-toplevel
       from codemender.runner.commands import init
 
-      init_rc = init.run(init.InitConfig(repo=repo_path), adapter, emitter=None)
+      init_rc = init.run(
+          init.InitConfig(repo=repo_path),
+          adapter,
+          emitter if command == "init" else None,
+      )
       if init_rc != exit_codes.OK:
-        return init_rc
+        return exit_codes.DispatchResult(init_rc, "CM_INIT_FAILED")
+      if command == "init":
+        return exit_codes.SUCCESS
 
-    if command == "init":
-      # Imported lazily so `cm-runner version` does not pull in `yaml`.
-      # pylint: disable-next=import-outside-toplevel
-      from codemender.runner.commands import init
-
-      return init.run(init.InitConfig(repo=repo_path), adapter, emitter)
+    if command == "fix":
+      return fix.run(
+          fix.FixConfig(finding=finding, repo=repo_path, out=out_path),
+          adapter,
+          cmd_emitter,
+      )
     if command == "find-diff":
-      return find_diff.run(
+      exit_code = find_diff.run(
           find_diff.FindDiffConfig(
               repo=repo_path,
               base=base,
@@ -329,20 +335,20 @@ def dispatch(
           adapter,
           cmd_emitter,
       )
-    if command == "fix":
-      return fix.run(
-          fix.FixConfig(finding=finding, repo=repo_path, out=out_path),
+    else:
+      # pylint: disable-next=import-outside-toplevel
+      from codemender.runner.commands import verify
+
+      exit_code = verify.run(
+          verify.VerifyConfig(finding=finding, repo=repo_path, out=out_path),
           adapter,
           cmd_emitter,
       )
-    # pylint: disable-next=import-outside-toplevel
-    from codemender.runner.commands import verify
-
-    return verify.run(
-        verify.VerifyConfig(finding=finding, repo=repo_path, out=out_path),
-        adapter,
-        cmd_emitter,
-    )
+    if exit_code == exit_codes.OK:
+      return exit_codes.SUCCESS
+    if exit_code == exit_codes.USAGE:
+      return exit_codes.USAGE_ERROR
+    return exit_codes.CM_FAILED
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -393,7 +399,7 @@ def main(argv: Sequence[str] | None = None) -> int:
       diff_workers=getattr(args, "diff_workers", None),
       auto_init=args.auto_init,
       emitter=emitter,
-  )
+  ).exit_code
 
 
 def _find_cm(binary: str | None) -> CmAdapter | None:

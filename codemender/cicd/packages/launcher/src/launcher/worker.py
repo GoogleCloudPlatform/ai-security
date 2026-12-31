@@ -102,7 +102,20 @@ class _PreemptionSignal(Exception):
   def __init__(self, signum: int) -> None:
     self.exit_code = EXIT_SIGTERM if signum == signal.SIGTERM else EXIT_SIGINT
     sig_name = signal.Signals(signum).name
+    self.error_code = f"PREEMPTED_{sig_name}"
     super().__init__(f"Task preempted by signal {sig_name} ({signum}).")
+
+
+@attrs.define(frozen=True)
+class _TaskOutcome:
+  """One task's result before artifact publication."""
+
+  command: str
+  exit_code: int
+  error: str | None = None
+  error_code: str | None = None
+  cm_version: str | None = None
+  cm_stats: dict[str, Any] | None = None
 
 
 def _convert_work_dir(value: Path | str | None) -> Path:
@@ -212,7 +225,7 @@ class Worker:
 
     Stages the task manifest, repository archive, and optional finding SARIF
     from `ArtifactCache` to execute the command via
-    `codemender.runner.__main__.dispatch`, then uploads all output artifacts and
+    `dispatch`, then uploads all output artifacts and
     the terminal `ExecutionReceipt` back to `ArtifactCache`.
 
     Args:
@@ -295,37 +308,59 @@ class Worker:
 
   def _stage_and_run_command(
       self, task_id: str, workspace: Path
-  ) -> tuple[str, int, str | None]:
+  ) -> _TaskOutcome:
     """Stages workspace inputs and runs the manifest's `codemender` command."""
     command_name = "unknown"
+    collect_usage = False
     log_path = workspace / "out" / _RUNNER_LOG
     try:
       manifest, staged_finding = self._prepare_workspace(task_id, workspace)
       command_name = manifest.command
-      runner_rc = self._run_codemender(manifest, workspace, staged_finding)
-      if runner_rc in (exit_codes.OK, exit_codes.FAILED):
-        return command_name, runner_rc, None
-      if runner_rc == exit_codes.USAGE:
-        err = f"codemender {command_name} failed with usage error (exit 2)."
-        return command_name, exit_codes.USAGE, err
-      err = f"codemender {command_name} exited with code {runner_rc}."
-      return command_name, exit_codes.FAILED, err
+      collect_usage = "--collect-usage" in manifest.extra_args
+      outcome = self._run_codemender(manifest, workspace, staged_finding)
     except _PreemptionSignal as sig_exc:
       self._append_log(log_path, f"{sig_exc}\n")
-      return command_name, sig_exc.exit_code, str(sig_exc)
+      outcome = _TaskOutcome(
+          command_name, sig_exc.exit_code, str(sig_exc), sig_exc.error_code
+      )
     except _VALIDATION_ERRORS as val_exc:
       msg = str(val_exc) or type(val_exc).__name__
       self._append_log(log_path, f"Validation error: {msg}\n")
-      return command_name, exit_codes.USAGE, msg
+      outcome = _TaskOutcome(
+          command_name, exit_codes.USAGE, msg, "VALIDATION_ERROR"
+      )
     except (cache.ArtifactCacheError, OSError) as infra_exc:
       msg = str(infra_exc) or type(infra_exc).__name__
       self._append_log(log_path, f"Execution error: {msg}\n")
-      return command_name, exit_codes.FAILED, msg
+      outcome = _TaskOutcome(
+          command_name, exit_codes.FAILED, msg, "WORKER_FAILED"
+      )
+
+    if collect_usage and self.adapter is not None:
+      return self._collect_usage(self.adapter, outcome, workspace, log_path)
+    return outcome
+
+  def _collect_usage(
+      self,
+      adapter: CmAdapter,
+      outcome: _TaskOutcome,
+      workspace: Path,
+      log_path: Path,
+  ) -> _TaskOutcome:
+    """Attaches optional engine usage without altering the command outcome."""
+    cm_version = None
+    try:
+      cm_version = adapter.version()
+      cm_stats = adapter.stats(cwd=workspace / "repo")
+      return attrs.evolve(outcome, cm_version=cm_version, cm_stats=cm_stats)
+    except _PreemptionSignal as exc:
+      self._append_log(log_path, f"{exc}\n")
+      return attrs.evolve(outcome, cm_version=cm_version)
 
   def _run_codemender(
       self, manifest: cache.RunManifest, workspace: Path, finding: Path | None
-  ) -> int:
-    """Executes the manifest's `codemender` command via shared `dispatch`.
+  ) -> _TaskOutcome:
+    """Executes the manifest's `codemender` command in process.
 
     Args:
       manifest: Validated task manifest from `ArtifactCache`.
@@ -333,11 +368,11 @@ class Worker:
       finding: Optional staged SARIF finding path for `fix` or `verify`.
 
     Returns:
-      Process exit code returned by `codemender.runner.__main__.dispatch`.
+      Command status and worker diagnostics for receipt publication.
     """
     out_dir = workspace / "out"
     with self._capture_runner_log(out_dir / _RUNNER_LOG, manifest.log_level):
-      return runner_cli.dispatch(
+      result = runner_cli.dispatch(
           manifest.command,
           self._resolve_adapter(),
           repo=workspace / "repo",
@@ -347,6 +382,20 @@ class Worker:
           diff_workers=manifest.diff_workers,
           auto_init="--no-init" not in manifest.extra_args,
       )
+    exit_code = result.exit_code
+    error = None
+    if exit_code == exit_codes.USAGE:
+      error = f"codemender {manifest.command} failed with usage error (exit 2)."
+    elif exit_code not in (exit_codes.OK, exit_codes.FAILED):
+      error = f"codemender {manifest.command} exited with code {exit_code}."
+      exit_code = exit_codes.FAILED
+
+    return _TaskOutcome(
+        command=manifest.command,
+        exit_code=exit_code,
+        error=error,
+        error_code=result.error_code,
+    )
 
   def _resolve_adapter(self) -> CmAdapter:
     """Returns the cached `CmAdapter` or locates and verifies `cm` on PATH.
@@ -410,31 +459,44 @@ class Worker:
   def _publish_results(
       self,
       task_id: str,
-      outcome: tuple[str, int, str | None],
+      outcome: _TaskOutcome,
       started_at: str,
       duration: float,
       out_dir: Path,
   ) -> int:
-    command_name, exit_code, error_message = outcome
-    artifacts, finding_count, upload_failures = {}, 0, []
+    """Uploads task artifacts and publishes the final execution receipt."""
+    exit_code = outcome.exit_code
+    error_message = outcome.error
+    error_code = outcome.error_code
+    artifacts: dict[str, str] = {}
+    finding_count = 0
+    upload_failures: list[str] = []
+
     try:
       artifacts, finding_count = self._upload_outputs(task_id, out_dir)
     except (cache.ArtifactCacheError, OSError) as exc:
-      exit_code = exit_code or exit_codes.FAILED
+      # Preserve the original failure if execution already failed.
+      if exit_code == exit_codes.OK:
+        exit_code = exit_codes.FAILED
       error_message = error_message or f"Output artifact upload failed: {exc}"
+      error_code = error_code or "ARTIFACT_CACHE_ERROR"
       upload_failures.append(str(exc))
+
     try:
       receipt = cache.ExecutionReceipt(
+          task_id=task_id,
+          command=outcome.command,
           status="SUCCESS" if exit_code == exit_codes.OK else "FAILURE",
           exit_code=exit_code,
-          command=command_name,
-          task_id=task_id,
+          error=error_message,
+          error_code=error_code,
           started_at=started_at,
           completed_at=_fmt_iso(time.time()),
           duration_seconds=duration,
           finding_count=finding_count,
           artifacts=artifacts,
-          error=error_message,
+          cm_version=outcome.cm_version,
+          cm_stats=outcome.cm_stats,
       )
       self.cache.put_receipt(task_id, receipt)
     except (
@@ -442,9 +504,11 @@ class Worker:
         OSError,
         validators.ValidationError,
     ) as exc:
-      exit_code = exit_code or exit_codes.FAILED
+      if exit_code == exit_codes.OK:
+        exit_code = exit_codes.FAILED
       upload_failures.append(str(exc))
-    if exit_code != exit_codes.OK and upload_failures:
+
+    if upload_failures:
       self._spill_fallback_log(out_dir / _RUNNER_LOG, upload_failures)
     return exit_code
 

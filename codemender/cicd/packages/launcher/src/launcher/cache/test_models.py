@@ -259,10 +259,39 @@ class TestExecutionReceipt(unittest.TestCase):
             ExecutionReceipt.from_json(receipt.to_json()), receipt
         )
 
-  def test_to_dict_omits_unset_error_code(self):
+  def test_receipt_preserves_usage_through_json(self):
+    payload = self._base_payload(
+        cm_version="0.27.0", cm_stats={"models": ["m"], "total_tokens": 9}
+    )
+    receipt = ExecutionReceipt.from_dict(payload)
+    self.assertEqual(receipt.to_dict(), payload)
+    self.assertEqual(ExecutionReceipt.from_json(receipt.to_json()), receipt)
+
+  def test_malformed_sandbox_usage_fields_fail_open_and_stay_hashable(self):
+    for bad_version in ("", "   ", [], {}, 42):
+      with self.subTest(cm_version=bad_version):
+        receipt = ExecutionReceipt.from_dict(
+            self._base_payload(cm_version=bad_version)
+        )
+        self.assertIsNone(receipt.cm_version)
+        self.assertNotIn("cm_version", receipt.to_dict())
+        self.assertIsInstance(hash(receipt), int)
+
+    for bad_stats in ("not-a-mapping", ["m"], 42):
+      with self.subTest(cm_stats=bad_stats):
+        receipt = ExecutionReceipt.from_dict(
+            self._base_payload(cm_stats=bad_stats)
+        )
+        self.assertIsNone(receipt.cm_stats)
+        self.assertNotIn("cm_stats", receipt.to_dict())
+        self.assertIsInstance(hash(receipt), int)
+
+  def test_to_dict_omits_unset_telemetry_fields(self):
     unset = ExecutionReceipt.from_dict(self._base_payload()).to_dict()
     self.assertIn("error", unset)
     self.assertNotIn("error_code", unset)
+    self.assertNotIn("cm_version", unset)
+    self.assertNotIn("cm_stats", unset)
 
     with_code = ExecutionReceipt.from_dict(
         self._base_payload(
@@ -277,8 +306,8 @@ class TestExecutionReceipt(unittest.TestCase):
         (
             "future_telemetry_fields",
             {
-                "cm_version": "",
-                "cm_stats": {"input_tokens": 500},
+                "future_version": "",
+                "future_stats": {"input_tokens": 500},
                 "unused": None,
             },
         ),
@@ -289,7 +318,7 @@ class TestExecutionReceipt(unittest.TestCase):
         from_dict = ExecutionReceipt.from_dict(payload)
         from_json = ExecutionReceipt.from_json(json.dumps(payload))
         self.assertEqual(from_dict, from_json)
-        self.assertTrue(from_dict.ok)
+        self.assertEqual(from_dict.to_dict(), self._base_payload())
 
     with self.subTest(case="non_string_unknown_key"):
       payload = dict(self._base_payload())
@@ -340,9 +369,10 @@ class TestExecutionReceipt(unittest.TestCase):
         with self.assertRaises(ValidationError):
           ExecutionReceipt.from_dict(non_mapping)  # type: ignore[arg-type]
 
-  def test_hashable_despite_artifacts_mapping(self):
-    first = ExecutionReceipt.from_dict(self._base_payload())
-    second = ExecutionReceipt.from_dict(self._base_payload())
+  def test_receipts_with_artifacts_and_usage_are_hashable(self):
+    payload = self._base_payload(cm_stats={"models": ["m"], "total_tokens": 9})
+    first = ExecutionReceipt.from_dict(payload)
+    second = ExecutionReceipt.from_dict(payload)
     self.assertEqual(hash(first), hash(second))
     self.assertEqual(len({first, second}), 1)
 

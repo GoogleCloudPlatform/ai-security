@@ -226,7 +226,7 @@ class FixTestBase(unittest.TestCase):
         stderr
     ), mock.patch.object(sys, "stdin", io.StringIO(stdin)):
       cli_main.configure_logging("debug")
-      rc = fix.run(cfg, adapter, EventEmitter(stream=stdout))
+      rc = fix.run(cfg, adapter, EventEmitter(stream=stdout)).exit_code
     cli_main.configure_logging("info")
     return rc, stdout.getvalue(), stderr.getvalue()
 
@@ -563,6 +563,32 @@ class TestFailures(FixTestBase):
         overrides={("report", "--format"): _ok(args, '{"findings": []}')}
     )
     self.assert_failed(adapter, expect_in_log="not a list of findings")
+
+  def test_dispatch_distinguishes_no_fix_from_execution_failures(self):
+    for reason, adapter, error_code in (
+        ("still open", FakeCm(fix_status="OPEN", on_fix=None), None),
+        ("missing status", FakeCm(fix_status="", on_fix=None), "CM_FAILED"),
+        ("bad status", FakeCm(fix_status="ERROR", on_fix=None), "CM_FAILED"),
+        ("import failed", FakeCm(import_adds=0), "CM_FAILED"),
+        ("missing patch", FakeCm(on_fix=None), "CM_FAILED"),
+    ):
+      with self.subTest(reason=reason):
+        result = cli_main.dispatch(
+            "fix",
+            adapter,
+            repo=self.repo,
+            finding=self.finding,
+            auto_init=False,
+        )
+        self.assertEqual(result.exit_code, exit_codes.FAILED)
+        self.assertEqual(result.error_code, error_code)
+
+  def test_missing_confirmation_is_not_a_clean_no_fix(self):
+    adapter = FakeCm(on_fix=None)
+    with mock.patch.object(adapter, "get_finding", return_value=None):
+      result = fix.run(self.cfg(), adapter, EventEmitter(stream=io.StringIO()))
+    self.assertEqual(result.exit_code, exit_codes.FAILED)
+    self.assertEqual(result.error_code, "CM_FAILED")
 
   def test_fix_finishes_without_fixing(self):
     adapter = FakeCm(fix_status="OPEN", on_fix=None)

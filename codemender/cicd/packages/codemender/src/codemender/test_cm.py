@@ -259,6 +259,75 @@ class TestCmAdapter(unittest.TestCase):
     os.chmod(path, 0o755)
     return path
 
+  # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0001
+  # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0006
+  def test_stats_keeps_totals_and_omits_large_session_breakdown(self):
+    stub = self._write_stub("#!/bin/sh\ncat stats\n")
+    repo = Path(stub).parent
+    summary = {"models": ["m1", "m2"], "input_tokens": 4, "output_tokens": 0}
+    payload = {**summary, "buckets": [{"path": "private"}] * 4000}
+    (repo / "stats").write_text(json.dumps(payload), encoding="utf-8")
+    self.assertEqual(CmAdapter(stub).stats(cwd=repo), summary)
+
+  def test_stats_rejects_invalid_output_without_logging_it(self):
+    stub = self._write_stub("#!/bin/sh\ncat stats\n")
+    repo = Path(stub).parent
+    for payload in (
+        b"private: malformed JSON",
+        b"private\xff",
+        b'["private"]',
+        b'{"input_tokens":NaN}',
+        b'{"output_tokens":1e999}',
+        b'{"model":{"path":"private"}}',
+        b'{"models":{"path":"private"}}',
+    ):
+      with self.subTest(payload=payload):
+        (repo / "stats").write_bytes(payload)
+        with self.assertLogs("codemender.cm", level="WARNING") as logs:
+          self.assertIsNone(CmAdapter(stub).stats(cwd=repo))
+        self.assertNotIn("private", "\n".join(logs.output))
+
+  def test_stats_drops_invalid_fields_while_preserving_valid_siblings(self):
+    stub = self._write_stub("#!/bin/sh\ncat stats\n")
+    repo = Path(stub).parent
+    cases = (
+        (
+            b'{"input_tokens":NaN,"output_tokens":7,"model":"private"}',
+            {"output_tokens": 7, "model": "private"},
+        ),
+        (
+            b'{"output_tokens":1e999,"total_turns":2,"models":{"k":"private"}}',
+            {"total_turns": 2},
+        ),
+        (
+            b'{"duration_seconds":["private"],"models":["m1",{"p":"private"}]}',
+            {"models": ["m1"]},
+        ),
+    )
+    for payload, expected in cases:
+      with self.subTest(payload=payload):
+        (repo / "stats").write_bytes(payload)
+        with self.assertLogs("codemender.cm", level="WARNING") as logs:
+          self.assertEqual(CmAdapter(stub).stats(cwd=repo), expected)
+        self.assertNotIn("private", "\n".join(logs.output))
+
+    overflow_note = f"Tokens: {'9' * 310} in / 2 out / 2 total"
+    (repo / "stats").write_text(
+        json.dumps({"input_tokens": 3, "note": overflow_note}),
+        encoding="utf-8",
+    )
+    self.assertEqual(CmAdapter(stub).stats(cwd=repo), {"input_tokens": 3})
+
+  def test_failed_stats_discards_valid_json_and_redacts_stderr(self):
+    stub = self._write_stub(
+        "#!/bin/sh\n"
+        "echo '{\"input_tokens\":4}'\n"
+        "echo private >&2\nexit 1\n"
+    )
+    with self.assertLogs("codemender.cm", level="WARNING") as logs:
+      self.assertIsNone(CmAdapter(stub).stats(cwd=Path(stub).parent))
+    self.assertNotIn("private", "\n".join(logs.output))
+
   def test_run_returns_processed_result(self):
     """Streams stay separate and token counts are parsed from the output."""
     stub = self._write_stub(
