@@ -328,6 +328,8 @@ def test_get_receipt_ignores_unknown_keys_and_preserves_error_code(
   )
   receipt = cache.get_receipt("fix-1")
   assert receipt.error_code == "LAYER1_TIMEOUT"
+  assert receipt.cm_version is None
+  assert receipt.cm_stats is None
 
 
 def test_typed_protocol_mismatch_and_integrity_errors(

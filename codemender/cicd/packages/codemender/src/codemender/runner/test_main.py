@@ -64,7 +64,7 @@ class TestDispatch(unittest.TestCase):
           cli_main.dispatch(
               "init", self.adapter, repo=self.repo_dir, emitter=emitter
           ),
-          exit_codes.OK,
+          exit_codes.DispatchResult(exit_codes.OK),
       )
       mock_init.assert_called_once_with(
           init.InitConfig(repo=self.repo_dir.resolve()),
@@ -74,12 +74,14 @@ class TestDispatch(unittest.TestCase):
 
   def test_find_diff_runs_auto_init_and_defaults_diff_workers(self) -> None:
     with (
-        mock.patch.object(init, "run", return_value=exit_codes.OK) as mock_init,
+        mock.patch.object(
+            init, "run", autospec=True, return_value=exit_codes.OK
+        ) as mock_init,
         mock.patch.object(
             find_diff, "run", return_value=exit_codes.OK
         ) as mock_find_diff,
     ):
-      rc = cli_main.dispatch(
+      result = cli_main.dispatch(
           "find-diff",
           self.adapter,
           repo=self.repo_dir,
@@ -87,9 +89,12 @@ class TestDispatch(unittest.TestCase):
           out=self.out_dir,
           diff_workers=None,
       )
-      self.assertEqual(rc, exit_codes.OK)
-      mock_init.assert_called_once()
-      self.assertIsNone(mock_init.call_args.kwargs.get("emitter"))
+      self.assertEqual(result, exit_codes.DispatchResult(exit_codes.OK))
+      mock_init.assert_called_once_with(
+          init.InitConfig(repo=self.repo_dir.resolve()),
+          self.adapter,
+          emitter=None,
+      )
       mock_find_diff.assert_called_once()
       find_cfg = mock_find_diff.call_args.args[0]
       self.assertEqual(find_cfg.repo, self.repo_dir.resolve())
@@ -97,15 +102,33 @@ class TestDispatch(unittest.TestCase):
       self.assertEqual(find_cfg.out, self.out_dir.resolve())
       self.assertEqual(find_cfg.diff_workers, find_diff.DEFAULT_DIFF_WORKERS)
 
+  def test_find_and_verify_classify_usage_and_execution_errors(self) -> None:
+    for command, handler in (("find-diff", find_diff), ("verify", verify)):
+      for exit_code, error_code in (
+          (exit_codes.USAGE, "USAGE_ERROR"),
+          (exit_codes.FAILED, "CM_FAILED"),
+      ):
+        with (
+            self.subTest(command=command, exit_code=exit_code),
+            mock.patch.object(handler, "run", return_value=exit_code),
+        ):
+          result = cli_main.dispatch(
+              command, self.adapter, finding=self.finding_path, auto_init=False
+          )
+          self.assertEqual(result.exit_code, exit_code)
+          self.assertEqual(result.error_code, error_code)
+
   def test_fix_and_verify_respect_auto_init_flag(self) -> None:
     with (
         mock.patch.object(init, "run", return_value=exit_codes.OK) as mock_init,
-        mock.patch.object(fix, "run", return_value=exit_codes.OK) as mock_fix,
+        mock.patch.object(
+            fix, "run", return_value=exit_codes.SUCCESS
+        ) as mock_fix,
         mock.patch.object(
             verify, "run", return_value=exit_codes.OK
         ) as mock_verify,
     ):
-      rc_no_init = cli_main.dispatch(
+      fix_result = cli_main.dispatch(
           "fix",
           self.adapter,
           repo=self.repo_dir,
@@ -113,18 +136,18 @@ class TestDispatch(unittest.TestCase):
           finding=self.finding_path,
           auto_init=False,
       )
-      self.assertEqual(rc_no_init, exit_codes.OK)
+      self.assertEqual(fix_result, exit_codes.DispatchResult(exit_codes.OK))
       mock_init.assert_not_called()
       mock_fix.assert_called_once()
 
-      rc_verify = cli_main.dispatch(
+      verify_result = cli_main.dispatch(
           "verify",
           self.adapter,
           repo=self.repo_dir,
           out=self.out_dir,
           finding=self.finding_path,
       )
-      self.assertEqual(rc_verify, exit_codes.OK)
+      self.assertEqual(verify_result, exit_codes.DispatchResult(exit_codes.OK))
       mock_init.assert_called_once()
       mock_verify.assert_called_once()
 
@@ -139,15 +162,17 @@ class TestDispatch(unittest.TestCase):
             find_diff, "run", return_value=exit_codes.OK
         ) as mock_find_diff,
     ):
-      rc = cli_main.dispatch("find-diff", self.adapter, repo=self.repo_dir)
-      self.assertEqual(rc, exit_codes.FAILED)
+      result = cli_main.dispatch("find-diff", self.adapter, repo=self.repo_dir)
+      self.assertEqual(
+          result, exit_codes.DispatchResult(exit_codes.FAILED, "CM_INIT_FAILED")
+      )
       mock_init.assert_called_once()
       mock_find_diff.assert_not_called()
 
       mock_init.reset_mock()
       self.assertEqual(
           cli_main.dispatch("unknown-cmd", self.adapter),
-          exit_codes.USAGE,
+          exit_codes.DispatchResult(exit_codes.USAGE, "USAGE_ERROR"),
       )
       mock_init.assert_not_called()
 

@@ -34,17 +34,25 @@ from collections.abc import Mapping
 import dataclasses
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 from codemender import timeouts as _timeouts
 
 
 logger = logging.getLogger(__name__)
+
+# Keep session logs, per-command buckets and other free text out of receipts.
+_STATS_FIELDS = frozenset({
+    "model", "models", "input_tokens", "cached_tokens", "output_tokens",
+    "thought_tokens", "total_tokens", "total_turns", "tool_calls",
+    "duration_seconds",
+})
 
 
 # ---------------------------------------------------------------------------
@@ -315,7 +323,7 @@ def parse_token_usage(output: str) -> TokenUsage:
   for match in _TOKENS_RE.finditer(output or ""):
     try:
       counts = [_parse_token_count(group) for group in match.groups()]
-    except ValueError:
+    except (ValueError, OverflowError):
       continue
     in_tokens += counts[0]
     out_tokens += counts[1]
@@ -469,6 +477,36 @@ class CmAdapter:
     return self._version
 
   # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0001
+  # Governing: docs/openspec/specs/tech/components/worker/spec.md#req-0006
+  def stats(
+      self, *, cwd: Path, timeout_sec: float = _timeouts.CM_STATS_TIMEOUT_SEC
+  ) -> dict[str, Any] | None:
+    """Reads usage from an isolated worker's local session history.
+
+    Args:
+      cwd: Task repository inside the worker.
+      timeout_sec: Total time budget for the stats subprocess.
+
+    Returns:
+      Summary usage fields for host validation, or None if unavailable.
+    """
+    try:
+      result = self.run(
+          ["stats", "--json"], cwd=str(cwd), timeout_sec=timeout_sec
+      )
+      if not result.ok:
+        logger.warning("Could not collect cm usage; omitting stats.")
+        return None
+      usage = json.loads(result.stdout)
+    except (ValueError, RecursionError):
+      logger.warning("Omitting invalid cm stats.")
+      return None
+    if not isinstance(usage, dict):
+      logger.warning("Omitting invalid cm stats.")
+      return None
+    return _extract_stats_summary(usage)
+
+  # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0001
   def list_findings(
       self,
       timeout_sec: float = _timeouts.CM_REPORT_TIMEOUT_SEC,
@@ -616,6 +654,34 @@ class CmAdapter:
       logger.error("Finding %s is not in cm's database.", finding_id)
       return None
     return findings[finding_id]
+
+
+def _extract_stats_summary(
+    usage: Mapping[str, Any],
+) -> dict[str, Any] | None:
+  """Projects `cm stats --json` down to JSON-safe summary fields."""
+  summary: dict[str, Any] = {}
+  dropped = False
+  for key in _STATS_FIELDS:
+    if key not in usage:
+      continue
+    value = usage[key]
+    if key == "models":
+      if isinstance(value, list):
+        models = [model for model in value if isinstance(model, str)]
+        dropped = dropped or len(models) != len(value)
+        summary[key] = models
+      else:
+        dropped = True
+    elif isinstance(value, (dict, list)) or (
+        isinstance(value, float) and not math.isfinite(value)
+    ):
+      dropped = True
+    else:
+      summary[key] = value
+  if dropped:
+    logger.warning("Dropped invalid field from cm stats.")
+  return summary or None
 
 
 def _normalise_version(raw: Optional[str]) -> Optional[str]:

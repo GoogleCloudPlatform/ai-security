@@ -169,6 +169,7 @@ class TestLayer1TimeoutBudgetsAndBoundaryPurity(unittest.TestCase):
         "CM_VERSION_TIMEOUT_SEC",
         "CM_INIT_TIMEOUT_SEC",
         "CM_REPORT_TIMEOUT_SEC",
+        "CM_STATS_TIMEOUT_SEC",
         "FIND_DIFF_TIMEOUT_SEC",
         "FIX_TIMEOUT_SEC",
         "VERIFY_TIMEOUT_SEC",
@@ -513,12 +514,12 @@ class TestLayer1CallerWiringAndDeduplication(unittest.TestCase):
 
     # 3. `fix`
     fix_cm = _RecordingCm(target_status="FIXED")
-    rc_fix = fix.run(
+    fix_result = fix.run(
         fix.FixConfig(finding=finding_path, repo=Path(repo), out=out_dir),
         fix_cm,
         EventEmitter(stream=io.StringIO()),
     )
-    self.assertEqual(rc_fix, exit_codes.OK)
+    self.assertEqual(fix_result.exit_code, exit_codes.OK)
     fix_timeouts = [(c["args"][0], c["timeout_sec"]) for c in fix_cm.calls]
     self.assertEqual(
         fix_timeouts,
@@ -571,6 +572,15 @@ class TestLayer1TimeoutScenarios(unittest.TestCase):
     self.finding_file = Path(self.tmp, "finding-001.sarif")
     self.finding_file.write_text(_SINGLE_FINDING_SARIF, encoding="utf-8")
 
+  @patch("codemender.cm.subprocess.run")
+  def test_stats_timeout_discards_partial_usage(self, run):
+    run.side_effect = subprocess.TimeoutExpired(
+        cmd=["cm", "stats", "--json"], timeout=3, output=b'{"total_tokens":9}'
+    )
+    with self.assertLogs("codemender.cm", level="WARNING"):
+      self.assertIsNone(CmAdapter("cm").stats(cwd=Path(self.repo)))
+    self.assertEqual(run.call_args.kwargs["timeout"], 3.0)
+
   # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0001
   @patch("codemender.cm.subprocess.run")
   def test_scenario_inner_cm_fix_timeout_exits_cleanly_before_container_termination(
@@ -620,7 +630,7 @@ class TestLayer1TimeoutScenarios(unittest.TestCase):
 
     with patch.object(sys, "stderr", stderr_buf):
       cli_main.configure_logging("info")
-      rc = fix.run(
+      result = fix.run(
           fix.FixConfig(finding=self.finding_file, repo=Path(self.repo)),
           adapter,
           EventEmitter(stream=stdout_buf),
@@ -635,8 +645,8 @@ class TestLayer1TimeoutScenarios(unittest.TestCase):
     self.assertEqual(fix_call[0].kwargs["timeout"], timeouts.FIX_TIMEOUT_SEC)
     self.assertEqual(fix_call[0].kwargs["timeout"], 3000.0)
 
-    self.assertEqual(rc, exit_codes.FAILED)
-    self.assertEqual(rc, 3)
+    self.assertEqual(result.exit_code, exit_codes.FAILED)
+    self.assertEqual(result.error_code, "CM_FAILED")
     self.assertEqual(
         stdout_buf.getvalue(),
         "",

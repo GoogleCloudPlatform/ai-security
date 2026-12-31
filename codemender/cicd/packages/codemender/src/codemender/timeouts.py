@@ -24,6 +24,9 @@ exports zero container, Cloud Run, or CI workflow concepts.
 # How long `cm --version` may take before we give up on it (30 seconds).
 CM_VERSION_TIMEOUT_SEC: float = 30.0
 
+# Optional usage collection must leave time to publish a preempted task.
+CM_STATS_TIMEOUT_SEC: float = 3.0
+
 # Workspace initialization and pre-flight (`cm init`, `cm init --verify`)
 # (1 minute). Without a limit, a hung `cm` would hang the CI job.
 CM_INIT_TIMEOUT_SEC: float = 60.0

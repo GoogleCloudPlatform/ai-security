@@ -39,7 +39,6 @@ import re
 import signal
 import subprocess
 import sys
-import tarfile
 import tempfile
 import threading
 import time
@@ -54,6 +53,7 @@ from codemender.log_format import (
     restore_log_levels,
     snapshot_log_levels,
 )
+from codemender.runner import exit_codes
 from codemender.runner.commands import find_diff
 from codemender.runner.commands import fix
 from codemender.runner.commands import init
@@ -293,13 +293,13 @@ class TestWorkerTaskExecution(unittest.TestCase):
     self.work_dir = self.tmp_path / "work"
     self.cache = LocalArtifactCache(self.cache_dir)
     self.adapter = CmAdapter("/fake/bin/cm")
+    self.adapter._version = "0.27.0"
 
     self.archive_src = _create_repo_bundle(self.tmp_path / "repo.bundle")
     self.cache.put_repo_archive(self.archive_src)
 
   def test_local_file_execution_without_cloud_or_repohost_imports(self):
     self.cache.put_manifest("init", RunManifest(command="init", task_id="init"))
-    self.adapter._version = "0.9.0"
 
     def _fake_init(
         cfg: init.InitConfig, adapter: CmAdapter, emitter=None
@@ -455,7 +455,9 @@ class TestWorkerTaskExecution(unittest.TestCase):
     # 1. Successful fix task with CRLF binary diff bytes.
     raw_diff = b"diff --git a/a.c b/a.c\r\n--- a/a.c\r\n+++ b/a.c\r\n"
 
-    def _fake_fix(cfg: fix.FixConfig, adapter: CmAdapter, emitter=None) -> int:
+    def _fake_fix(
+        cfg: fix.FixConfig, adapter: CmAdapter, emitter=None
+    ) -> exit_codes.DispatchResult:
       self.assertIs(adapter, self.adapter)
       self.assertIsNotNone(cfg.finding)
       self.assertIsNotNone(cfg.out)
@@ -463,7 +465,7 @@ class TestWorkerTaskExecution(unittest.TestCase):
       self.assertEqual(cfg.finding.name, "finding-001.sarif")
       (cfg.out / f"{cfg.finding.stem}.diff").write_bytes(raw_diff)
       logging.getLogger("codemender.runner.commands.fix").info("fix succeeded")
-      return EXIT_OK
+      return exit_codes.SUCCESS
 
     self.cache.put_manifest(
         "fix-001",
@@ -482,29 +484,21 @@ class TestWorkerTaskExecution(unittest.TestCase):
         self.cache.get_bytes(fix_receipt.artifacts["patch"]), raw_diff
     )
 
-    # 2. Normal `no_fix` (fix.run returns 3): status="FAILURE", error=None.
-    def _fake_nofix(
-        cfg: fix.FixConfig, adapter: CmAdapter, emitter=None
-    ) -> int:
-      del cfg, adapter, emitter
-      logging.getLogger("codemender.runner.commands.fix").error(
-          "No patch could be synthesized."
-      )
-      return EXIT_EXECUTION_FAILURE
-
+    # 2. A completed fix without a patch has no failure category.
     self.cache.put_manifest(
         "fix-002",
         RunManifest(command="fix", task_id="fix-002", finding_key=finding_key),
     )
     with (
         mock.patch.object(init, "run", return_value=EXIT_OK),
-        mock.patch.object(fix, "run", side_effect=_fake_nofix),
+        mock.patch.object(fix, "run", return_value=exit_codes.NO_FIX),
     ):
       self.assertEqual(worker.run_task("fix-002"), EXIT_EXECUTION_FAILURE)
     nofix_receipt = self.cache.get_receipt("fix-002")
     self.assertEqual(nofix_receipt.status, "FAILURE")
     self.assertEqual(nofix_receipt.exit_code, EXIT_EXECUTION_FAILURE)
     self.assertIsNone(nofix_receipt.error)
+    self.assertTrue(nofix_receipt.is_clean_exit_3)
     self.assertEqual(
         nofix_receipt.artifacts, {"log": "tasks/fix-002/output/runner.log"}
     )
@@ -546,6 +540,79 @@ class TestWorkerTaskExecution(unittest.TestCase):
         "tasks/verify-001/output/finding-001.sarif",
     )
 
+  def test_unavailable_stats_preserve_success_and_engine_version(self):
+    self.cache.put_manifest(
+        "init",
+        RunManifest(
+            command="init", task_id="init", extra_args=("--collect-usage",)
+        ),
+    )
+    worker = Worker(self.cache, work_dir=self.work_dir, adapter=self.adapter)
+    with (
+        mock.patch.object(init, "run", return_value=EXIT_OK),
+        mock.patch.object(self.adapter, "stats", return_value=None) as stats,
+    ):
+      self.assertEqual(worker.run_task("init"), EXIT_OK)
+    stats.assert_called_once_with(cwd=self.work_dir / "repo")
+    receipt = self.cache.get_receipt("init")
+    self.assertTrue(receipt.ok)
+    self.assertEqual(receipt.cm_version, "0.27.0")
+    self.assertIsNone(receipt.cm_stats)
+
+  def test_preemption_during_stats_preserves_completed_outcome_and_version(
+      self,
+  ):
+    worker = Worker(self.cache, work_dir=self.work_dir, adapter=self.adapter)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+      with self.subTest(signal=sig):
+        task_id = f"stats-{sig.name}"
+        self.cache.put_manifest(
+            task_id,
+            RunManifest(
+                command="init", task_id=task_id, extra_args=("--collect-usage",)
+            ),
+        )
+        with (
+            mock.patch.object(init, "run", return_value=EXIT_OK),
+            mock.patch.object(
+                self.adapter,
+                "stats",
+                side_effect=lambda *, cwd, s=sig: signal.raise_signal(s),
+            ),
+        ):
+          self.assertEqual(worker.run_task(task_id), EXIT_OK)
+        receipt = self.cache.get_receipt(task_id)
+        self.assertTrue(receipt.ok)
+        self.assertIsNone(receipt.error)
+        self.assertIsNone(receipt.error_code)
+        self.assertEqual(receipt.cm_version, "0.27.0")
+        self.assertIsNone(receipt.cm_stats)
+
+  def test_failed_auto_init_keeps_usage_and_is_not_no_fix(self):
+    finding = self.tmp_path / "finding.sarif"
+    finding.write_text("{}")
+    self.cache.put_manifest(
+        "fix-one",
+        RunManifest(
+            command="fix",
+            task_id="fix-one",
+            finding_key=self.cache.put_finding("one", finding),
+            extra_args=("--collect-usage",),
+        ),
+    )
+    worker = Worker(self.cache, work_dir=self.work_dir, adapter=self.adapter)
+    with (
+        mock.patch.object(init, "run", return_value=EXIT_EXECUTION_FAILURE),
+        mock.patch.object(
+            self.adapter, "stats", return_value={"total_turns": 3}
+        ),
+    ):
+      self.assertEqual(worker.run_task("fix-one"), EXIT_EXECUTION_FAILURE)
+    receipt = self.cache.get_receipt("fix-one")
+    self.assertFalse(receipt.is_clean_exit_3)
+    self.assertEqual(receipt.error_code, "CM_INIT_FAILED")
+    self.assertEqual(receipt.cm_stats, {"total_turns": 3})
+
   def test_validation_and_tar_slip_errors_publish_exit_2_receipt(self):
     # Case 1: Invalid manifest missing finding_key for fix.
     self.cache.put_json(
@@ -584,6 +651,38 @@ class TestWorkerTaskExecution(unittest.TestCase):
     self.assertEqual(bundle_receipt.exit_code, EXIT_USAGE_ERROR)
     self.assertTrue(bundle_receipt.error)
 
+  def test_artifact_upload_failure_preserves_usage_in_failure_receipt(self):
+    self.cache.put_manifest(
+        "init",
+        RunManifest(
+            command="init", task_id="init", extra_args=("--collect-usage",)
+        ),
+    )
+    worker = Worker(self.cache, work_dir=self.work_dir, adapter=self.adapter)
+    for command_exit, worker_exit, category in (
+        (EXIT_OK, EXIT_EXECUTION_FAILURE, "ARTIFACT_CACHE_ERROR"),
+        (EXIT_USAGE_ERROR, EXIT_USAGE_ERROR, "CM_INIT_FAILED"),
+    ):
+      with (
+          self.subTest(command_exit=command_exit),
+          mock.patch.object(init, "run", return_value=command_exit),
+          mock.patch.object(
+              self.adapter, "stats", return_value={"total_tokens": 9}
+          ),
+          mock.patch.object(
+              self.cache,
+              "put_task_output",
+              side_effect=CacheTransientError("503 output"),
+          ),
+      ):
+        self.assertEqual(worker.run_task("init"), worker_exit)
+        receipt = self.cache.get_receipt("init")
+        self.assertEqual(receipt.status, "FAILURE")
+        self.assertEqual(receipt.exit_code, worker_exit)
+        self.assertEqual(receipt.error_code, category)
+        self.assertEqual(receipt.cm_version, "0.27.0")
+        self.assertEqual(receipt.cm_stats, {"total_tokens": 9})
+
   def test_infrastructure_errors_and_fallback_log_spill(self):
     self.cache.put_manifest("init", RunManifest(command="init", task_id="init"))
     # Missing cm binary -> exit code 3 with non-empty error (non-main thread).
@@ -598,6 +697,7 @@ class TestWorkerTaskExecution(unittest.TestCase):
     self.assertEqual(thread_rc, [EXIT_EXECUTION_FAILURE])
     receipt = self.cache.get_receipt("init")
     self.assertEqual(receipt.exit_code, EXIT_EXECUTION_FAILURE)
+    self.assertEqual(receipt.error_code, "WORKER_FAILED")
     self.assertTrue(receipt.error)
 
     # Cache error on Step 1 + output/receipt upload failure -> single log spill.
@@ -669,7 +769,10 @@ class TestWorkerTaskExecution(unittest.TestCase):
           return EXIT_OK
 
         self.cache.put_manifest(
-            task_id, RunManifest(command="init", task_id=task_id)
+            task_id,
+            RunManifest(
+                command="init", task_id=task_id, extra_args=("--collect-usage",)
+            ),
         )
         worker = Worker(
             self.cache, work_dir=self.work_dir, adapter=self.adapter
@@ -683,7 +786,12 @@ class TestWorkerTaskExecution(unittest.TestCase):
           os.kill(os.getpid(), signum)
 
         sender = threading.Thread(target=_trigger_signal, daemon=True)
-        with mock.patch.object(init, "run", side_effect=_slow_init):
+        with (
+            mock.patch.object(init, "run", side_effect=_slow_init),
+            mock.patch.object(
+                self.adapter, "stats", return_value={"tool_calls": 2}
+            ),
+        ):
           sender.start()
           rc = worker.run_task(task_id)
           sender.join(timeout=2.0)
@@ -692,6 +800,8 @@ class TestWorkerTaskExecution(unittest.TestCase):
         receipt = self.cache.get_receipt(task_id)
         self.assertEqual(receipt.status, "FAILURE")
         self.assertEqual(receipt.exit_code, expected_rc)
+        self.assertEqual(receipt.error_code, f"PREEMPTED_{sig.name}")
+        self.assertEqual(receipt.cm_stats, {"tool_calls": 2})
         self.assertTrue(receipt.error)
         self.assertFalse(self.work_dir.exists())
 

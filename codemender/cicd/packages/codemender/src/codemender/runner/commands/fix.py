@@ -144,7 +144,7 @@ def run(
     cfg: FixConfig,
     adapter: CmAdapter,
     emitter: EventEmitter,
-) -> int:
+) -> exit_codes.DispatchResult:
   """Fixes one finding and writes the patch to stdout.
 
   Args:
@@ -153,31 +153,36 @@ def run(
     emitter: Holds the real stdout, which receives the patch.
 
   Returns:
-    `exit_codes.OK` when the finding was fixed and the patch written,
-    `exit_codes.USAGE` for a bad command line or finding, and
-    `exit_codes.FAILED` for anything else.
+    Exit status and failure category. A completed fix that leaves the
+    finding open returns exit 3 without a failure category.
   """
-  err = cfg.validate()
-  if err != exit_codes.OK:
-    return err
+  if cfg.validate() != exit_codes.OK:
+    return exit_codes.USAGE_ERROR
+
   finding_text = _read_finding(cfg)
   if finding_text is None:
-    return exit_codes.USAGE
+    return exit_codes.USAGE_ERROR
 
   if not _check_repository(cfg.repo):
-    return exit_codes.FAILED
+    return exit_codes.CM_FAILED
+
   finding = _import(cfg, finding_text, adapter)
   if finding is None:
-    return exit_codes.FAILED
+    return exit_codes.CM_FAILED
+
   if not _run_fix(cfg.repo, finding.finding_id, adapter):
-    return exit_codes.FAILED
-  if not _confirm_fixed(finding.finding_id, adapter, repo=cfg.repo):
-    return exit_codes.FAILED
+    return exit_codes.CM_FAILED
+
+  result = _confirm_fixed(cfg.repo, finding.finding_id, adapter)
+  if result != exit_codes.SUCCESS:
+    return result
+
   patch = _collect_patch(cfg.repo)
   if patch is None:
-    return exit_codes.FAILED
+    return exit_codes.CM_FAILED
+
   if cfg.out is not None and not _write_diff_file(cfg, patch):
-    return exit_codes.FAILED
+    return exit_codes.CM_FAILED
 
   _write_patch(emitter.stream, patch)
   logger.info(
@@ -185,7 +190,7 @@ def run(
       finding.finding_id,
       len(patch),
   )
-  return exit_codes.OK
+  return exit_codes.SUCCESS
 
 
 def _read_finding(cfg: FixConfig, command: str = "fix") -> Optional[str]:
@@ -326,25 +331,29 @@ def _run_fix(repo: Path, finding_id: str, adapter: CmAdapter) -> bool:
 
 
 def _confirm_fixed(
-    finding_id: str, adapter: CmAdapter, *, repo: Optional[Path] = None
-) -> bool:
-  """Checks that `cm` marked the finding FIXED."""
-  finding = adapter.get_finding(
+    repo: Path, finding_id: str, adapter: CmAdapter
+) -> exit_codes.DispatchResult:
+  """Distinguishes a confirmed fix, a clean no-fix, and a failed report."""
+  report = adapter.get_finding(
       finding_id,
       timeout_sec=timeouts.CM_REPORT_TIMEOUT_SEC,
-      cwd=repo.as_posix() if repo is not None else None,
+      cwd=repo.as_posix(),
   )
-  if finding is None:
-    return False
-  if not finding.is_fixed:
+  if report is None:
+    return exit_codes.CM_FAILED
+
+  if not report.is_fixed:
     logger.error(
         "cm fix finished, but finding %s is %s, not %s. No patch was produced.",
         finding_id,
-        finding.status or "without a status",
+        report.status or "without a status",
         _FIXED,
     )
-    return False
-  return True
+    if report.status == "OPEN":
+      return exit_codes.NO_FIX
+    return exit_codes.CM_FAILED
+
+  return exit_codes.SUCCESS
 
 
 def _collect_patch(repo: Path) -> Optional[bytes]:
